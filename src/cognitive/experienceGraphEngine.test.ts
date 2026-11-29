@@ -697,3 +697,274 @@ test("11.2.2.8 Fail-closed su partizione corrotta, crisi, audit mutazioni e zero
     globalThis.fetch = originalFetch;
   }
 });
+
+test("11.2.5-A.4 exportAuthorizedGraph continua a escludere session_ephemeral mentre getAuthorizedSessionNodes restituisce copie RAM autorizzate", () => {
+  const storage = new MemoryStorageAdapter();
+  const engine = new ExperienceGraphEngine(storage);
+
+  assert.equal(
+    engine.upsertNode(makeNode({ id: "op-export-1", consentScope: "operational" }), ALL_ON).allowed,
+    true
+  );
+  assert.equal(
+    engine.upsertNode(
+      makeNode({
+        id: "eph-export-1",
+        kind: "session_signal",
+        label: "Segnale RAM temporaneo",
+        consentScope: "session_ephemeral",
+      }),
+      ALL_ON
+    ).allowed,
+    true
+  );
+
+  const exported = engine.exportAuthorizedGraph(ALL_ON, {
+    scopes: ["operational", "session_ephemeral"],
+    nowIso: NOW,
+  });
+  assert.equal(exported.allowed, true);
+  assert.deepEqual(exported.includedScopes, ["operational"]);
+  assert.ok(exported.excludedScopes.includes("session_ephemeral"));
+  assert.equal(exported.totalNodes, 1);
+
+  const sessionRes = engine.getAuthorizedSessionNodes(ALL_ON, { nowIso: NOW });
+  assert.equal(sessionRes.allowed, true);
+  assert.deepEqual(
+    sessionRes.nodes.map((n) => n.id),
+    ["eph-export-1"]
+  );
+
+  const blockedSession = engine.getAuthorizedSessionNodes(ALL_ON, {
+    crisisBlocked: true,
+    nowIso: NOW,
+  });
+  assert.equal(blockedSession.allowed, false);
+  assert.equal(blockedSession.failClosed, true);
+  assert.equal(blockedSession.blockedBy, "crisis");
+  assert.equal(blockedSession.nodes.length, 0);
+});
+
+test("11.2.5-A.6 & 11.2.5-A.7 Partizione non autorizzata corrotta non blocca findConnectedPaths/exportAuthorizedGraph; partizione autorizzata corrotta resta fail-closed", () => {
+  const storage = new MemoryStorageAdapter();
+  const engine = new ExperienceGraphEngine(storage);
+
+  assert.equal(
+    engine.upsertNode(makeNode({ id: "op-safe-1", consentScope: "operational" }), ALL_OFF).allowed,
+    true
+  );
+  assert.equal(
+    engine.upsertNode(makeNode({ id: "op-safe-2", consentScope: "operational" }), ALL_OFF).allowed,
+    true
+  );
+  assert.equal(engine.upsertEdge(makeEdge("op-safe-1", "op-safe-2"), ALL_OFF).allowed, true);
+
+  // Corrompi ai_memory e learning mentre sono disabilitate in ALL_OFF
+  storage.setItem(ASSOCIATIVE_GRAPH_STORAGE_KEYS.aiMemory, "{CORRUPTED_AI_MEMORY");
+  storage.setItem(ASSOCIATIVE_GRAPH_STORAGE_KEYS.learning, "{CORRUPTED_LEARNING");
+
+  const searchNoConsent = engine.findConnectedPaths({ seedNodeIds: ["op-safe-1"] }, ALL_OFF, {
+    nowIso: NOW,
+  });
+  assert.equal(searchNoConsent.allowed, true);
+  assert.equal(searchNoConsent.failClosed, false);
+  assert.deepEqual(
+    searchNoConsent.nodes.map((n) => n.id),
+    ["op-safe-1", "op-safe-2"]
+  );
+  assert.ok(searchNoConsent.excludedScopes.includes("ai_memory"));
+  assert.ok(searchNoConsent.excludedScopes.includes("learning"));
+
+  const exportNoConsent = engine.exportAuthorizedGraph(ALL_OFF, { nowIso: NOW });
+  assert.equal(exportNoConsent.allowed, true);
+  assert.equal(exportNoConsent.failClosed, false);
+  assert.deepEqual(exportNoConsent.includedScopes, ["operational"]);
+  assert.ok(exportNoConsent.excludedScopes.includes("ai_memory"));
+  assert.ok(exportNoConsent.excludedScopes.includes("learning"));
+
+  // Con consenso attivo sulla partizione corrotta -> fail-closed obbligatorio
+  const searchWithConsent = engine.findConnectedPaths({ seedNodeIds: ["op-safe-1"] }, ALL_ON, {
+    nowIso: NOW,
+  });
+  assert.equal(searchWithConsent.allowed, false);
+  assert.equal(searchWithConsent.failClosed, true);
+  assert.equal(searchWithConsent.blockedBy, "corrupted_data");
+
+  const exportWithConsent = engine.exportAuthorizedGraph(ALL_ON, { nowIso: NOW });
+  assert.equal(exportWithConsent.allowed, false);
+  assert.equal(exportWithConsent.failClosed, true);
+  assert.equal(exportWithConsent.blockedBy, "corrupted_data");
+});
+
+test("11.2.5-A.8 countEdgesForNode ignora archi di scope non autorizzati ma applica MAX_EDGES_PER_NODE sugli scope autorizzati", () => {
+  const storage = new MemoryStorageAdapter();
+  const engine = new ExperienceGraphEngine(storage);
+
+  assert.equal(
+    engine.upsertNode(makeNode({ id: "op-hub", label: "Hub operativo" }), ALL_ON).allowed,
+    true
+  );
+  for (let i = 1; i <= ASSOCIATIVE_LIMITS.MAX_EDGES_PER_NODE; i += 1) {
+    assert.equal(
+      engine.upsertNode(
+        makeNode({
+          id: `op-leaf-${i}`,
+          label: `Foglia operativa ${String(i).padStart(2, "0")}`,
+        }),
+        ALL_ON
+      ).allowed,
+      true
+    );
+  }
+  assert.equal(
+    engine.upsertNode(
+      makeNode({
+        id: "mem-leaf-1",
+        label: "Foglia AI Memory",
+        consentScope: "ai_memory",
+      }),
+      ALL_ON
+    ).allowed,
+    true
+  );
+
+  // 23 archi in operational + 1 arco cross-scope in ai_memory (= 24 totali se ai_memory è consentita)
+  for (let i = 1; i <= ASSOCIATIVE_LIMITS.MAX_EDGES_PER_NODE - 1; i += 1) {
+    assert.equal(engine.upsertEdge(makeEdge("op-hub", `op-leaf-${i}`), ALL_ON).allowed, true);
+  }
+  assert.equal(
+    engine.upsertEdge(
+      makeEdge("op-hub", "mem-leaf-1", {
+        sourceScope: "operational",
+        targetScope: "ai_memory",
+      }),
+      ALL_ON
+    ).allowed,
+    true
+  );
+
+  // Scenario 10: con aiMemoryConsent attivo, il 25esimo arco viene bloccato per limite MAX_EDGES_PER_NODE (24)
+  const blockedWhenAuthorized = engine.upsertEdge(
+    makeEdge("op-hub", `op-leaf-${ASSOCIATIVE_LIMITS.MAX_EDGES_PER_NODE}`),
+    ALL_ON
+  );
+  assert.equal(blockedWhenAuthorized.allowed, false);
+  assert.equal(blockedWhenAuthorized.blockedBy, "invalid_payload");
+
+  // Scenario 8: con aiMemoryConsent revocato (ALL_OFF), gli archi in ai_memory non vengono conteggiati (23 < 24)
+  const allowedWithoutAiMemory = engine.upsertEdge(
+    makeEdge("op-hub", `op-leaf-${ASSOCIATIVE_LIMITS.MAX_EDGES_PER_NODE}`),
+    ALL_OFF
+  );
+  assert.equal(allowedWithoutAiMemory.allowed, true);
+  assert.equal(allowedWithoutAiMemory.created, true);
+});
+
+test("11.2.5-A.9 & 11.2.5-A.10 hasDirectedPath ignora archi senza consenso ma rileva cicli tra scope autorizzati", () => {
+  const storage = new MemoryStorageAdapter();
+  const engine = new ExperienceGraphEngine(storage);
+
+  assert.equal(
+    engine.upsertNode(makeNode({ id: "op-a", label: "Nodo op-a" }), ALL_ON).allowed,
+    true
+  );
+  assert.equal(
+    engine.upsertNode(makeNode({ id: "op-b", label: "Nodo op-b" }), ALL_ON).allowed,
+    true
+  );
+  assert.equal(
+    engine.upsertNode(
+      makeNode({ id: "mem-x", label: "Ponte ai_memory", consentScope: "ai_memory" }),
+      ALL_ON
+    ).allowed,
+    true
+  );
+
+  // Catena diretta op-a -> mem-x -> op-b salvata nella partizione ai_memory
+  assert.equal(
+    engine.upsertEdge(
+      makeEdge("op-a", "mem-x", {
+        sourceScope: "operational",
+        targetScope: "ai_memory",
+        direction: "directed",
+      }),
+      ALL_ON
+    ).allowed,
+    true
+  );
+  assert.equal(
+    engine.upsertEdge(
+      makeEdge("mem-x", "op-b", {
+        sourceScope: "ai_memory",
+        targetScope: "operational",
+        direction: "directed",
+      }),
+      ALL_ON
+    ).allowed,
+    true
+  );
+
+  // Con ALL_ON (ai_memory autorizzata), op-b -> op-a chiuderebbe un ciclo -> bloccato
+  const cycleWhenAuthorized = engine.upsertEdge(
+    makeEdge("op-b", "op-a", { direction: "directed" }),
+    ALL_ON
+  );
+  assert.equal(cycleWhenAuthorized.allowed, false);
+  assert.equal(cycleWhenAuthorized.blockedBy, "cycle_or_depth_exceeded");
+
+  // Con ALL_OFF (ai_memory priva di consenso), hasDirectedPath non legge ai_memory: op-b -> op-a è ammesso in operational
+  const allowedWithoutAiMemory = engine.upsertEdge(
+    makeEdge("op-b", "op-a", { direction: "directed" }),
+    ALL_OFF
+  );
+  assert.equal(allowedWithoutAiMemory.allowed, true);
+  assert.equal(allowedWithoutAiMemory.created, true);
+
+  // Verifica ciclo intra-scope operational preservata (op-a -> op-b chiude ora op-b -> op-a)
+  const intraScopeCycle = engine.upsertEdge(
+    makeEdge("op-a", "op-b", { direction: "directed" }),
+    ALL_OFF
+  );
+  assert.equal(intraScopeCycle.allowed, false);
+  assert.equal(intraScopeCycle.blockedBy, "cycle_or_depth_exceeded");
+});
+
+test("11.2.5-A.11 Snapshot RAM di loadPartition('session_ephemeral') riporta scope === 'session_ephemeral' senza scrivere sulla chiave operational", () => {
+  const storage = new MemoryStorageAdapter();
+  const engine = new ExperienceGraphEngine(storage);
+
+  assert.equal(
+    engine.upsertNode(
+      makeNode({
+        id: "eph-snap-1",
+        kind: "session_signal",
+        label: "Snapshot effimero RAM",
+        consentScope: "session_ephemeral",
+      }),
+      ALL_OFF
+    ).allowed,
+    true
+  );
+
+  const internalLoaded = (
+    engine as unknown as {
+      loadPartition: (
+        scope: "session_ephemeral",
+        nowIso: string
+      ) => {
+        corrupted: boolean;
+        snapshot: { scope: string; nodes: Array<{ id: string }> };
+      };
+    }
+  ).loadPartition("session_ephemeral", NOW);
+
+  assert.equal(internalLoaded.corrupted, false);
+  assert.equal(internalLoaded.snapshot.scope, "session_ephemeral");
+  assert.deepEqual(
+    internalLoaded.snapshot.nodes.map((n) => n.id),
+    ["eph-snap-1"]
+  );
+  assert.equal(storage.getItem(ASSOCIATIVE_GRAPH_STORAGE_KEYS.operational), null);
+  assert.equal(storage.keys().length, 0);
+});
+

@@ -987,3 +987,327 @@ test("11.2.3.7 validateRetrievalContext, rankResults diretto, session_ephemeral 
   assert.ok(ranked[0].scoreBreakdown.finalScore >= ranked[1].scoreBreakdown.finalScore);
 });
 
+test("11.2.5-A.1 Discovery lessicale di un nodo session_ephemeral senza seed esplicito", () => {
+  const storage = new MemoryStorageAdapter();
+  const graph = new ExperienceGraphEngine(storage);
+  const retrieval = new AssociativeRetrievalEngine(graph);
+
+  assert.equal(
+    graph.upsertNode(
+      {
+        id: "eph-lex-1",
+        kind: "session_signal",
+        label: "Stato energetico pomeridiano",
+        summary: "Segnale di concentrazione calma rilevato nella sessione attuale.",
+        keywords: ["pomeridiano", "concentrazione", "calma"],
+        consentScope: "session_ephemeral",
+        provenance: {
+          sourceEngine: "SessionTracker",
+          evidenceType: "observed_behavior",
+          epistemicTag: "fatto_osservato",
+        },
+        reliability: 0.88,
+        validationStatus: "observed",
+        nowIso: NOW,
+      },
+      ALL_OFF
+    ).allowed,
+    true
+  );
+
+  assert.equal(
+    graph.upsertNode(
+      {
+        id: "op-follow-1",
+        kind: "mission",
+        label: "Sessione deep work breve",
+        summary: "Blocco protetto da 20 minuti.",
+        consentScope: "operational",
+        provenance: {
+          sourceEngine: "MissionsEngine",
+          evidenceType: "observed_behavior",
+          epistemicTag: "fatto_osservato",
+        },
+        reliability: 0.9,
+        validationStatus: "observed",
+        nowIso: NOW,
+      },
+      ALL_OFF
+    ).allowed,
+    true
+  );
+
+  assert.equal(
+    graph.upsertEdge(
+      {
+        sourceNodeId: "eph-lex-1",
+        targetNodeId: "op-follow-1",
+        sourceScope: "session_ephemeral",
+        targetScope: "operational",
+        relationType: "supports",
+        direction: "directed",
+        provenance: {
+          createdByEngine: "ExperienceGraphEngine",
+          evidenceType: "observed_behavior",
+          epistemicTag: "fatto_osservato",
+          supportingEvidenceIds: ["s-lex-1"],
+          supportingNote: "La calma pomeridiana supporta il blocco operativo.",
+        },
+        weight: 0.86,
+        validationStatus: "observed",
+        nowIso: NOW,
+      },
+      ALL_OFF
+    ).allowed,
+    true
+  );
+
+  // Nessun seedNodeIds passato: discovery esclusivamente tramite query
+  const res = retrieval.retrieve({
+    query: "concentrazione pomeridiano",
+    consentState: ALL_OFF,
+    nowIso: NOW,
+  });
+
+  assert.equal(res.allowed, true);
+  assert.equal(res.failClosed, false);
+  assert.equal(res.insufficientSignal, false);
+  assert.deepEqual(
+    res.items.map((item) => item.node.id),
+    ["eph-lex-1", "op-follow-1"]
+  );
+  assert.equal(res.items[0].node.consentScope, "session_ephemeral");
+  assert.equal(res.items[0].pathEpistemicTag, "fatto_osservato");
+  assert.equal(storage.getItem(ASSOCIATIVE_GRAPH_STORAGE_KEYS.operational) !== null, true);
+  assert.equal(storage.keys().includes("session_ephemeral"), false);
+});
+
+test("11.2.5-A.2 Esclusione session_ephemeral quando omesso da allowedScopes", () => {
+  const storage = new MemoryStorageAdapter();
+  const graph = new ExperienceGraphEngine(storage);
+  const retrieval = new AssociativeRetrievalEngine(graph);
+
+  graph.upsertNode(
+    {
+      id: "eph-excluded",
+      kind: "session_signal",
+      label: "Focus respirazione sessione",
+      summary: "Segnale effimero su respirazione calma.",
+      keywords: ["respirazione", "focus"],
+      consentScope: "session_ephemeral",
+      provenance: {
+        sourceEngine: "SessionTracker",
+        evidenceType: "observed_behavior",
+        epistemicTag: "fatto_osservato",
+      },
+      reliability: 0.84,
+      validationStatus: "observed",
+      nowIso: NOW,
+    },
+    ALL_ON
+  );
+  graph.upsertNode(
+    {
+      id: "op-included",
+      kind: "plan",
+      label: "Piano respirazione guidata",
+      summary: "Esercizio serale di respirazione.",
+      keywords: ["respirazione", "guidata"],
+      consentScope: "operational",
+      provenance: {
+        sourceEngine: "PlanningEngine",
+        evidenceType: "observed_behavior",
+        epistemicTag: "fatto_osservato",
+      },
+      reliability: 0.9,
+      validationStatus: "observed",
+      nowIso: NOW,
+    },
+    ALL_ON
+  );
+
+  const res = retrieval.retrieve({
+    query: "respirazione",
+    allowedScopes: ["operational"],
+    consentState: ALL_ON,
+    nowIso: NOW,
+  });
+
+  assert.equal(res.allowed, true);
+  assert.equal(res.failClosed, false);
+  assert.deepEqual(
+    res.items.map((item) => item.node.id),
+    ["op-included"]
+  );
+  assert.equal(
+    res.items.some((item) => item.node.id === "eph-excluded"),
+    false
+  );
+});
+
+test("11.2.5-A.3 Esclusione dei nodi RAM session_ephemeral ineleggibili anche con seed esplicito", () => {
+  const storage = new MemoryStorageAdapter();
+  const graph = new ExperienceGraphEngine(storage);
+  const retrieval = new AssociativeRetrievalEngine(graph);
+
+  // Nodo RAM ipotetico
+  graph.upsertNode(
+    {
+      id: "eph-hyp",
+      kind: "session_signal",
+      label: "Ipotesi affaticamento sessione",
+      summary: "Possibile segnale temporaneo non verificato.",
+      consentScope: "session_ephemeral",
+      provenance: {
+        sourceEngine: "SessionTracker",
+        evidenceType: "hypothesis",
+        epistemicTag: "ipotesi_da_verificare",
+      },
+      reliability: 0.5,
+      validationStatus: "proposed",
+      nowIso: NOW,
+    },
+    ALL_OFF
+  );
+
+  // Nodo RAM marcato superseded
+  graph.upsertNode(
+    {
+      id: "eph-old",
+      kind: "session_signal",
+      label: "Vecchio stato sessione",
+      summary: "Segnale superato.",
+      consentScope: "session_ephemeral",
+      provenance: {
+        sourceEngine: "SessionTracker",
+        evidenceType: "observed_behavior",
+        epistemicTag: "fatto_osservato",
+      },
+      reliability: 0.8,
+      validationStatus: "observed",
+      nowIso: NOW,
+    },
+    ALL_OFF
+  );
+  graph.upsertNode(
+    {
+      id: "eph-new",
+      kind: "session_signal",
+      label: "Nuovo stato sessione",
+      summary: "Segnale aggiornato.",
+      consentScope: "session_ephemeral",
+      provenance: {
+        sourceEngine: "SessionTracker",
+        evidenceType: "observed_behavior",
+        epistemicTag: "fatto_osservato",
+      },
+      reliability: 0.9,
+      validationStatus: "observed",
+      nowIso: NOW,
+    },
+    ALL_OFF
+  );
+  assert.equal(
+    graph.markNodeSuperseded(
+      {
+        nodeId: "eph-old",
+        scope: "session_ephemeral",
+        supersededByNodeId: "eph-new",
+        supersededByScope: "session_ephemeral",
+        nowIso: NOW,
+      },
+      ALL_OFF
+    ).allowed,
+    true
+  );
+
+  // Nodo RAM scaduto
+  graph.upsertNode(
+    {
+      id: "eph-expired",
+      kind: "session_signal",
+      label: "Segnale sessione scaduto",
+      summary: "Scaduto prima di NOW.",
+      consentScope: "session_ephemeral",
+      provenance: {
+        sourceEngine: "SessionTracker",
+        evidenceType: "observed_behavior",
+        epistemicTag: "fatto_osservato",
+      },
+      reliability: 0.8,
+      validationStatus: "observed",
+      expiresAt: "2026-11-22T10:00:00.000Z",
+      nowIso: NOW,
+    },
+    ALL_OFF
+  );
+
+  const hypBlocked = retrieval.retrieveByNode({
+    nodeId: "eph-hyp",
+    includeHypotheses: false,
+    consentState: ALL_OFF,
+    nowIso: NOW,
+  });
+  assert.equal(hypBlocked.allowed, true);
+  assert.equal(hypBlocked.insufficientSignal, true);
+  assert.equal(hypBlocked.items.length, 0);
+
+  const supersededBlocked = retrieval.retrieveByNode({
+    nodeId: "eph-old",
+    consentState: ALL_OFF,
+    nowIso: NOW,
+  });
+  assert.equal(supersededBlocked.allowed, true);
+  assert.equal(supersededBlocked.insufficientSignal, true);
+  assert.equal(supersededBlocked.items.length, 0);
+
+  const expiredBlocked = retrieval.retrieveByNode({
+    nodeId: "eph-expired",
+    consentState: ALL_OFF,
+    nowIso: NOW,
+  });
+  assert.equal(expiredBlocked.allowed, true);
+  assert.equal(expiredBlocked.insufficientSignal, true);
+  assert.equal(expiredBlocked.items.length, 0);
+});
+
+test("11.2.5-A.5 Partizione ai_memory o learning corrotta senza consenso non blocca validateRetrievalContext ne retrieve (fail-closed solo su scope autorizzati)", () => {
+  const { storage, retrieval } = setupRichGraph();
+
+  // Corrompi le partizioni senza consenso (ai_memory e learning)
+  storage.setItem(ASSOCIATIVE_GRAPH_STORAGE_KEYS.aiMemory, "{JSON_CORROTTO_MEMORY");
+  storage.setItem(ASSOCIATIVE_GRAPH_STORAGE_KEYS.learning, "{JSON_CORROTTO_LEARNING");
+
+  const ctx = retrieval.validateRetrievalContext({
+    query: "lettura",
+    consentState: ALL_OFF,
+    nowIso: NOW,
+  });
+  assert.equal(ctx.allowed, true);
+  assert.equal(ctx.failClosed, false);
+  assert.ok(ctx.excludedScopes.includes("ai_memory"));
+  assert.ok(ctx.excludedScopes.includes("learning"));
+
+  const res = retrieval.retrieve({
+    query: "lettura",
+    consentState: ALL_OFF,
+    nowIso: NOW,
+  });
+  assert.equal(res.allowed, true);
+  assert.equal(res.failClosed, false);
+  assert.ok(res.items.some((i) => i.node.id === "n1-plan"));
+  assert.ok(res.excludedScopes.includes("ai_memory"));
+  assert.ok(res.excludedScopes.includes("learning"));
+
+  // Con consenso attivo sulla partizione corrotta deve invece fallire in fail-closed
+  const failWithConsent = retrieval.retrieve({
+    query: "lettura",
+    consentState: ALL_ON,
+    nowIso: NOW,
+  });
+  assert.equal(failWithConsent.allowed, false);
+  assert.equal(failWithConsent.failClosed, true);
+  assert.equal(failWithConsent.blockedBy, "corrupted_data");
+});
+
+

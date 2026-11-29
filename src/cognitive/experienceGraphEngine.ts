@@ -201,9 +201,26 @@ export interface GraphExportResult {
   totalEdges: number;
 }
 
+export interface AuthorizedSessionNodesResult {
+  allowed: boolean;
+  failClosed: boolean;
+  reason: string;
+  blockedBy?: AssociativeGuardBlockReason;
+  nodes: AssociativeMemoryNode[];
+  decision: AssociativeAccessDecision;
+}
+
+interface LoadedPartitionSnapshot {
+  version: 1;
+  scope: AssociativeConsentScope;
+  updatedAt: string;
+  nodes: AssociativeMemoryNode[];
+  edges: AssociativeEdge[];
+}
+
 interface LoadedPartition {
   corrupted: boolean;
-  snapshot: AssociativePartitionSnapshot;
+  snapshot: LoadedPartitionSnapshot;
 }
 
 function isValidStoredNode(item: unknown): item is AssociativeMemoryNode {
@@ -412,7 +429,7 @@ export class ExperienceGraphEngine {
         corrupted: false,
         snapshot: {
           version: 1,
-          scope: "operational",
+          scope: "session_ephemeral",
           updatedAt: nowIso,
           nodes: Array.from(this.sessionNodes.values()).map(cloneNode),
           edges: Array.from(this.sessionEdges.values()).map(cloneEdge),
@@ -477,7 +494,7 @@ export class ExperienceGraphEngine {
 
   private savePersistentPartition(
     scope: PersistentAssociativeScope,
-    snapshot: AssociativePartitionSnapshot,
+    snapshot: LoadedPartitionSnapshot,
     nowIso: string
   ): void {
     const key = getStorageKeyForScope(scope);
@@ -495,22 +512,56 @@ export class ExperienceGraphEngine {
     return this.loadPartition(scope, nowIso);
   }
 
-  private countEdgesForNode(nodeId: string, nowIso: string): number {
-    let count = 0;
-    for (const edge of this.sessionEdges.values()) {
-      if (
-        isEdgeActive(edge) &&
-        (edge.sourceNodeId === nodeId || edge.targetNodeId === nodeId)
-      ) {
-        count += 1;
+  private getAuthorizedReadScopes(
+    consentState: LearningConsentState,
+    nowIso: string
+  ): Set<AssociativeConsentScope> {
+    const readable = new Set<AssociativeConsentScope>();
+    for (const scope of ALL_SCOPES) {
+      const decision = evaluateAssociativeAccess({
+        operation: "read",
+        scope,
+        consentState,
+        storageAvailable: this.adapter.isAvailable(),
+        nowIso,
+      });
+      if (decision.allowed) {
+        readable.add(scope);
       }
     }
+    return readable;
+  }
+
+  private countEdgesForNode(
+    nodeId: string,
+    consentState: LearningConsentState,
+    nowIso: string
+  ): number {
+    const readableScopes = this.getAuthorizedReadScopes(consentState, nowIso);
+    let count = 0;
+
+    if (readableScopes.has("session_ephemeral")) {
+      for (const edge of this.sessionEdges.values()) {
+        if (
+          isEdgeActive(edge) &&
+          readableScopes.has(edge.sourceScope) &&
+          readableScopes.has(edge.targetScope) &&
+          (edge.sourceNodeId === nodeId || edge.targetNodeId === nodeId)
+        ) {
+          count += 1;
+        }
+      }
+    }
+
     for (const scope of PERSISTENT_SCOPES) {
+      if (!readableScopes.has(scope)) continue;
       const loaded = this.loadPartition(scope, nowIso);
       if (loaded.corrupted) continue;
       for (const edge of loaded.snapshot.edges) {
         if (
           isEdgeActive(edge) &&
+          readableScopes.has(edge.sourceScope) &&
+          readableScopes.has(edge.targetScope) &&
           (edge.sourceNodeId === nodeId || edge.targetNodeId === nodeId)
         ) {
           count += 1;
@@ -523,23 +574,31 @@ export class ExperienceGraphEngine {
   private hasDirectedPath(
     startNodeId: string,
     goalNodeId: string,
+    consentState: LearningConsentState,
     nowIso: string
   ): boolean {
     if (startNodeId === goalNodeId) return true;
+    const readableScopes = this.getAuthorizedReadScopes(consentState, nowIso);
     const adjacency = new Map<string, string[]>();
 
     const collectEdges = (edges: readonly AssociativeEdge[]) => {
       for (const edge of edges) {
         if (!isEdgeActive(edge)) continue;
         if (edge.direction !== "directed") continue;
+        if (!readableScopes.has(edge.sourceScope) || !readableScopes.has(edge.targetScope)) {
+          continue;
+        }
         const list = adjacency.get(edge.sourceNodeId) ?? [];
         list.push(edge.targetNodeId);
         adjacency.set(edge.sourceNodeId, list);
       }
     };
 
-    collectEdges(Array.from(this.sessionEdges.values()));
+    if (readableScopes.has("session_ephemeral")) {
+      collectEdges(Array.from(this.sessionEdges.values()));
+    }
     for (const scope of PERSISTENT_SCOPES) {
+      if (!readableScopes.has(scope)) continue;
       const loaded = this.loadPartition(scope, nowIso);
       if (!loaded.corrupted) {
         collectEdges(loaded.snapshot.edges);
@@ -932,7 +991,12 @@ export class ExperienceGraphEngine {
     // Prevenzione cicli diretti su relazioni direzionali
     if (
       sanitized.direction === "directed" &&
-      this.hasDirectedPath(sanitized.targetNodeId, sanitized.sourceNodeId, nowIso)
+      this.hasDirectedPath(
+        sanitized.targetNodeId,
+        sanitized.sourceNodeId,
+        consentState,
+        nowIso
+      )
     ) {
       const cycleReason =
         "Relazione rifiutata: introdurrebbe un ciclo diretto nel grafo associativo.";
@@ -993,8 +1057,16 @@ export class ExperienceGraphEngine {
       };
     }
 
-    const sourceDegree = this.countEdgesForNode(sanitized.sourceNodeId, nowIso);
-    const targetDegree = this.countEdgesForNode(sanitized.targetNodeId, nowIso);
+    const sourceDegree = this.countEdgesForNode(
+      sanitized.sourceNodeId,
+      consentState,
+      nowIso
+    );
+    const targetDegree = this.countEdgesForNode(
+      sanitized.targetNodeId,
+      consentState,
+      nowIso
+    );
     if (
       sourceDegree >= ASSOCIATIVE_LIMITS.MAX_EDGES_PER_NODE ||
       targetDegree >= ASSOCIATIVE_LIMITS.MAX_EDGES_PER_NODE
@@ -1493,8 +1565,7 @@ export class ExperienceGraphEngine {
     const excludedScopes: AssociativeConsentScope[] = [];
 
     for (const scope of candidateScopes) {
-      const loaded = this.loadPartition(scope, nowIso);
-      const decision = evaluateAssociativeAccess({
+      const preDecision = evaluateAssociativeAccess({
         operation: "retrieve",
         scope,
         consentState,
@@ -1502,21 +1573,21 @@ export class ExperienceGraphEngine {
         userTextForSafetyCheck:
           input?.userTextForSafetyCheck ?? options?.userTextForSafetyCheck,
         storageAvailable: this.adapter.isAvailable(),
-        corruptedDataDetected: loaded.corrupted,
         nowIso,
       });
 
-      if (!decision.allowed) {
+      if (!preDecision.allowed) {
         if (
-          decision.blockedBy === "crisis" ||
-          decision.blockedBy === "clinical_or_pii_content" ||
-          decision.blockedBy === "corrupted_data"
+          preDecision.blockedBy === "crisis" ||
+          preDecision.blockedBy === "clinical_or_pii_content" ||
+          preDecision.blockedBy === "invalid_payload" ||
+          preDecision.blockedBy === "internal_error"
         ) {
           return {
             allowed: false,
             failClosed: true,
-            reason: decision.reason,
-            blockedBy: decision.blockedBy,
+            reason: preDecision.reason,
+            blockedBy: preDecision.blockedBy,
             paths: [],
             nodes: [],
             edges: [],
@@ -1525,9 +1596,36 @@ export class ExperienceGraphEngine {
           };
         }
         excludedScopes.push(scope);
-      } else {
-        authorizedScopes.add(scope);
+        continue;
       }
+
+      const loaded = this.loadPartition(scope, nowIso);
+      if (loaded.corrupted) {
+        const corruptDecision = evaluateAssociativeAccess({
+          operation: "retrieve",
+          scope,
+          consentState,
+          crisisBlocked: input?.crisisBlocked ?? options?.crisisBlocked,
+          userTextForSafetyCheck:
+            input?.userTextForSafetyCheck ?? options?.userTextForSafetyCheck,
+          storageAvailable: this.adapter.isAvailable(),
+          corruptedDataDetected: true,
+          nowIso,
+        });
+        return {
+          allowed: false,
+          failClosed: true,
+          reason: corruptDecision.reason,
+          blockedBy: corruptDecision.blockedBy,
+          paths: [],
+          nodes: [],
+          edges: [],
+          excludedScopes: [...candidateScopes],
+          effectiveMaxHops,
+        };
+      }
+
+      authorizedScopes.add(scope);
     }
 
     const nodeById = new Map<string, AssociativeMemoryNode>();
@@ -2252,6 +2350,41 @@ export class ExperienceGraphEngine {
     };
   }
 
+  getAuthorizedSessionNodes(
+    consentState: LearningConsentState,
+    options?: GraphOperationOptions
+  ): AuthorizedSessionNodesResult {
+    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const decision = evaluateAssociativeAccess({
+      operation: "retrieve",
+      scope: "session_ephemeral",
+      consentState,
+      crisisBlocked: options?.crisisBlocked,
+      userTextForSafetyCheck: options?.userTextForSafetyCheck,
+      storageAvailable: this.adapter.isAvailable(),
+      nowIso,
+    });
+
+    if (!decision.allowed) {
+      return {
+        allowed: false,
+        failClosed: true,
+        reason: decision.reason,
+        blockedBy: decision.blockedBy,
+        nodes: [],
+        decision,
+      };
+    }
+
+    return {
+      allowed: true,
+      failClosed: false,
+      reason: "Nodi effimeri di sessione autorizzati recuperati in sola lettura.",
+      nodes: Array.from(this.sessionNodes.values()).map(cloneNode),
+      decision,
+    };
+  }
+
   exportAuthorizedGraph(
     consentState: LearningConsentState,
     options?: GraphExportOptions
@@ -2275,23 +2408,22 @@ export class ExperienceGraphEngine {
         continue;
       }
 
-      const loaded = this.loadPartition(scope, nowIso);
-      const decision = evaluateAssociativeAccess({
+      const preDecision = evaluateAssociativeAccess({
         operation: "export",
         scope,
         consentState,
         crisisBlocked: options?.crisisBlocked,
         userTextForSafetyCheck: options?.userTextForSafetyCheck,
         storageAvailable: this.adapter.isAvailable(),
-        corruptedDataDetected: loaded.corrupted,
         nowIso,
       });
 
-      if (!decision.allowed) {
+      if (!preDecision.allowed) {
         if (
-          decision.blockedBy === "crisis" ||
-          decision.blockedBy === "clinical_or_pii_content" ||
-          decision.blockedBy === "corrupted_data"
+          preDecision.blockedBy === "crisis" ||
+          preDecision.blockedBy === "clinical_or_pii_content" ||
+          preDecision.blockedBy === "invalid_payload" ||
+          preDecision.blockedBy === "internal_error"
         ) {
           return {
             exportType: "aura_experience_graph",
@@ -2299,8 +2431,8 @@ export class ExperienceGraphEngine {
             exportedAt: nowIso,
             allowed: false,
             failClosed: true,
-            reason: decision.reason,
-            blockedBy: decision.blockedBy,
+            reason: preDecision.reason,
+            blockedBy: preDecision.blockedBy,
             includedScopes: [],
             excludedScopes: [...requestedScopes],
             partitions: {},
@@ -2310,6 +2442,34 @@ export class ExperienceGraphEngine {
         }
         excludedScopes.push(scope);
         continue;
+      }
+
+      const loaded = this.loadPartition(scope, nowIso);
+      if (loaded.corrupted) {
+        const corruptDecision = evaluateAssociativeAccess({
+          operation: "export",
+          scope,
+          consentState,
+          crisisBlocked: options?.crisisBlocked,
+          userTextForSafetyCheck: options?.userTextForSafetyCheck,
+          storageAvailable: this.adapter.isAvailable(),
+          corruptedDataDetected: true,
+          nowIso,
+        });
+        return {
+          exportType: "aura_experience_graph",
+          version: 1,
+          exportedAt: nowIso,
+          allowed: false,
+          failClosed: true,
+          reason: corruptDecision.reason,
+          blockedBy: corruptDecision.blockedBy,
+          includedScopes: [],
+          excludedScopes: [...requestedScopes],
+          partitions: {},
+          totalNodes: 0,
+          totalEdges: 0,
+        };
       }
 
       includedScopes.push(scope);

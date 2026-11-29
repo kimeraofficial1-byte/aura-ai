@@ -497,8 +497,8 @@ export class AssociativeRetrievalEngine {
       }
     }
 
-    // Verifica integrità sulle partizioni persistenti candidate (fail-closed su dati corrotti)
-    const persistentToInspect = candidateScopes.filter((s): s is PersistentAssociativeScope =>
+    // Verifica integrità esclusivamente sulle partizioni persistenti autorizzate (fail-closed su dati corrotti)
+    const persistentToInspect = authorizedScopes.filter((s): s is PersistentAssociativeScope =>
       PERSISTENT_SCOPES.includes(s as PersistentAssociativeScope)
     );
     if (persistentToInspect.length > 0) {
@@ -827,7 +827,7 @@ export class AssociativeRetrievalEngine {
       };
     }
 
-    const persistentNodes = new Map<string, AssociativeMemoryNode>();
+    const searchableNodes = new Map<string, AssociativeMemoryNode>();
     if (exported) {
       for (const scope of exported.includedScopes) {
         // Verifica autorizzazione in corso d'opera per ogni partizione
@@ -846,8 +846,46 @@ export class AssociativeRetrievalEngine {
         for (const node of part.nodes) {
           if (!authorizedSet.has(node.consentScope)) continue;
           if (!isNodeEligibleForRetrieval(node, nowMs, includeHypotheses)) continue;
-          persistentNodes.set(node.id, cloneNodeReadOnly(node));
+          searchableNodes.set(node.id, cloneNodeReadOnly(node));
         }
+      }
+    }
+
+    // 1b. Raccolta nodi RAM session_ephemeral se autorizzati (senza mai passare da exportAuthorizedGraph)
+    if (authorizedSet.has("session_ephemeral")) {
+      const sessionNodesRes = this.graphEngine.getAuthorizedSessionNodes(
+        input.consentState,
+        {
+          crisisBlocked: input.crisisBlocked,
+          userTextForSafetyCheck: input.userTextForSafetyCheck ?? input.query,
+          nowIso,
+        }
+      );
+      if (!sessionNodesRes.allowed) {
+        return {
+          allowed: false,
+          failClosed: true,
+          safetyBlocked:
+            sessionNodesRes.blockedBy === "crisis" ||
+            sessionNodesRes.blockedBy === "clinical_or_pii_content",
+          insufficientSignal: false,
+          reason: sessionNodesRes.reason,
+          blockedBy: sessionNodesRes.blockedBy,
+          retrievedAt: nowIso,
+          effectiveMaxHops: validation.effectiveMaxHops,
+          nodes: [],
+          edges: [],
+          items: [],
+          explanations: [],
+          excludedScopes: validation.excludedScopes,
+          accessDecision: validation.accessDecision,
+        };
+      }
+      for (const node of sessionNodesRes.nodes) {
+        if (node.consentScope !== "session_ephemeral") continue;
+        if (!authorizedSet.has(node.consentScope)) continue;
+        if (!isNodeEligibleForRetrieval(node, nowMs, includeHypotheses)) continue;
+        searchableNodes.set(node.id, cloneNodeReadOnly(node));
       }
     }
 
@@ -876,23 +914,20 @@ export class AssociativeRetrievalEngine {
       };
     }
 
-    // 2. Identificazione nodi seed autorizzati
+    // 2. Identificazione nodi seed autorizzati (persistenti + session_ephemeral eleggibili)
     const seedRelevanceById = new Map<string, number>();
     for (const seedId of explicitSeedIds) {
-      const node = persistentNodes.get(seedId);
+      const node = searchableNodes.get(seedId);
       if (node) {
         const lex =
           queryTokens.length > 0 ? computeLexicalRelevance(node, rawQuery, queryTokens) : 1.0;
         seedRelevanceById.set(seedId, Math.max(0.75, lex));
-      } else if (authorizedSet.has("session_ephemeral")) {
-        // Seed potenziale in RAM (verificato tramite findConnectedPaths)
-        seedRelevanceById.set(seedId, 0.85);
       }
     }
 
     if (queryTokens.length > 0) {
       const scoredMatches: Array<{ id: string; score: number }> = [];
-      for (const node of persistentNodes.values()) {
+      for (const node of searchableNodes.values()) {
         const lex = computeLexicalRelevance(node, rawQuery, queryTokens);
         if (lex > 0) {
           scoredMatches.push({ id: node.id, score: lex });
@@ -1011,7 +1046,7 @@ export class AssociativeRetrievalEngine {
     }
 
     const nodeLabelLookup = new Map<string, string>();
-    for (const n of persistentNodes.values()) {
+    for (const n of searchableNodes.values()) {
       nodeLabelLookup.set(n.id, n.label);
     }
     for (const p of pathResult.paths) {
@@ -1059,7 +1094,7 @@ export class AssociativeRetrievalEngine {
       const reliabilities: number[] = [];
 
       const seedId = path.pathNodeIds[0] ?? node.id;
-      const seedNode = persistentNodes.get(seedId);
+      const seedNode = searchableNodes.get(seedId);
       if (seedNode) {
         tags.push(seedNode.provenance.epistemicTag);
         reliabilities.push(seedNode.reliability);
