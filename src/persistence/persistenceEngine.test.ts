@@ -20,10 +20,17 @@ import {
   DataExportManager,
   DataImportManager,
   DataRepository,
+  OPERATIONAL_BACKUP_KEY,
   OPERATIONAL_STORAGE_KEY,
 } from "./dataManagement";
-import { MemoryStorageAdapter } from "./storageAdapters";
-import { CURRENT_SCHEMA_VERSION } from "./types";
+import {
+  LocalStorageAdapter,
+  MemoryStorageAdapter,
+  safeAdapterRemoveItem,
+  safeAdapterSetItem,
+  type MinimalWebStorage,
+} from "./storageAdapters";
+import { CURRENT_SCHEMA_VERSION, type StorageAdapter } from "./types";
 
 test("1 & 2. Creazione, salvataggio e recupero di un piano dopo simulazione di riavvio", () => {
   const sharedStorage = new MemoryStorageAdapter();
@@ -474,4 +481,197 @@ test("V2.11. Revoca consenso memoria AI senza perdita dei dati operativi", () =>
   assert.equal(afterRevoke.getMissions()[0].id, mission.id);
   assert.equal(afterRevoke.getGrowthGoals().length, 1);
   assert.equal(afterRevoke.getGrowthGoals()[0].id, goal.id);
+});
+
+test("C3-B.1. StorageAdapter distingue scrittura riuscita, fallita (Quota/Security) e non verificabile", () => {
+  const map = new Map<string, string>();
+  let mode: "ok" | "quota" | "security" = "ok";
+
+  const webStorage: MinimalWebStorage = {
+    get length() {
+      return map.size;
+    },
+    key: (i) => Array.from(map.keys())[i] ?? null,
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k !== "__aura_storage_probe__") {
+        if (mode === "quota") {
+          const err = new Error("QuotaExceededError: storage is full");
+          err.name = "QuotaExceededError";
+          throw err;
+        }
+        if (mode === "security") {
+          const err = new Error("SecurityError: blocked");
+          err.name = "SecurityError";
+          throw err;
+        }
+      }
+      map.set(k, v);
+    },
+    removeItem: (k) => {
+      if (mode === "security") {
+        const err = new Error("SecurityError: remove blocked");
+        err.name = "SecurityError";
+        throw err;
+      }
+      map.delete(k);
+    },
+  };
+
+  const adapter = new LocalStorageAdapter(webStorage);
+  assert.equal(adapter.trySetItem("k1", "v1").status, "succeeded");
+
+  mode = "quota";
+  const quotaRes = adapter.trySetItem("k2", "v2");
+  assert.equal(quotaRes.ok, false);
+  assert.equal(quotaRes.status, "failed");
+  assert.equal(quotaRes.errorCode, "QUOTA_EXCEEDED");
+
+  mode = "security";
+  const secWrite = adapter.trySetItem("k2", "v2");
+  assert.equal(secWrite.ok, false);
+  assert.equal(secWrite.status, "failed");
+  assert.equal(secWrite.errorCode, "SECURITY_ERROR");
+  const secRemove = adapter.tryRemoveItem("k1");
+  assert.equal(secRemove.ok, false);
+  assert.equal(secRemove.status, "failed");
+  assert.equal(secRemove.errorCode, "SECURITY_ERROR");
+
+  const unavailableAdapter = new LocalStorageAdapter(null);
+  const unvSet = safeAdapterSetItem(unavailableAdapter, "k", "v");
+  assert.equal(unvSet.ok, false);
+  assert.equal(unvSet.status, "unverifiable");
+  assert.equal(unvSet.errorCode, "STORAGE_UNAVAILABLE");
+
+  const unvDel = safeAdapterRemoveItem(unavailableAdapter, "k");
+  assert.equal(unvDel.ok, false);
+  assert.equal(unvDel.status, "unverifiable");
+  assert.equal(unvDel.errorCode, "STORAGE_UNAVAILABLE");
+});
+
+test("C3-B.2. DataRepository preserva la copia precedente valida e mantiene coerenza tra backup e dato principale su QuotaExceededError", () => {
+  const backing = new Map<string, string>();
+  let failPrimaryWrites = false;
+  let failBackupWrites = false;
+
+  const adapter: StorageAdapter = {
+    name: "QuotaTestAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_STORAGE_KEY && failPrimaryWrites) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      if (k === OPERATIONAL_BACKUP_KEY && failBackupWrites) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => backing.delete(k),
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const repo = new DataRepository(adapter);
+  const planA = createPlan({
+    declaredGoal: "Piano valido iniziale",
+    horizon: "weekly",
+    consentEnabled: false,
+  });
+  const savedA = repo.savePlans([planA]);
+  assert.equal(repo.getLastWriteResult()?.ok, true);
+  assert.equal(repo.getPlans().length, 1);
+
+  // Ora simuliamo QuotaExceededError sul salvataggio del secondo piano
+  failPrimaryWrites = true;
+  const planB = createPlan({
+    declaredGoal: "Piano che supera la quota",
+    horizon: "daily",
+    consentEnabled: false,
+  });
+  const afterFailedSave = repo.savePlans([planA, planB]);
+  assert.equal(afterFailedSave.revision, savedA.revision);
+  assert.equal(repo.getLastWriteResult()?.ok, false);
+  assert.equal(repo.getLastWriteResult()?.errorCode, "QUOTA_EXCEEDED");
+  assert.ok(repo.getTechnicalLogs().some((l) => l.event === "snapshot_write_failed"));
+
+  // La copia precedente valida in primario E backup resta intatta e coerente
+  const reloaded = new DataRepository(adapter).getPlans();
+  assert.equal(reloaded.length, 1);
+  assert.equal(reloaded[0].id, planA.id);
+  const rawBackup = backing.get(OPERATIONAL_BACKUP_KEY);
+  assert.ok(rawBackup);
+  assert.ok(rawBackup.includes(planA.id));
+  assert.equal(rawBackup.includes(planB.id), false);
+
+  // Un import fallito su quota non dichiara successo e non sovrascrive i dati esistenti
+  const importer = new DataImportManager();
+  const preview = importer.previewImport(
+    JSON.stringify({
+      exportType: "aura_operational_data",
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      data: { ...savedA, plans: [planB] },
+    }),
+    savedA
+  );
+  assert.equal(preview.valid, true);
+  assert.throws(() => {
+    importer.applyImport(repo, preview, { mode: "overwrite", confirmed: true });
+  }, /QUOTA_EXCEEDED/);
+  assert.equal(repo.getPlans()[0].id, planA.id);
+
+  // Un primario corrotto non sovrascrive il backup valido durante persistSnapshot
+  failPrimaryWrites = false;
+  failBackupWrites = false;
+  backing.set(OPERATIONAL_STORAGE_KEY, "{corrupted-json");
+  failPrimaryWrites = true;
+  repo.persistSnapshot(savedA);
+  const recovered = new DataRepository(adapter).loadSnapshot();
+  assert.equal(recovered.plans.length, 1);
+  assert.equal(recovered.plans[0].id, planA.id);
+});
+
+test("C3-B.3. DataMigrationManager e deleteOperationalData gestiscono errori storage senza crash", () => {
+  const backing = new Map<string, string>();
+  const legacyPlan = createPlan({
+    declaredGoal: "Piano legacy protetto",
+    horizon: "weekly",
+    consentEnabled: false,
+  });
+  backing.set(PLANS_STORAGE_KEY, JSON.stringify([legacyPlan]));
+
+  const adapter: StorageAdapter = {
+    name: "FaultyBackupAndDeleteAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_BACKUP_KEY) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      if (k === OPERATIONAL_STORAGE_KEY) {
+        const err = new Error("SecurityError");
+        err.name = "SecurityError";
+        throw err;
+      }
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const repo = new DataRepository(adapter);
+  const migrated = repo.loadSnapshot();
+  assert.equal(migrated.plans.length, 1);
+  assert.equal(migrated.plans[0].id, legacyPlan.id);
+
+  // Se la cancellazione fallisce per SecurityError, deleteOperationalData ritorna false
+  assert.equal(repo.deleteOperationalData(true), false);
+  assert.equal(repo.getLastWriteResult()?.errorCode, "SECURITY_ERROR");
 });

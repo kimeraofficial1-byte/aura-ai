@@ -71,6 +71,22 @@ export interface TechnicalLogEntry {
   details?: string;
 }
 
+export type StorageWriteStatus = "succeeded" | "failed" | "unverifiable";
+
+export type StorageErrorCode =
+  | "QUOTA_EXCEEDED"
+  | "SECURITY_ERROR"
+  | "STORAGE_UNAVAILABLE"
+  | "WRITE_ERROR";
+
+export interface StorageWriteResult {
+  ok: boolean;
+  status: StorageWriteStatus;
+  errorCode?: StorageErrorCode;
+  errorName?: string;
+  message?: string;
+}
+
 export interface StorageAdapter {
   readonly name: string;
   isAvailable(): boolean;
@@ -78,4 +94,149 @@ export interface StorageAdapter {
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
   keys(): string[];
+  trySetItem?(key: string, value: string): StorageWriteResult;
+  tryRemoveItem?(key: string): StorageWriteResult;
+  getLastWriteResult?(): StorageWriteResult | null;
 }
+
+export type IndexedDbErrorCode =
+  | "QUOTA_EXCEEDED"
+  | "SECURITY_ERROR"
+  | "ABORT_ERROR"
+  | "INVALID_STATE_ERROR"
+  | "VERSION_ERROR"
+  | "BLOCKED_TIMEOUT"
+  | "UNSUPPORTED"
+  | "REJECTED_KEY"
+  | "REJECTED_DOMAIN"
+  | "UNKNOWN_ERROR";
+
+export type IndexedDbClassifiedErrorName =
+  | "QuotaExceededError"
+  | "SecurityError"
+  | "AbortError"
+  | "InvalidStateError"
+  | "VersionError"
+  | "UnknownError";
+
+export type IndexedDbOperationType = "get" | "put" | "delete";
+
+export type IndexedDbOperationStatus =
+  | "succeeded"
+  | "not_found"
+  | "failed"
+  | "unsupported"
+  | "rejected";
+
+export type OperationalMirrorRecordKind =
+  | "active_snapshot"
+  | "deletion_tombstone";
+
+export interface OperationalDeletionTombstone {
+  id: string;
+  recordType: "operational_tombstone";
+  schemaVersion: number;
+  domain: "operational";
+  status: "archived";
+  deletedAt: string;
+  deletedRevision: number;
+  source: RecordSource;
+  scope: "operational_only";
+  reason?: "user_delete";
+}
+
+export type RecoveryValidationErrorCode =
+  | "INVALID_JSON"
+  | "INVALID_ENVELOPE"
+  | "REJECTED_KEY"
+  | "REJECTED_DOMAIN"
+  | "REJECTED_STATUS"
+  | "UNSUPPORTED_FUTURE_SCHEMA"
+  | "INVALID_TOMBSTONE"
+  | "INVALID_PAYLOAD";
+
+export type RecoveryOutcomeStatus =
+  | "recovered_from_mirror"
+  | "recovered_from_backup"
+  | "kept_local"
+  | "already_in_sync"
+  | "no_action_needed"
+  | "blocked_by_tombstone"
+  | "mirror_unavailable"
+  | "validation_error"
+  | "concurrent_mutation_conflict"
+  | "storage_write_failed";
+
+export interface IndexedDbMirrorBaseResult {
+  ok: boolean;
+  operation: IndexedDbOperationType;
+  key: string;
+  status: IndexedDbOperationStatus;
+  errorCode?: IndexedDbErrorCode;
+  errorName?: string;
+  classifiedError?: IndexedDbClassifiedErrorName;
+  validationErrorCode?: RecoveryValidationErrorCode;
+  recordKind?: OperationalMirrorRecordKind;
+  message?: string;
+  blocked?: boolean;
+  timedOut?: boolean;
+  aborted?: boolean;
+  versionChangeDetected?: boolean;
+}
+
+export interface IndexedDbMirrorWriteResult extends IndexedDbMirrorBaseResult {
+  operation: "put" | "delete";
+}
+
+export interface IndexedDbMirrorReadResult extends IndexedDbMirrorBaseResult {
+  operation: "get";
+  found: boolean;
+  value: string | null;
+}
+
+export type IndexedDbMirrorOperationResult =
+  | IndexedDbMirrorWriteResult
+  | IndexedDbMirrorReadResult;
+
+export interface IndexedDbMirrorOptions {
+  dbName?: string;
+  storeName?: string;
+  version?: number;
+  idbFactory?: IDBFactory | null;
+  enabled?: boolean;
+  openTimeoutMs?: number;
+  blockedTimeoutMs?: number;
+  transactionTimeoutMs?: number;
+  maxSupportedSchemaVersion?: number;
+}
+
+export interface IndexedDbMirrorPort {
+  getDbName(): string;
+  getLastResult(): IndexedDbMirrorOperationResult | null;
+  isSupported(): boolean;
+  get(key: string): Promise<IndexedDbMirrorReadResult>;
+  put(key: string, value: string): Promise<IndexedDbMirrorWriteResult>;
+  delete(key: string): Promise<IndexedDbMirrorWriteResult>;
+}
+
+export interface MirrorRecoveryResult {
+  ok: boolean;
+  applied: boolean;
+  status: RecoveryOutcomeStatus;
+  recordKind?: OperationalMirrorRecordKind | null;
+  sourceWinner?: "local" | "backup" | "mirror" | "tombstone" | "none";
+  snapshot?: OperationalDataSnapshot;
+  tombstone?: OperationalDeletionTombstone | null;
+  mirrorResult?: IndexedDbMirrorOperationResult | null;
+  localWriteResult?: StorageWriteResult | null;
+  validationErrorCode?: RecoveryValidationErrorCode;
+  concurrentMutationDetected?: boolean;
+  message?: string;
+}
+
+export interface DataRepositoryOptions {
+  idbMirror?: IndexedDbMirrorPort | IndexedDbMirrorOptions | null | false;
+  disableIndexedDb?: boolean;
+  isolated?: boolean;
+}
+

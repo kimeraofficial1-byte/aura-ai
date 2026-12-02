@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, AlertCircle, AudioLines, Brain, CalendarCheck, Check, ChevronRight, Cpu, Database, HeartPulse, History, Lightbulb, Mic, Moon, RotateCcw, Send, Settings2, ShieldCheck, Sparkles, Waves, X } from "lucide-react";
+import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { AuraDataCenter } from "./components/AuraDataCenter";
 import { CognitiveActionCard } from "./components/CognitiveActionCard";
 import { EmotionIndicator } from "./components/EmotionIndicator";
@@ -12,9 +13,16 @@ import { PlanningDashboard } from "./components/PlanningDashboard";
 import { ProactiveDashboard } from "./components/ProactiveDashboard";
 import {
   routeChatMessageWithCoordinator,
+  type ChatCognitiveRouteOutcome,
   type PendingCognitiveAction,
 } from "./cognitive/chatBridge";
 import { CognitiveCoordinator } from "./cognitive/cognitiveCoordinator";
+import {
+  ConsentLifecycleService,
+  getConsentLifecycleService,
+  type ConsentLifecycleSnapshot,
+} from "./cognitive/consentLifecycleService";
+import { ExperienceGraphEngine } from "./cognitive/experienceGraphEngine";
 import { DataRepository } from "./persistence/dataManagement";
 import { VoiceConversationPanel } from "./components/VoiceConversationPanel";
 import {
@@ -27,9 +35,6 @@ import {
   transitionTaskStatus,
 } from "./planning/planningEngine";
 import type { PersonalPlan, PlanHorizon, TaskStatus } from "./planning/types";
-import { orchestratePersonalContext } from "./context/contextOrchestrator";
-import { formatOrchestratedContextForGemini } from "./context/geminiContextAdapter";
-import { buildEmotionalTrendSummaryForGemini } from "./emotion/empathy";
 import type { EmotionCategory, EmotionalAnalysis, EmotionalTrendEntry } from "./emotion/types";
 import {
   addGrowthGoalStep,
@@ -47,13 +52,15 @@ import type {
   PersonalInsightsResult,
 } from "./growth/types";
 import {
-  buildMemorySummaryForGemini,
   createEmptyLongTermMemory,
   dedupeAndCap,
   extractLongTermMemoryUpdate,
   syncCompletedMissionsToMemory,
 } from "./memory/extractor";
-import { isSafeForLongTermMemory } from "./memory/privacyFilter";
+import {
+  isCrisisOrClinicalContent,
+  isSafeForLongTermMemory,
+} from "./memory/privacyFilter";
 import { AuraMemoryStore } from "./memory/storage";
 import type { CheckInRecord, LongTermMemory } from "./memory/types";
 import {
@@ -71,8 +78,13 @@ import {
   requestAdaptiveMissions,
   requestPersonalInsights,
   sendAuraChatMessage,
+  type SendAuraChatOptions,
 } from "./services/auraClient";
-import type { ChatHistoryItem } from "./types/aura";
+import type {
+  AuraChatRequest,
+  AuraChatResponse,
+  ChatHistoryItem,
+} from "./types/aura";
 import { HandsFreeSessionManager } from "./voice/handsFreeSession";
 import { AuraVoiceEngine } from "./voice/voiceEngine";
 import type {
@@ -83,7 +95,7 @@ import type {
   VoiceSynthesisStatus,
 } from "./voice/types";
 
-type Message = ChatHistoryItem & { time: string };
+export type Message = ChatHistoryItem & { time: string };
 
 function mapMoodToEmotionCategory(mood: string): EmotionCategory {
   switch (mood) {
@@ -159,26 +171,653 @@ function createInitialMessages(): Message[] {
   ];
 }
 
+export interface ConsentPreCheckResult {
+  verifiable: boolean;
+  canPersistPersonal: boolean;
+  snapshot: ConsentLifecycleSnapshot | null;
+}
+
+export interface ConsentPostAwaitCheckResult extends ConsentPreCheckResult {
+  fresh: boolean;
+  staleEpoch: boolean;
+}
+
+export function isVerifiedPersonalWriteAllowed(
+  snapshot: ConsentLifecycleSnapshot | null,
+  crisisBlocked: boolean
+): boolean {
+  if (!snapshot || crisisBlocked) return false;
+  if (!snapshot.storageAvailable) return false;
+  if (snapshot.corrupted || snapshot.aiMemoryCorrupted) return false;
+  return snapshot.consentState.aiMemoryConsent === true;
+}
+
+export function verifyConsentSnapshotForPersonalOp(
+  consentService: ConsentLifecycleService,
+  crisisBlocked: boolean
+): ConsentPreCheckResult {
+  try {
+    const snapshot = consentService.getSnapshot({ crisisBlocked });
+    const verifiable =
+      snapshot.storageAvailable === true &&
+      !snapshot.corrupted &&
+      !snapshot.aiMemoryCorrupted;
+    return {
+      verifiable,
+      canPersistPersonal: isVerifiedPersonalWriteAllowed(snapshot, crisisBlocked),
+      snapshot,
+    };
+  } catch {
+    return {
+      verifiable: false,
+      canPersistPersonal: false,
+      snapshot: null,
+    };
+  }
+}
+
+export function revalidateConsentAfterAwait(
+  consentService: ConsentLifecycleService,
+  initialSnapshot: ConsentLifecycleSnapshot | null,
+  crisisBlocked: boolean
+): ConsentPostAwaitCheckResult {
+  if (!initialSnapshot) {
+    return {
+      fresh: false,
+      staleEpoch: true,
+      verifiable: false,
+      canPersistPersonal: false,
+      snapshot: null,
+    };
+  }
+  try {
+    const fresh = consentService.isSnapshotFresh(initialSnapshot);
+    const access = consentService.assertAccess({
+      operation: "write",
+      scope: "ai_memory",
+      expectedEpoch: initialSnapshot.consentEpoch,
+      crisisBlocked,
+    });
+    const snapshot = access.snapshot;
+    const verifiable =
+      snapshot.storageAvailable === true &&
+      !snapshot.corrupted &&
+      !snapshot.aiMemoryCorrupted;
+    const canPersistPersonal =
+      fresh &&
+      verifiable &&
+      access.allowed &&
+      !access.failClosed &&
+      !access.staleEpoch &&
+      isVerifiedPersonalWriteAllowed(snapshot, crisisBlocked);
+    return {
+      fresh,
+      staleEpoch: access.staleEpoch || !fresh,
+      verifiable,
+      canPersistPersonal,
+      snapshot,
+    };
+  } catch {
+    return {
+      fresh: false,
+      staleEpoch: true,
+      verifiable: false,
+      canPersistPersonal: false,
+      snapshot: null,
+    };
+  }
+}
+
+export function buildNeutralChatRequestPayload(
+  cleanMessage: string,
+  historySnapshot: ReadonlyArray<ChatHistoryItem>
+): AuraChatRequest {
+  return {
+    message: cleanMessage,
+    history: historySnapshot
+      .slice(-14)
+      .map((m) => ({ role: m.role, text: m.text, time: m.time })),
+    context: {},
+  };
+}
+
+export type GuardedAiReplyOutcome =
+  | {
+      status: "invalidated_by_lifecycle";
+      persisted: false;
+      postCheck: ConsentPostAwaitCheckResult;
+    }
+  | {
+      status: "completed";
+      persisted: boolean;
+      data: AuraChatResponse;
+      finalMessages: Message[];
+      trendEntry: EmotionalTrendEntry | null;
+      nextTrends: EmotionalTrendEntry[] | null;
+      nextLongTerm: LongTermMemory | null;
+      postCheck: ConsentPostAwaitCheckResult;
+    };
+
+export async function executeGuardedAiReplyTurn(params: {
+  consentService: ConsentLifecycleService;
+  memoryStore: AuraMemoryStore;
+  cleanMessage: string;
+  historySnapshot: Message[];
+  updatedMessagesWithUser: Message[];
+  crisisBlocked: boolean;
+  longTermMemory: LongTermMemory;
+  sendChatFn?: (
+    payload: AuraChatRequest,
+    options?: SendAuraChatOptions
+  ) => Promise<AuraChatResponse>;
+  isStillCurrentTurn?: () => boolean;
+  onStreamingAnalysis?: (analysis: EmotionalAnalysis) => void;
+  onStreamingChunk?: (accumulated: string) => void;
+  onInvalidatedMidStream?: () => void;
+}): Promise<GuardedAiReplyOutcome> {
+  const preCheck = verifyConsentSnapshotForPersonalOp(
+    params.consentService,
+    params.crisisBlocked
+  );
+  const initialEpoch = preCheck.snapshot?.consentEpoch;
+  const isTurnValidNow = () => {
+    if (params.isStillCurrentTurn && !params.isStillCurrentTurn()) return false;
+    if (!preCheck.snapshot || initialEpoch === undefined) return false;
+    try {
+      return params.consentService.isSnapshotFresh(preCheck.snapshot);
+    } catch {
+      return false;
+    }
+  };
+
+  const payload = buildNeutralChatRequestPayload(
+    params.cleanMessage,
+    params.historySnapshot
+  );
+  const sendChat = params.sendChatFn ?? sendAuraChatMessage;
+  let midStreamInvalidated = false;
+
+  const data = await sendChat(payload, {
+    onAnalysis: (analysis) => {
+      if (!isTurnValidNow()) {
+        if (!midStreamInvalidated) {
+          midStreamInvalidated = true;
+          params.onInvalidatedMidStream?.();
+        }
+        return;
+      }
+      params.onStreamingAnalysis?.(analysis);
+    },
+    onChunk: (accumulated) => {
+      if (!isTurnValidNow()) {
+        if (!midStreamInvalidated) {
+          midStreamInvalidated = true;
+          params.onInvalidatedMidStream?.();
+        }
+        return;
+      }
+      params.onStreamingChunk?.(accumulated);
+    },
+  });
+
+  const effectiveCrisis = params.crisisBlocked || Boolean(data.crisisDetected);
+  const postCheck = revalidateConsentAfterAwait(
+    params.consentService,
+    preCheck.snapshot,
+    effectiveCrisis
+  );
+
+  if (
+    !postCheck.fresh ||
+    postCheck.staleEpoch ||
+    (params.isStillCurrentTurn && !params.isStillCurrentTurn())
+  ) {
+    return {
+      status: "invalidated_by_lifecycle",
+      persisted: false,
+      postCheck,
+    };
+  }
+
+  const assistantMsg: Message = {
+    role: "assistant",
+    text: data.reply,
+    time: now(),
+  };
+  const finalMessages = [...params.updatedMessagesWithUser, assistantMsg];
+
+  let trendEntry: EmotionalTrendEntry | null = null;
+  let nextTrends: EmotionalTrendEntry[] | null = null;
+  let nextLongTerm: LongTermMemory | null = null;
+  let persisted = false;
+
+  const safeText = isSafeForLongTermMemory(params.cleanMessage);
+  if (!data.crisisDetected && data.emotionalAnalysis && safeText) {
+    trendEntry = createTrendEntryFromAnalysis(data.emotionalAnalysis);
+  }
+
+  if (
+    postCheck.verifiable &&
+    postCheck.canPersistPersonal &&
+    !data.crisisDetected &&
+    safeText
+  ) {
+    if (trendEntry) {
+      nextTrends = params.memoryStore.saveEmotionalTrend(trendEntry, {
+        rawText: params.cleanMessage,
+        crisisDetected: false,
+      });
+    }
+    const shortSaved = params.memoryStore.saveShortTermMemory(finalMessages);
+    const extracted = extractLongTermMemoryUpdate({
+      current: params.longTermMemory,
+      userMessage: params.cleanMessage,
+      crisisDetected: data.crisisDetected,
+    });
+    if (extracted !== params.longTermMemory) {
+      nextLongTerm = extracted;
+      params.memoryStore.saveLongTermMemory(extracted);
+    }
+    persisted = shortSaved;
+  }
+
+  return {
+    status: "completed",
+    persisted,
+    data,
+    finalMessages,
+    trendEntry,
+    nextTrends,
+    nextLongTerm,
+    postCheck,
+  };
+}
+
+export function executeGuardedCheckinSave(params: {
+  consentService: ConsentLifecycleService;
+  memoryStore: AuraMemoryStore;
+  mood: string;
+  stress: number;
+  crisisBlocked: boolean;
+  dateIso?: string;
+}): {
+  persisted: boolean;
+  verifiable: boolean;
+  consentActive: boolean;
+  record: CheckInRecord;
+  trendEntry: EmotionalTrendEntry;
+  savedCheckIns?: CheckInRecord[];
+  savedTrends?: EmotionalTrendEntry[];
+} {
+  const dateIso = params.dateIso ?? new Date().toISOString();
+  const record: CheckInRecord = { date: dateIso, stress: params.stress, mood: params.mood };
+  const trendEntry = createTrendEntryFromCheckIn(params.mood, params.stress, dateIso);
+
+  const check = verifyConsentSnapshotForPersonalOp(
+    params.consentService,
+    params.crisisBlocked
+  );
+  let writeAllowed = false;
+  try {
+    const access = params.consentService.assertAccess({
+      operation: "write",
+      scope: "ai_memory",
+      expectedEpoch: check.snapshot?.consentEpoch,
+      crisisBlocked: params.crisisBlocked,
+    });
+    writeAllowed =
+      check.verifiable &&
+      access.allowed &&
+      !access.failClosed &&
+      !access.staleEpoch &&
+      isVerifiedPersonalWriteAllowed(access.snapshot, params.crisisBlocked);
+  } catch {
+    writeAllowed = false;
+  }
+
+  if (!writeAllowed) {
+    return {
+      persisted: false,
+      verifiable: check.verifiable,
+      consentActive: check.canPersistPersonal,
+      record,
+      trendEntry,
+    };
+  }
+
+  const savedCheckIns = params.memoryStore.saveCheckIn(record);
+  const checkInWriteOk = params.memoryStore.getLastWriteResult()?.ok ?? true;
+  const savedTrends = params.memoryStore.saveEmotionalTrend(trendEntry);
+  const trendWriteOk = params.memoryStore.getLastWriteResult()?.ok ?? true;
+  return {
+    persisted: checkInWriteOk && trendWriteOk,
+    verifiable: true,
+    consentActive: true,
+    record,
+    trendEntry,
+    savedCheckIns,
+    savedTrends,
+  };
+}
+
+export function executeGuardedMissionSync(params: {
+  consentService: ConsentLifecycleService;
+  dataRepository: DataRepository;
+  memoryStore: AuraMemoryStore;
+  nextMissions: AdaptiveMission[];
+  currentLongTermMemory: LongTermMemory;
+  expectedEpoch?: number;
+  crisisBlocked: boolean;
+}): {
+  syncedToMemory: boolean;
+  verifiable: boolean;
+  consentActive: boolean;
+  nextLongTermMemory?: LongTermMemory;
+} {
+  params.dataRepository.saveMissions(params.nextMissions);
+
+  const check = verifyConsentSnapshotForPersonalOp(
+    params.consentService,
+    params.crisisBlocked
+  );
+  let writeAllowed = false;
+  try {
+    const access = params.consentService.assertAccess({
+      operation: "write",
+      scope: "ai_memory",
+      expectedEpoch: params.expectedEpoch ?? check.snapshot?.consentEpoch,
+      crisisBlocked: params.crisisBlocked,
+    });
+    writeAllowed =
+      check.verifiable &&
+      access.allowed &&
+      !access.failClosed &&
+      !access.staleEpoch &&
+      isVerifiedPersonalWriteAllowed(access.snapshot, params.crisisBlocked);
+  } catch {
+    writeAllowed = false;
+  }
+
+  if (!writeAllowed) {
+    return {
+      syncedToMemory: false,
+      verifiable: check.verifiable,
+      consentActive: check.canPersistPersonal,
+    };
+  }
+
+  const completedTitles = params.nextMissions
+    .filter((m) => m.status === "completata")
+    .map((m) => m.title);
+  const synced = syncCompletedMissionsToMemory(
+    params.currentLongTermMemory,
+    completedTitles
+  );
+  if (synced !== params.currentLongTermMemory) {
+    params.memoryStore.saveLongTermMemory(synced);
+    return {
+      syncedToMemory: true,
+      verifiable: true,
+      consentActive: true,
+      nextLongTermMemory: synced,
+    };
+  }
+
+  return {
+    syncedToMemory: false,
+    verifiable: true,
+    consentActive: true,
+  };
+}
+
+export function executeGuardedGrowthGoalsSync(params: {
+  consentService: ConsentLifecycleService;
+  dataRepository: DataRepository;
+  memoryStore: AuraMemoryStore;
+  nextGoals: GrowthGoal[];
+  currentLongTermMemory: LongTermMemory;
+  expectedEpoch?: number;
+  crisisBlocked: boolean;
+}): {
+  syncedToMemory: boolean;
+  verifiable: boolean;
+  consentActive: boolean;
+  nextLongTermMemory?: LongTermMemory;
+} {
+  params.dataRepository.saveGrowthGoals(params.nextGoals);
+
+  const check = verifyConsentSnapshotForPersonalOp(
+    params.consentService,
+    params.crisisBlocked
+  );
+  let writeAllowed = false;
+  try {
+    const access = params.consentService.assertAccess({
+      operation: "write",
+      scope: "ai_memory",
+      expectedEpoch: params.expectedEpoch ?? check.snapshot?.consentEpoch,
+      crisisBlocked: params.crisisBlocked,
+    });
+    writeAllowed =
+      check.verifiable &&
+      access.allowed &&
+      !access.failClosed &&
+      !access.staleEpoch &&
+      isVerifiedPersonalWriteAllowed(access.snapshot, params.crisisBlocked);
+  } catch {
+    writeAllowed = false;
+  }
+
+  if (!writeAllowed) {
+    return {
+      syncedToMemory: false,
+      verifiable: check.verifiable,
+      consentActive: check.canPersistPersonal,
+    };
+  }
+
+  const activeTitles = dedupeAndCap(
+    params.nextGoals.filter((g) => g.status === "attivo").map((g) => g.title)
+  );
+  const nextLongTerm: LongTermMemory = {
+    ...params.currentLongTermMemory,
+    goalsAndStrategies: activeTitles,
+    updatedAt: new Date().toISOString(),
+  };
+  params.memoryStore.saveLongTermMemory(nextLongTerm);
+  return {
+    syncedToMemory: true,
+    verifiable: true,
+    consentActive: true,
+    nextLongTermMemory: params.memoryStore.getLongTermMemory(),
+  };
+}
+
+export type GuardedCoordinatorOutcome =
+  | {
+      status: "invalidated_by_lifecycle";
+      persisted: false;
+      postCheck: ConsentPostAwaitCheckResult;
+    }
+  | {
+      status: "stream_gemini";
+      routed: ChatCognitiveRouteOutcome;
+      postCheck: ConsentPostAwaitCheckResult;
+    }
+  | {
+      status: "direct";
+      routed: ChatCognitiveRouteOutcome;
+      persisted: boolean;
+      finalMessages: Message[];
+      postCheck: ConsentPostAwaitCheckResult;
+    };
+
+export async function executeGuardedCoordinatorTurn(params: {
+  coordinator: CognitiveCoordinator;
+  consentService: ConsentLifecycleService;
+  memoryStore: AuraMemoryStore;
+  cleanInput: string;
+  nextMessagesWithUser: Message[];
+  crisisBlocked: boolean;
+  activeTab: string;
+  isStillCurrentTurn?: () => boolean;
+}): Promise<GuardedCoordinatorOutcome> {
+  const preCheck = verifyConsentSnapshotForPersonalOp(
+    params.consentService,
+    params.crisisBlocked
+  );
+
+  const routed = await routeChatMessageWithCoordinator(params.coordinator, {
+    input: params.cleanInput,
+    consentEnabled: preCheck.canPersistPersonal,
+    crisisBlocked: params.crisisBlocked,
+    sessionContext: {
+      activeTab: params.activeTab,
+    },
+  });
+
+  const postCheck = revalidateConsentAfterAwait(
+    params.consentService,
+    preCheck.snapshot,
+    params.crisisBlocked || Boolean(routed.crisisDetected)
+  );
+
+  if (
+    !postCheck.fresh ||
+    postCheck.staleEpoch ||
+    (params.isStillCurrentTurn && !params.isStillCurrentTurn())
+  ) {
+    return {
+      status: "invalidated_by_lifecycle",
+      persisted: false,
+      postCheck,
+    };
+  }
+
+  if (routed.mode === "stream_gemini") {
+    return {
+      status: "stream_gemini",
+      routed,
+      postCheck,
+    };
+  }
+
+  const replyText = routed.reply ?? routed.result.summary;
+  const assistantMsg: Message = { role: "assistant", text: replyText, time: now() };
+  const finalMessages = [...params.nextMessagesWithUser, assistantMsg];
+
+  let persisted = false;
+  if (
+    postCheck.verifiable &&
+    postCheck.canPersistPersonal &&
+    !routed.crisisDetected &&
+    isSafeForLongTermMemory(params.cleanInput)
+  ) {
+    persisted = params.memoryStore.saveShortTermMemory(finalMessages);
+  }
+
+  return {
+    status: "direct",
+    routed,
+    persisted,
+    finalMessages,
+    postCheck,
+  };
+}
+
+export async function executeGuardedConfirmAction(params: {
+  coordinator: CognitiveCoordinator;
+  consentService: ConsentLifecycleService;
+  action: PendingCognitiveAction;
+  crisisBlocked: boolean;
+  isStillCurrentTurn?: () => boolean;
+}): Promise<
+  | {
+      status: "invalidated_by_lifecycle";
+      postCheck: ConsentPostAwaitCheckResult;
+    }
+  | {
+      status: "completed";
+      routed: ChatCognitiveRouteOutcome;
+      postCheck: ConsentPostAwaitCheckResult;
+    }
+> {
+  const preCheck = verifyConsentSnapshotForPersonalOp(
+    params.consentService,
+    params.crisisBlocked
+  );
+
+  const routed = await routeChatMessageWithCoordinator(params.coordinator, {
+    input: params.action.originalInput,
+    consentEnabled: preCheck.canPersistPersonal,
+    crisisBlocked: params.crisisBlocked,
+    approvedOperationIds: [params.action.operationId],
+    explicitSteps: params.action.explicitSteps,
+  });
+
+  const postCheck = revalidateConsentAfterAwait(
+    params.consentService,
+    preCheck.snapshot,
+    params.crisisBlocked || Boolean(routed.crisisDetected)
+  );
+
+  if (
+    !postCheck.fresh ||
+    postCheck.staleEpoch ||
+    (params.isStillCurrentTurn && !params.isStillCurrentTurn())
+  ) {
+    return {
+      status: "invalidated_by_lifecycle",
+      postCheck,
+    };
+  }
+
+  return {
+    status: "completed",
+    routed,
+    postCheck,
+  };
+}
+
 export default function App() {
   const memoryStore = useMemo(() => new AuraMemoryStore(), []);
+  const experienceGraph = useMemo(() => new ExperienceGraphEngine(), []);
+  const consentService = useMemo(
+    () =>
+      getConsentLifecycleService({
+        memoryStore,
+        experienceGraph,
+      }),
+    [memoryStore, experienceGraph]
+  );
 
-  const [consent, setConsent] = useState<boolean>(() => memoryStore.getConsent().enabled);
+  const initialConsentAllowed = useMemo(
+    () => verifyConsentSnapshotForPersonalOp(consentService, false).canPersistPersonal,
+    [consentService]
+  );
+
+  const [consent, setConsent] = useState<boolean>(initialConsentAllowed);
   const [longTermMemory, setLongTermMemory] = useState<LongTermMemory>(() =>
-    memoryStore.getConsent().enabled
+    initialConsentAllowed
       ? memoryStore.getLongTermMemory()
       : createEmptyLongTermMemory()
   );
   const [checkIns, setCheckIns] = useState<CheckInRecord[]>(() =>
-    memoryStore.getConsent().enabled ? memoryStore.getCheckIns() : []
+    initialConsentAllowed ? memoryStore.getCheckIns() : []
   );
   const [emotionalTrends, setEmotionalTrends] = useState<EmotionalTrendEntry[]>(() =>
-    memoryStore.getConsent().enabled ? memoryStore.getEmotionalTrends() : []
+    initialConsentAllowed ? memoryStore.getEmotionalTrends() : []
   );
 
   const dataRepository = useMemo(() => new DataRepository(), []);
   const cognitiveCoordinator = useMemo(
-    () => new CognitiveCoordinator({ repository: dataRepository, memoryStore }),
-    [dataRepository, memoryStore]
+    () =>
+      new CognitiveCoordinator(
+        { repository: dataRepository, memoryStore },
+        undefined,
+        consentService
+      ),
+    [dataRepository, memoryStore, consentService]
   );
   const [pendingCognitiveAction, setPendingCognitiveAction] =
     useState<PendingCognitiveAction | null>(null);
@@ -187,7 +826,7 @@ export default function App() {
     dataRepository.getPlans().map((p) => detectOverdueTasks(p))
   );
   const [messages, setMessages] = useState<Message[]>(() => {
-    if (!memoryStore.getConsent().enabled) return createInitialMessages();
+    if (!initialConsentAllowed) return createInitialMessages();
     const restored = memoryStore.getShortTermMemory().messages;
     return restored.length > 0 ? restored : createInitialMessages();
   });
@@ -198,12 +837,12 @@ export default function App() {
   const [chatError, setChatError] = useState<string | null>(null);
   const [lastFailedMessage, setLastFailedMessage] = useState<string | null>(null);
   const [stress, setStress] = useState<number>(() => {
-    if (!memoryStore.getConsent().enabled) return 5;
+    if (!initialConsentAllowed) return 5;
     const saved = memoryStore.getCheckIns();
     return saved.length > 0 ? saved[saved.length - 1].stress : 5;
   });
   const [mood, setMood] = useState<string>(() => {
-    if (!memoryStore.getConsent().enabled) return "Così così";
+    if (!initialConsentAllowed) return "Così così";
     const saved = memoryStore.getCheckIns();
     return saved.length > 0 ? saved[saved.length - 1].mood : "Così così";
   });
@@ -214,7 +853,7 @@ export default function App() {
   const [growthGoals, setGrowthGoals] = useState<GrowthGoal[]>(() => {
     const saved = dataRepository.getGrowthGoals();
     if (saved.length > 0) return saved;
-    if (!memoryStore.getConsent().enabled) return [];
+    if (!initialConsentAllowed) return [];
     const legacyTitles = memoryStore.getLongTermMemory().goalsAndStrategies;
     const migratedFromTitles = legacyTitles
       .map((t) => createGrowthGoal({ title: t }))
@@ -259,7 +898,46 @@ export default function App() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef(input);
   inputRef.current = input;
+  const missionsRef = useRef(missions);
+  missionsRef.current = missions;
+  const growthGoalsRef = useRef(growthGoals);
+  growthGoalsRef.current = growthGoals;
+  const plansRef = useRef(plans);
+  plansRef.current = plans;
+  const activeTurnTokenRef = useRef(0);
+  const lastObservedEpochRef = useRef(consentService.getSnapshot().consentEpoch);
   const sendMessageRef = useRef<(value?: string) => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    const unsub = consentService.subscribe((nextSnap) => {
+      const aiOn =
+        nextSnap.storageAvailable === true &&
+        !nextSnap.corrupted &&
+        !nextSnap.aiMemoryCorrupted &&
+        nextSnap.consentState.aiMemoryConsent === true;
+      const epochChanged = nextSnap.consentEpoch !== lastObservedEpochRef.current;
+      lastObservedEpochRef.current = nextSnap.consentEpoch;
+      setConsent(aiOn);
+      if (!aiOn || epochChanged) {
+        activeTurnTokenRef.current += 1;
+      }
+      if (!aiOn) {
+        voiceEngine.cancelProgressiveResponse(setSynthesisStatus);
+        voiceEngine.notifyProcessingEnd();
+        setStreamingReply("");
+        setLongTermMemory(createEmptyLongTermMemory());
+        setInsightsResult(null);
+        setEmotionalTrends([]);
+        setLatestAnalysis(null);
+        setCheckIns([]);
+      }
+    });
+    const detachStorage = consentService.attachWindowStorageListener();
+    return () => {
+      unsub();
+      detachStorage();
+    };
+  }, [consentService, voiceEngine]);
 
   useEffect(() => {
     handsFreeManager.setCallbacks({
@@ -457,8 +1135,11 @@ export default function App() {
   async function requestAiReply(
     cleanMessage: string,
     historySnapshot: Message[],
-    updatedMessagesWithUser: Message[]
+    updatedMessagesWithUser: Message[],
+    turnToken?: number
   ) {
+    const myTurnToken =
+      turnToken !== undefined ? turnToken : ++activeTurnTokenRef.current;
     setBusy(true);
     voiceEngine.notifyProcessingStart();
     setStreamingReply("");
@@ -487,62 +1168,48 @@ export default function App() {
     });
 
     try {
-      const memorySummary = buildMemorySummaryForGemini({
-        consentEnabled: consent,
-        memory: longTermMemory,
-        checkIns,
-      });
-      const emotionalTrendSummary = buildEmotionalTrendSummaryForGemini({
-        consentEnabled: consent,
-        trends: emotionalTrends,
-      });
-      const orchestrated = orchestratePersonalContext({
-        userMessage: cleanMessage,
-        history: historySnapshot.slice(-14),
-        consentEnabled: consent,
+      const outcome = await executeGuardedAiReplyTurn({
+        consentService,
+        memoryStore,
+        cleanMessage,
+        historySnapshot,
+        updatedMessagesWithUser,
         crisisBlocked: sessionCrisisBlocked,
-        currentMood: mood,
-        currentStress: stress,
-        availableMinutes,
-        energyLevel,
         longTermMemory,
-        checkIns,
-        latestEmotionalAnalysis: latestAnalysis,
-        emotionalTrends,
-        missions,
-        growthGoals,
-      });
-      const orchestratedContextSummary = formatOrchestratedContextForGemini(orchestrated);
-
-      const data = await sendAuraChatMessage(
-        {
-          message: cleanMessage,
-          history: historySnapshot.slice(-14).map((m) => ({ role: m.role, text: m.text, time: m.time })),
-          context: {
-            mood,
-            stress,
-            completedMissions: completed,
-            totalMissions: activeMissionCount,
-            memorySummary,
-            emotionalTrendSummary,
-            orchestratedContextSummary,
-          },
+        isStillCurrentTurn: () => activeTurnTokenRef.current === myTurnToken,
+        onStreamingAnalysis: (analysis) => {
+          setLatestAnalysis(analysis);
         },
-        {
-          onAnalysis: (analysis) => {
-            setLatestAnalysis(analysis);
-          },
-          onChunk: (accumulated) => {
-            setStreamingReply(accumulated);
-            if (progressiveEnabled) {
-              voiceEngine.pushProgressiveAccumulatedText(accumulated);
-            }
-          },
-        }
-      );
+        onStreamingChunk: (accumulated) => {
+          setStreamingReply(accumulated);
+          if (progressiveEnabled) {
+            voiceEngine.pushProgressiveAccumulatedText(accumulated);
+          }
+        },
+        onInvalidatedMidStream: () => {
+          voiceEngine.cancelProgressiveResponse(setSynthesisStatus);
+          setStreamingReply("");
+        },
+      });
 
-      const assistantMsg: Message = { role: "assistant", text: data.reply, time: now() };
-      const finalMessages = [...updatedMessagesWithUser, assistantMsg];
+      if (outcome.status === "invalidated_by_lifecycle") {
+        voiceEngine.cancelProgressiveResponse(setSynthesisStatus);
+        voiceEngine.notifyProcessingEnd();
+        setStreamingReply("");
+        setStatus("SISTEMA ONLINE");
+        if (!outcome.postCheck.verifiable || !outcome.postCheck.canPersistPersonal) {
+          setConsent(false);
+        }
+        return;
+      }
+
+      const { data, finalMessages, trendEntry, nextTrends, nextLongTerm, postCheck } =
+        outcome;
+
+      if (!postCheck.verifiable) {
+        setConsent(false);
+      }
+
       setStreamingReply("");
       setMessages(finalMessages);
       setLastFailedMessage(null);
@@ -554,31 +1221,15 @@ export default function App() {
       } else if (data.emotionalAnalysis) {
         setSessionCrisisBlocked(false);
         setLatestAnalysis(data.emotionalAnalysis);
-        if (isSafeForLongTermMemory(cleanMessage)) {
-          const trendEntry = createTrendEntryFromAnalysis(data.emotionalAnalysis);
-          if (consent) {
-            const nextTrends = memoryStore.saveEmotionalTrend(trendEntry, {
-              rawText: cleanMessage,
-              crisisDetected: false,
-            });
-            setEmotionalTrends(nextTrends);
-          } else {
-            setEmotionalTrends((prev) => [...prev, trendEntry].slice(-60));
-          }
+        if (nextTrends) {
+          setEmotionalTrends(nextTrends);
+        } else if (trendEntry && !postCheck.canPersistPersonal) {
+          setEmotionalTrends((prev) => [...prev, trendEntry].slice(-60));
         }
       }
 
-      if (consent && !data.crisisDetected && isSafeForLongTermMemory(cleanMessage)) {
-        memoryStore.saveShortTermMemory(finalMessages);
-        const nextLongTerm = extractLongTermMemoryUpdate({
-          current: longTermMemory,
-          userMessage: cleanMessage,
-          crisisDetected: data.crisisDetected,
-        });
-        if (nextLongTerm !== longTermMemory) {
-          setLongTermMemory(nextLongTerm);
-          memoryStore.saveLongTermMemory(nextLongTerm);
-        }
+      if (nextLongTerm) {
+        setLongTermMemory(nextLongTerm);
       }
 
       voiceEngine.notifyProcessingEnd();
@@ -591,6 +1242,10 @@ export default function App() {
       voiceEngine.cancelProgressiveResponse(setSynthesisStatus);
       voiceEngine.notifyProcessingEnd();
       setStreamingReply("");
+      if (activeTurnTokenRef.current !== myTurnToken) {
+        setStatus("SISTEMA ONLINE");
+        return;
+      }
       const errMsg =
         error instanceof AuraClientError
           ? error.message
@@ -615,10 +1270,14 @@ export default function App() {
 
   function syncOperationalStateFromRepository() {
     const snap = dataRepository.loadSnapshot();
-    setPlans(snap.plans.map((p) => detectOverdueTasks(p)));
+    const nextPlans = snap.plans.map((p) => detectOverdueTasks(p));
+    plansRef.current = nextPlans;
+    setPlans(nextPlans);
     if (snap.missions.length > 0) {
+      missionsRef.current = snap.missions;
       setMissions(snap.missions);
     }
+    growthGoalsRef.current = snap.growthGoals;
     setGrowthGoals(snap.growthGoals);
   }
 
@@ -626,6 +1285,7 @@ export default function App() {
     const clean = value.trim();
     if (!clean || busy) return;
     stopListening();
+    const myTurnToken = ++activeTurnTokenRef.current;
     const historySnapshot = messages;
     const userMsg: Message = { role: "user", text: clean, time: now() };
     const nextMessages = [...messages, userMsg];
@@ -636,20 +1296,33 @@ export default function App() {
     setChatError(null);
 
     try {
-      const routed = await routeChatMessageWithCoordinator(cognitiveCoordinator, {
-        input: clean,
-        consentEnabled: consent,
+      const guarded = await executeGuardedCoordinatorTurn({
+        coordinator: cognitiveCoordinator,
+        consentService,
+        memoryStore,
+        cleanInput: clean,
+        nextMessagesWithUser: nextMessages,
         crisisBlocked: sessionCrisisBlocked,
-        sessionContext: {
-          recentMood: mood,
-          recentStress: stress,
-          activeTab: tab,
-        },
+        activeTab: tab,
+        isStillCurrentTurn: () => activeTurnTokenRef.current === myTurnToken,
       });
 
-      if (routed.mode === "stream_gemini") {
-        await requestAiReply(clean, historySnapshot, nextMessages);
+      if (guarded.status === "invalidated_by_lifecycle") {
+        setPendingCognitiveAction(null);
+        if (!guarded.postCheck.verifiable || !guarded.postCheck.canPersistPersonal) {
+          setConsent(false);
+        }
         return;
+      }
+
+      if (guarded.status === "stream_gemini") {
+        await requestAiReply(clean, historySnapshot, nextMessages, myTurnToken);
+        return;
+      }
+
+      const { routed, finalMessages, postCheck } = guarded;
+      if (!postCheck.verifiable) {
+        setConsent(false);
       }
 
       if (routed.crisisDetected) {
@@ -664,18 +1337,12 @@ export default function App() {
       }
 
       const replyText = routed.reply ?? routed.result.summary;
-      const assistantMsg: Message = { role: "assistant", text: replyText, time: now() };
-      const finalMessages = [...nextMessages, assistantMsg];
       setMessages(finalMessages);
       syncOperationalStateFromRepository();
-
-      if (consent && !routed.crisisDetected && isSafeForLongTermMemory(clean)) {
-        memoryStore.saveShortTermMemory(finalMessages);
-      }
-
       speakText(replyText, false);
     } catch {
-      await requestAiReply(clean, historySnapshot, nextMessages);
+      if (activeTurnTokenRef.current !== myTurnToken) return;
+      await requestAiReply(clean, historySnapshot, nextMessages, myTurnToken);
     }
   }
   sendMessageRef.current = sendMessage;
@@ -683,18 +1350,25 @@ export default function App() {
   async function handleConfirmCognitiveAction() {
     if (!pendingCognitiveAction || busy) return;
     const action = pendingCognitiveAction;
+    const myTurnToken = ++activeTurnTokenRef.current;
     setBusy(true);
     try {
-      const routed = await routeChatMessageWithCoordinator(cognitiveCoordinator, {
-        input: action.originalInput,
-        consentEnabled: consent,
+      const outcome = await executeGuardedConfirmAction({
+        coordinator: cognitiveCoordinator,
+        consentService,
+        action,
         crisisBlocked: sessionCrisisBlocked,
-        approvedOperationIds: [action.operationId],
-        explicitSteps: action.explicitSteps,
+        isStillCurrentTurn: () => activeTurnTokenRef.current === myTurnToken,
       });
       setPendingCognitiveAction(null);
+      if (outcome.status === "invalidated_by_lifecycle") {
+        if (!outcome.postCheck.verifiable || !outcome.postCheck.canPersistPersonal) {
+          setConsent(false);
+        }
+        return;
+      }
       syncOperationalStateFromRepository();
-      const replyText = routed.reply ?? routed.result.summary;
+      const replyText = outcome.routed.reply ?? outcome.routed.result.summary;
       setMessages((prev) => [
         ...prev,
         { role: "assistant", text: replyText, time: now() },
@@ -727,73 +1401,99 @@ export default function App() {
   }
 
   function saveCheckin() {
-    const record: CheckInRecord = { date: new Date().toISOString(), stress, mood };
-    const trendEntry = createTrendEntryFromCheckIn(mood, stress, record.date);
-    if (consent) {
-      const updated = memoryStore.saveCheckIn(record);
-      setCheckIns(updated);
-      const updatedTrends = memoryStore.saveEmotionalTrend(trendEntry);
-      setEmotionalTrends(updatedTrends);
-    } else {
-      setCheckIns((prev) => [...prev, record].slice(-60));
-      setEmotionalTrends((prev) => [...prev, trendEntry].slice(-60));
+    const res = executeGuardedCheckinSave({
+      consentService,
+      memoryStore,
+      mood,
+      stress,
+      crisisBlocked: sessionCrisisBlocked,
+    });
+    if (!res.verifiable) {
+      setConsent(false);
+    }
+    if (res.persisted && res.savedCheckIns && res.savedTrends) {
+      setCheckIns(res.savedCheckIns);
+      setEmotionalTrends(res.savedTrends);
+    } else if (!sessionCrisisBlocked) {
+      setCheckIns((prev) => [...prev, res.record].slice(-60));
+      setEmotionalTrends((prev) => [...prev, res.trendEntry].slice(-60));
     }
     setTab("progress");
   }
 
-  function persistMissionsAndSync(nextMissions: AdaptiveMission[], currentConsent = consent) {
-    dataRepository.saveMissions(nextMissions);
-    if (!currentConsent) return;
-    const completedTitles = nextMissions
-      .filter((m) => m.status === "completata")
-      .map((m) => m.title);
-    const synced = syncCompletedMissionsToMemory(longTermMemory, completedTitles);
-    if (synced !== longTermMemory) {
-      setLongTermMemory(synced);
-      memoryStore.saveLongTermMemory(synced);
+  function persistMissionsAndSync(
+    nextMissions: AdaptiveMission[],
+    expectedEpoch?: number
+  ) {
+    const syncRes = executeGuardedMissionSync({
+      consentService,
+      dataRepository,
+      memoryStore,
+      nextMissions,
+      currentLongTermMemory: longTermMemory,
+      expectedEpoch,
+      crisisBlocked: sessionCrisisBlocked,
+    });
+    if (!syncRes.verifiable) {
+      setConsent(false);
+    }
+    if (syncRes.nextLongTermMemory) {
+      setLongTermMemory(syncRes.nextLongTermMemory);
     }
   }
 
   function handleTransitionMissionStatus(id: string, nextStatus: MissionStatus) {
-    setMissions((prev) => {
-      const next = prev.map((m) =>
-        m.id === id ? transitionMissionStatus(m, nextStatus) : m
-      );
-      persistMissionsAndSync(next);
-      return next;
-    });
+    const next = missionsRef.current.map((m) =>
+      m.id === id ? transitionMissionStatus(m, nextStatus) : m
+    );
+    missionsRef.current = next;
+    setMissions(next);
+    persistMissionsAndSync(next);
   }
 
   function handleEditMission(
     id: string,
     patch: { title?: string; description?: string; estimatedMinutes?: number }
   ) {
-    setMissions((prev) => {
-      const next = prev.map((m) =>
-        m.id === id ? updateMissionDetails(m, patch) : m
-      );
-      persistMissionsAndSync(next);
-      return next;
-    });
+    const next = missionsRef.current.map((m) =>
+      m.id === id ? updateMissionDetails(m, patch) : m
+    );
+    missionsRef.current = next;
+    setMissions(next);
+    persistMissionsAndSync(next);
   }
 
   async function handleGenerateMissions(focusNote?: string) {
     if (generatingMissions || sessionCrisisBlocked) return;
     setGeneratingMissions(true);
     setMissionNotice(null);
+    const preCheck = verifyConsentSnapshotForPersonalOp(
+      consentService,
+      sessionCrisisBlocked
+    );
+    const trimmedFocus = focusNote?.trim();
+    const safetyOnlyFocus =
+      trimmedFocus && isCrisisOrClinicalContent(trimmedFocus)
+        ? trimmedFocus
+        : undefined;
+
     try {
+      // Opzione B (C1): esclude dati personali dalle chiamate verso il server/Gemini
       const result = await requestAdaptiveMissions({
         availableMinutes,
         energyLevel,
-        goals: activeGoals,
-        preferences: consent ? longTermMemory.preferences : [],
-        recentMood: mood,
-        recentStress: stress,
-        emotionalAnalysis: latestAnalysis,
-        consentEnabled: consent,
-        existingMissions: missions,
-        focusNote: focusNote?.trim() || undefined,
+        goals: [],
+        preferences: [],
+        consentEnabled: false,
+        existingMissions: [],
+        focusNote: safetyOnlyFocus,
       });
+
+      const postCheck = revalidateConsentAfterAwait(
+        consentService,
+        preCheck.snapshot,
+        sessionCrisisBlocked || Boolean(result.blockedBySafety)
+      );
 
       if (result.blockedBySafety) {
         setSessionCrisisBlocked(true);
@@ -805,12 +1505,16 @@ export default function App() {
         result.askUserPreference ? result.preferencePrompt ?? null : null
       );
 
-      setMissions((prev) => {
-        const kept = prev.filter((m) => m.status !== "proposta");
-        const next = [...kept, ...result.missions];
-        persistMissionsAndSync(next);
-        return next;
-      });
+      const expectedEpoch = preCheck.snapshot?.consentEpoch;
+      if (!postCheck.verifiable || !postCheck.canPersistPersonal) {
+        setConsent(false);
+      }
+
+      const kept = missionsRef.current.filter((m) => m.status !== "proposta");
+      const next = [...kept, ...result.missions];
+      missionsRef.current = next;
+      setMissions(next);
+      persistMissionsAndSync(next, expectedEpoch);
 
       setMissionNotice(
         result.fallbackUsed
@@ -818,56 +1522,64 @@ export default function App() {
           : "Nuove missioni del giorno calibrate sul tuo contesto."
       );
     } catch {
+      const postCheck = revalidateConsentAfterAwait(
+        consentService,
+        preCheck.snapshot,
+        sessionCrisisBlocked
+      );
+      const canUseConsentedPrefs =
+        postCheck.fresh && postCheck.verifiable && postCheck.canPersistPersonal;
+      const currentMissions = missionsRef.current;
       const local = generateAdaptiveMissionsLocal({
         availableMinutes,
         energyLevel,
         goals: activeGoals,
-        preferences: consent ? longTermMemory.preferences : [],
+        preferences: canUseConsentedPrefs ? longTermMemory.preferences : [],
         recentMood: mood,
         recentStress: stress,
         emotionalAnalysis: latestAnalysis,
-        consentEnabled: consent,
-        existingMissions: missions,
-        focusNote: focusNote?.trim() || undefined,
+        consentEnabled: canUseConsentedPrefs,
+        existingMissions: currentMissions,
+        focusNote: trimmedFocus || undefined,
       });
       setMissionPreferencePrompt(
         local.askUserPreference ? local.preferencePrompt ?? null : null
       );
-      setMissions((prev) => {
-        const kept = prev.filter((m) => m.status !== "proposta");
-        const next = [...kept, ...local.missions];
-        persistMissionsAndSync(next);
-        return next;
-      });
+      const kept = currentMissions.filter((m) => m.status !== "proposta");
+      const next = [...kept, ...local.missions];
+      missionsRef.current = next;
+      setMissions(next);
+      persistMissionsAndSync(next, preCheck.snapshot?.consentEpoch);
       setMissionNotice("Missioni calibrate localmente in base al tuo contesto.");
     } finally {
       setGeneratingMissions(false);
     }
   }
 
-  function persistGrowthGoals(nextGoals: GrowthGoal[], currentConsent = consent) {
-    dataRepository.saveGrowthGoals(nextGoals);
-    if (!currentConsent) return;
-    const activeTitles = dedupeAndCap(
-      nextGoals.filter((g) => g.status === "attivo").map((g) => g.title)
-    );
-    const nextLongTerm: LongTermMemory = {
-      ...longTermMemory,
-      goalsAndStrategies: activeTitles,
-      updatedAt: new Date().toISOString(),
-    };
-    memoryStore.saveLongTermMemory(nextLongTerm);
-    setLongTermMemory(memoryStore.getLongTermMemory());
+  function persistGrowthGoals(nextGoals: GrowthGoal[]) {
+    const syncRes = executeGuardedGrowthGoalsSync({
+      consentService,
+      dataRepository,
+      memoryStore,
+      nextGoals,
+      currentLongTermMemory: longTermMemory,
+      crisisBlocked: sessionCrisisBlocked,
+    });
+    if (!syncRes.verifiable) {
+      setConsent(false);
+    }
+    if (syncRes.nextLongTermMemory) {
+      setLongTermMemory(syncRes.nextLongTermMemory);
+    }
   }
 
   function handleCreateGrowthGoal(title: string, description?: string): boolean {
     const created = createGrowthGoal({ title, description });
     if (!created) return false;
-    setGrowthGoals((prev) => {
-      const next = [...prev, created];
-      persistGrowthGoals(next);
-      return next;
-    });
+    const next = [...growthGoalsRef.current, created];
+    growthGoalsRef.current = next;
+    setGrowthGoals(next);
+    persistGrowthGoals(next);
     return true;
   }
 
@@ -875,98 +1587,137 @@ export default function App() {
     id: string,
     patch: { title?: string; description?: string }
   ) {
-    setGrowthGoals((prev) => {
-      const next = prev.map((g) => (g.id === id ? updateGrowthGoal(g, patch) : g));
-      persistGrowthGoals(next);
-      return next;
-    });
+    const next = growthGoalsRef.current.map((g) =>
+      g.id === id ? updateGrowthGoal(g, patch) : g
+    );
+    growthGoalsRef.current = next;
+    setGrowthGoals(next);
+    persistGrowthGoals(next);
   }
 
   function handleChangeGrowthGoalStatus(id: string, nextStatus: GrowthGoalStatus) {
-    setGrowthGoals((prev) => {
-      const next = prev.map((g) =>
-        g.id === id ? setGrowthGoalStatus(g, nextStatus) : g
-      );
-      persistGrowthGoals(next);
-      return next;
-    });
+    const next = growthGoalsRef.current.map((g) =>
+      g.id === id ? setGrowthGoalStatus(g, nextStatus) : g
+    );
+    growthGoalsRef.current = next;
+    setGrowthGoals(next);
+    persistGrowthGoals(next);
   }
 
   function handleDeleteGrowthGoal(id: string) {
-    setGrowthGoals((prev) => {
-      const next = deleteGrowthGoal(prev, id);
-      persistGrowthGoals(next);
-      return next;
-    });
+    const next = deleteGrowthGoal(growthGoalsRef.current, id);
+    growthGoalsRef.current = next;
+    setGrowthGoals(next);
+    persistGrowthGoals(next);
   }
 
   function handleAddGrowthGoalStep(goalId: string, stepTitle: string): boolean {
     let added = false;
-    setGrowthGoals((prev) => {
-      const next = prev.map((g) => {
-        if (g.id !== goalId) return g;
-        const updated = addGrowthGoalStep(g, stepTitle);
-        if (updated !== g) added = true;
-        return updated;
-      });
-      persistGrowthGoals(next);
-      return next;
+    const next = growthGoalsRef.current.map((g) => {
+      if (g.id !== goalId) return g;
+      const updated = addGrowthGoalStep(g, stepTitle);
+      if (updated !== g) added = true;
+      return updated;
     });
+    if (added) {
+      growthGoalsRef.current = next;
+      setGrowthGoals(next);
+      persistGrowthGoals(next);
+    }
     return added;
   }
 
   function handleToggleGrowthGoalStep(goalId: string, stepId: string) {
-    setGrowthGoals((prev) => {
-      const next = prev.map((g) =>
-        g.id === goalId ? toggleGrowthGoalStep(g, stepId) : g
-      );
-      persistGrowthGoals(next);
-      return next;
-    });
+    const next = growthGoalsRef.current.map((g) =>
+      g.id === goalId ? toggleGrowthGoalStep(g, stepId) : g
+    );
+    growthGoalsRef.current = next;
+    setGrowthGoals(next);
+    persistGrowthGoals(next);
   }
 
   function handleRemoveGrowthGoalStep(goalId: string, stepId: string) {
-    setGrowthGoals((prev) => {
-      const next = prev.map((g) =>
-        g.id === goalId ? removeGrowthGoalStep(g, stepId) : g
-      );
-      persistGrowthGoals(next);
-      return next;
-    });
+    const next = growthGoalsRef.current.map((g) =>
+      g.id === goalId ? removeGrowthGoalStep(g, stepId) : g
+    );
+    growthGoalsRef.current = next;
+    setGrowthGoals(next);
+    persistGrowthGoals(next);
   }
 
   async function handleRefreshPersonalInsights(focusPrompt?: string) {
     if (generatingInsights || sessionCrisisBlocked) return;
     setGeneratingInsights(true);
-    try {
-      const res = await requestPersonalInsights({
-        goals: growthGoals,
-        preferences: consent ? longTermMemory.preferences : [],
-        missions,
-        checkIns,
-        emotionalTrends: consent ? emotionalTrends : [],
-        latestAnalysis,
-        consentEnabled: consent,
-        focusPrompt: focusPrompt?.trim() || undefined,
-      });
+    const preCheck = verifyConsentSnapshotForPersonalOp(
+      consentService,
+      sessionCrisisBlocked
+    );
+    const trimmedPrompt = focusPrompt?.trim();
+    const safetyOnlyPrompt =
+      trimmedPrompt && isCrisisOrClinicalContent(trimmedPrompt)
+        ? trimmedPrompt
+        : undefined;
 
-      if (res.blockedBySafety) {
-        setSessionCrisisBlocked(true);
-        setInsightsResult(res);
+    try {
+      // Opzione B (C1): invia al server esclusivamente un eventuale segnale safety-only,
+      // senza goals, preferences, missions, checkIns, emotionalTrends o consentEnabled=true.
+      if (safetyOnlyPrompt) {
+        const safetyRes = await requestPersonalInsights({
+          goals: [],
+          preferences: [],
+          missions: [],
+          checkIns: [],
+          emotionalTrends: [],
+          latestAnalysis: null,
+          consentEnabled: false,
+          focusPrompt: safetyOnlyPrompt,
+        });
+        if (safetyRes.blockedBySafety) {
+          setSessionCrisisBlocked(true);
+          setInsightsResult(safetyRes);
+          return;
+        }
+      }
+
+      const postCheck = revalidateConsentAfterAwait(
+        consentService,
+        preCheck.snapshot,
+        sessionCrisisBlocked
+      );
+      if (!postCheck.fresh) {
+        setConsent(postCheck.canPersistPersonal);
         return;
       }
 
-      setInsightsResult(res);
-    } catch {
+      const canUseConsented = postCheck.verifiable && postCheck.canPersistPersonal;
       const local = generateLocalPersonalInsights({
         goals: growthGoals,
-        preferences: consent ? longTermMemory.preferences : [],
+        preferences: canUseConsented ? longTermMemory.preferences : [],
         missions,
         checkIns,
-        emotionalTrends: consent ? emotionalTrends : [],
+        emotionalTrends: canUseConsented ? emotionalTrends : [],
         latestAnalysis,
-        consentEnabled: consent,
-        focusPrompt: focusPrompt?.trim() || undefined,
+        consentEnabled: canUseConsented,
+        focusPrompt: trimmedPrompt || undefined,
+      });
+      setInsightsResult(local);
+    } catch {
+      const postCheck = revalidateConsentAfterAwait(
+        consentService,
+        preCheck.snapshot,
+        sessionCrisisBlocked
+      );
+      if (!postCheck.fresh) return;
+      const canUseConsented = postCheck.verifiable && postCheck.canPersistPersonal;
+      const local = generateLocalPersonalInsights({
+        goals: growthGoals,
+        preferences: canUseConsented ? longTermMemory.preferences : [],
+        missions,
+        checkIns,
+        emotionalTrends: canUseConsented ? emotionalTrends : [],
+        latestAnalysis,
+        consentEnabled: canUseConsented,
+        focusPrompt: trimmedPrompt || undefined,
       });
       setInsightsResult(local);
     } finally {
@@ -981,17 +1732,27 @@ export default function App() {
   function handleRemoveGoal(index: number) {
     const titleToRemove = activeGoals[index];
     if (!titleToRemove) return;
-    setGrowthGoals((prev) => {
-      const next = prev.filter((g) => g.title !== titleToRemove);
-      persistGrowthGoals(next);
-      return next;
-    });
+    const next = growthGoalsRef.current.filter((g) => g.title !== titleToRemove);
+    growthGoalsRef.current = next;
+    setGrowthGoals(next);
+    persistGrowthGoals(next);
   }
 
   function handleToggleConsent(nextEnabled: boolean) {
-    memoryStore.setConsent(nextEnabled);
-    setConsent(nextEnabled);
+    activeTurnTokenRef.current += 1;
     if (nextEnabled) {
+      const granted = consentService.grantAiMemoryConsent();
+      const postGrantCheck = verifyConsentSnapshotForPersonalOp(
+        consentService,
+        sessionCrisisBlocked
+      );
+      const effective =
+        granted.allowed &&
+        !granted.failClosed &&
+        postGrantCheck.verifiable &&
+        postGrantCheck.canPersistPersonal;
+      setConsent(effective);
+      if (!effective) return;
       const safeMessages = messages.filter((m) => isSafeForLongTermMemory(m.text));
       memoryStore.saveShortTermMemory(
         safeMessages.length > 0 ? safeMessages : createInitialMessages()
@@ -1012,7 +1773,12 @@ export default function App() {
       checkIns.forEach((c) => memoryStore.saveCheckIn(c));
       emotionalTrends.forEach((t) => memoryStore.saveEmotionalTrend(t));
     } else {
-      // Revoca del consenso AI: rimuove solo la memoria personale AI, preservando i dati operativi
+      // Revoca del consenso AI: invalida subito eventuali risposte in-flight, pulisce Memoria AI e partizione associativa ai_memory
+      voiceEngine.cancelProgressiveResponse(setSynthesisStatus);
+      voiceEngine.notifyProcessingEnd();
+      setStreamingReply("");
+      consentService.revokeAiMemoryConsent();
+      setConsent(false);
       setLongTermMemory(createEmptyLongTermMemory());
       setInsightsResult(null);
       setEmotionalTrends([]);
@@ -1022,14 +1788,32 @@ export default function App() {
   }
 
   function handleUpdateLongTermMemory(next: LongTermMemory) {
-    if (!consent) return;
+    const check = verifyConsentSnapshotForPersonalOp(
+      consentService,
+      sessionCrisisBlocked
+    );
+    if (!check.verifiable || !check.canPersistPersonal) {
+      setConsent(false);
+      return;
+    }
     memoryStore.saveLongTermMemory(next);
     setLongTermMemory(memoryStore.getLongTermMemory());
   }
 
   function handleDeleteMemory() {
-    // Cancella solo la memoria personale AI, preservando piani, missioni e obiettivi operativi
+    // Invalida subito turni in-flight e cancella solo la memoria personale AI
+    activeTurnTokenRef.current += 1;
+    voiceEngine.cancelProgressiveResponse(setSynthesisStatus);
+    voiceEngine.notifyProcessingEnd();
+    setStreamingReply("");
     memoryStore.clearAllPersonalMemory();
+    consentService.clearAuthorizedScope("ai_memory", {
+      explicitClearRequested: true,
+      crisisBlocked: sessionCrisisBlocked,
+    });
+    consentService.clearSessionEphemeral(undefined, {
+      crisisBlocked: sessionCrisisBlocked,
+    });
     setLongTermMemory(createEmptyLongTermMemory());
     setMessages(createInitialMessages());
     setCheckIns([]);
@@ -1046,11 +1830,14 @@ export default function App() {
   }
 
   function updatePlansState(updater: (prev: PersonalPlan[]) => PersonalPlan[]) {
-    setPlans((prev) => {
-      const next = updater(prev);
+    const next = updater(plansRef.current);
+    plansRef.current = next;
+    setPlans(next);
+    try {
       dataRepository.savePlans(next);
-      return next;
-    });
+    } catch {
+      // Mantiene stato sessione senza crash React in caso di errore storage
+    }
   }
 
   function handleCreatePlan(input: {
@@ -1101,42 +1888,56 @@ export default function App() {
   }
 
   function handleExportPlans() {
-    const json = exportPlansData(plans, consent);
-    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `aura-piani-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    try {
+      const json = exportPlansData(plans, consent);
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `aura-piani-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      // Protezione fail-safe da errori export DOM/Blob
+    }
   }
 
   function handleDeleteAllPlans() {
-    clearPlansFromStorage();
+    try {
+      clearPlansFromStorage();
+      dataRepository.savePlans([]);
+    } catch {
+      // Non blocca il reset UI
+    }
+    plansRef.current = [];
     setPlans([]);
   }
 
   function handleExportData() {
-    const bundle = memoryStore.exportBundle({
-      shortTermMessages: messages,
-      longTermMemory,
-      checkIns,
-      emotionalTrends,
-      missions,
-      growthGoals,
-    });
-    const json = JSON.stringify(bundle, null, 2);
-    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `aura-dati-personali-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    try {
+      const bundle = memoryStore.exportBundle({
+        shortTermMessages: messages,
+        longTermMemory,
+        checkIns,
+        emotionalTrends,
+        missions,
+        growthGoals,
+      });
+      const json = JSON.stringify(bundle, null, 2);
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `aura-dati-personali-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      // Protezione fail-safe da errori export DOM/Blob
+    }
   }
 
   return <div className="app-shell">
@@ -1185,167 +1986,250 @@ export default function App() {
         </div>
       </header>
 
-      {tab === "overview" && <section className="content">
-        <div className="welcome-row"><div><div className="eyebrow"><span className="tiny-orb"/> IL TUO SPAZIO PERSONALE</div><h1>Buongiorno.<br/><span>Come stai oggi?</span></h1><p>Prendiamoci un momento per capire di cosa hai bisogno.</p></div>
-          <div className={"aura-orb " + (speaking ? "speaking" : "")}><div className="orb-core"><Waves size={34}/></div><div className="orb-ring ring-one"/><div className="orb-ring ring-two"/><div className="orb-ring ring-three"/></div>
-        </div>
-        <div className="grid two">
-          <div className="panel checkin-panel"><div className="panel-head"><div><span className="eyebrow">CHECK-IN QUOTIDIANO</span><h2>Facciamo il punto</h2></div><span className="panel-icon"><HeartPulse size={19}/></span></div>
-            <label className="field-label">Come descriveresti il tuo umore?</label>
-            <div className="mood-options">{["Sereno","Bene","Così così","Teso","Giù"].map(m => <button key={m} className={mood === m ? "mood selected" : "mood"} onClick={() => setMood(m)}>{m}</button>)}</div>
-            <div className="range-head"><label className="field-label">Quanto stress senti oggi?</label><strong>{stress}/10</strong></div>
-            <input className="stress-range" type="range" min="0" max="10" value={stress} onChange={e => setStress(Number(e.target.value))}/>
-            <div className="range-labels"><span>Per niente</span><span>Molto</span></div>
-            <button className="primary-btn full" onClick={saveCheckin}>Salva check-in <ChevronRight size={17}/></button>
-          </div>
-          <div className="panel talk-panel"><div className="panel-head"><div><span className="eyebrow">AURA CORE</span><h2>Parliamone</h2></div><span className="panel-icon"><AudioLines size={19}/></span></div>
-            <p className="talk-copy">Puoi raccontarmi cosa ti passa per la testa. Ti ascolterò senza giudicare e ti aiuterò a individuare un prossimo piccolo passo.</p>
-            <div className="voice-visual"><div className="voice-bars">{Array.from({length:25}, (_,i)=><i key={i} style={{height: `${10 + ((i*17)%29)}px`}}/>)}</div><span>{speaking ? "AURA STA PARLANDO" : "PRONTA AD ASCOLTARTI"}</span></div>
-            <div className="talk-actions"><button className="primary-btn" onClick={() => setTab("chat")}>Apri conversazione <ChevronRight size={17}/></button><button className="round-btn" onClick={startListening} aria-label="Parla con AURA"><Mic size={19}/></button></div>
-          </div>
-        </div>
-        <div className="section-title"><div><span className="eyebrow">IL TUO EQUILIBRIO</span><h2>Oggi, in sintesi</h2></div><button className="text-btn" onClick={() => setTab("progress")}>Vedi progressi <ChevronRight size={15}/></button></div>
-        <div className="grid three">
-          <div className="metric-card"><div className="metric-top"><span>STRESS PERCEPITO</span><Activity size={17}/></div><div className="metric-value">{stress}<small>/10</small></div><span className={`metric-status ${stressColor}`}>{stressLabel}</span><div className="mini-track"><i style={{width:`${stress*10}%`}}/></div></div>
-          <div className="metric-card"><div className="metric-top"><span>MISSIONI COMPLETATE</span><Check size={17}/></div><div className="metric-value">{completed}<small>/{activeMissionCount}</small></div><span className="metric-caption">Piccoli passi, senza fretta</span><div className="mini-track"><i style={{width:`${Math.round((completed/activeMissionCount)*100)}%`}}/></div></div>
-          <div className="metric-card"><div className="metric-top"><span>STATO AURA</span><Sparkles size={17}/></div><div className="metric-value text-value">Presente</div><span className="metric-caption">Pronta quando vuoi</span><div className="status-line"><i/> {consent ? "Gemini AI + Memoria attiva" : "Gemini AI · Memoria disattivata"}</div></div>
-        </div>
-        <div className="disclaimer"><ShieldCheck size={17}/><span>AURA è uno strumento di supporto al benessere, non formula diagnosi e non sostituisce uno psicologo o un servizio di emergenza.</span></div>
-      </section>}
+      {tab === "overview" && (
+        <AppErrorBoundary scope="section" sectionTitle="Panoramica" resetKeys={[tab]}>
+          <section className="content">
+            <div className="welcome-row"><div><div className="eyebrow"><span className="tiny-orb"/> IL TUO SPAZIO PERSONALE</div><h1>Buongiorno.<br/><span>Come stai oggi?</span></h1><p>Prendiamoci un momento per capire di cosa hai bisogno.</p></div>
+              <div className={"aura-orb " + (speaking ? "speaking" : "")}><div className="orb-core"><Waves size={34}/></div><div className="orb-ring ring-one"/><div className="orb-ring ring-two"/><div className="orb-ring ring-three"/></div>
+            </div>
+            <div className="grid two">
+              <div className="panel checkin-panel"><div className="panel-head"><div><span className="eyebrow">CHECK-IN QUOTIDIANO</span><h2>Facciamo il punto</h2></div><span className="panel-icon"><HeartPulse size={19}/></span></div>
+                <label className="field-label">Come descriveresti il tuo umore?</label>
+                <div className="mood-options">{["Sereno","Bene","Così così","Teso","Giù"].map(m => <button key={m} className={mood === m ? "mood selected" : "mood"} onClick={() => setMood(m)}>{m}</button>)}</div>
+                <div className="range-head"><label className="field-label">Quanto stress senti oggi?</label><strong>{stress}/10</strong></div>
+                <input className="stress-range" type="range" min="0" max="10" value={stress} onChange={e => setStress(Number(e.target.value))}/>
+                <div className="range-labels"><span>Per niente</span><span>Molto</span></div>
+                <button className="primary-btn full" onClick={saveCheckin}>Salva check-in <ChevronRight size={17}/></button>
+              </div>
+              <div className="panel talk-panel"><div className="panel-head"><div><span className="eyebrow">AURA CORE</span><h2>Parliamone</h2></div><span className="panel-icon"><AudioLines size={19}/></span></div>
+                <p className="talk-copy">Puoi raccontarmi cosa ti passa per la testa. Ti ascolterò senza giudicare e ti aiuterò a individuare un prossimo piccolo passo.</p>
+                <div className="voice-visual"><div className="voice-bars">{Array.from({length:25}, (_,i)=><i key={i} style={{height: `${10 + ((i*17)%29)}px`}}/>)}</div><span>{speaking ? "AURA STA PARLANDO" : "PRONTA AD ASCOLTARTI"}</span></div>
+                <div className="talk-actions"><button className="primary-btn" onClick={() => setTab("chat")}>Apri conversazione <ChevronRight size={17}/></button><button className="round-btn" onClick={startListening} aria-label="Parla con AURA"><Mic size={19}/></button></div>
+              </div>
+            </div>
+            <div className="section-title"><div><span className="eyebrow">IL TUO EQUILIBRIO</span><h2>Oggi, in sintesi</h2></div><button className="text-btn" onClick={() => setTab("progress")}>Vedi progressi <ChevronRight size={15}/></button></div>
+            <div className="grid three">
+              <div className="metric-card"><div className="metric-top"><span>STRESS PERCEPITO</span><Activity size={17}/></div><div className="metric-value">{stress}<small>/10</small></div><span className={`metric-status ${stressColor}`}>{stressLabel}</span><div className="mini-track"><i style={{width:`${stress*10}%`}}/></div></div>
+              <div className="metric-card"><div className="metric-top"><span>MISSIONI COMPLETATE</span><Check size={17}/></div><div className="metric-value">{completed}<small>/{activeMissionCount}</small></div><span className="metric-caption">Piccoli passi, senza fretta</span><div className="mini-track"><i style={{width:`${Math.round((completed/activeMissionCount)*100)}%`}}/></div></div>
+              <div className="metric-card"><div className="metric-top"><span>STATO AURA</span><Sparkles size={17}/></div><div className="metric-value text-value">Presente</div><span className="metric-caption">Pronta quando vuoi</span><div className="status-line"><i/> {consent ? "Gemini AI + Memoria attiva" : "Gemini AI · Memoria disattivata"}</div></div>
+            </div>
+            <div className="disclaimer"><ShieldCheck size={17}/><span>AURA è uno strumento di supporto al benessere, non formula diagnosi e non sostituisce uno psicologo o un servizio di emergenza.</span></div>
+          </section>
+        </AppErrorBoundary>
+      )}
 
-      {tab === "chat" && <section className="content chat-content">
-        <div className="chat-heading">
-          <div>
-            <span className="eyebrow">AURA CORE / SESSIONE PRIVATA</span>
-            <h1>Conversazione</h1>
-            <p>Uno spazio per esprimerti liberamente.</p>
-          </div>
-          <div className="mini-aura"><Waves size={21}/></div>
-        </div>
-        {latestAnalysis && <EmotionIndicator analysis={latestAnalysis} />}
-        <VoiceConversationPanel
-          capabilities={voiceCapabilities}
-          voiceModeEnabled={voiceModeEnabled}
-          autoSpeakResponses={autoSpeakResponses}
-          recognitionStatus={recognitionStatus}
-          synthesisStatus={synthesisStatus}
-          turnTaking={turnTaking}
-          handsFree={handsFree}
-          busy={busy}
-          transcriptDraft={input}
-          interimTranscript={interimTranscript}
-          voiceNotice={voiceNotice}
-          latestAssistantReply={latestAssistantReply}
-          onToggleVoiceMode={handleToggleVoiceMode}
-          onToggleHandsFree={handleToggleHandsFree}
-          onStopHandsFree={handleStopHandsFree}
-          onToggleAutoSpeak={handleToggleAutoSpeak}
-          onStartListening={startListening}
-          onStopListening={stopListening}
-          onInterrupt={handleInterruptVoice}
-          onUpdateTurnConfig={handleUpdateTurnConfig}
-          onChangeTranscriptDraft={setInput}
-          onSendTranscript={() => void sendMessage(input)}
-          onClearTranscript={() => {
-            setInput("");
-            setInterimTranscript("");
-          }}
-          onSpeakLatestReply={() => {
-            if (latestAssistantReply) speakText(latestAssistantReply, true);
-          }}
-          onPauseSpeaking={handlePauseSpeaking}
-          onResumeSpeaking={handleResumeSpeaking}
-          onStopSpeaking={handleStopSpeaking}
-        />
-        <div className="chat-window">{messages.map((m,i)=><div key={i} className={`message-row ${m.role}`}><div className="message-avatar">{m.role === "assistant" ? <Waves size={16}/> : "TU"}</div><div className="message-bubble"><div className="message-meta">{m.role === "assistant" ? "AURA" : "TU"} <span>{m.time}</span></div>{m.text}</div></div>)}{pendingCognitiveAction && <CognitiveActionCard action={pendingCognitiveAction} busy={busy} onConfirm={() => void handleConfirmCognitiveAction()} onCancel={handleCancelCognitiveAction} />}{busy && streamingReply && <div className="message-row assistant"><div className="message-avatar"><Waves size={16}/></div><div className="message-bubble"><div className="message-meta">AURA <span>{now()}</span></div>{streamingReply}</div></div>}{busy && !streamingReply && <div className="typing"><span/><span/><span/> AURA sta elaborando</div>}{chatError && <div className="chat-error" role="alert"><AlertCircle size={16}/><span>{chatError}</span>{lastFailedMessage && <button className="retry-btn" onClick={() => void retryLastMessage()} disabled={busy}><RotateCcw size={13}/> Riprova</button>}</div>}<div ref={bottomRef}/></div>
-        <div className="chat-composer"><button className={`round-btn mic-composer ${listening ? "recording" : ""}`} onClick={listening ? stopListening : startListening} title={listening ? "Interrompi ascolto" : "Parla"} aria-label={listening ? "Interrompi ascolto" : "Parla con AURA"}><Mic size={19}/></button><input value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==="Enter" && void sendMessage()} placeholder="Scrivi qui quello che senti..." aria-label="Messaggio per AURA" /><button className="send-btn" onClick={()=>void sendMessage()} disabled={!input.trim() || busy} aria-label="Invia messaggio"><Send size={18}/></button></div>
-        <div className="chat-foot"><ShieldCheck size={14}/> {consent ? "Memoria attiva su questo dispositivo · AURA AI non costituisce assistenza clinica." : "Memoria disattivata · AURA AI offre supporto al benessere e non costituisce assistenza clinica o medica."}</div>
-      </section>}
+      {tab === "chat" && (
+        <AppErrorBoundary
+          scope="section"
+          sectionTitle="Conversazione"
+          resetKeys={[tab]}
+          onNavigateOverview={() => setTab("overview")}
+        >
+          <section className="content chat-content">
+            <div className="chat-heading">
+              <div>
+                <span className="eyebrow">AURA CORE / SESSIONE PRIVATA</span>
+                <h1>Conversazione</h1>
+                <p>Uno spazio per esprimerti liberamente.</p>
+              </div>
+              <div className="mini-aura"><Waves size={21}/></div>
+            </div>
+            {latestAnalysis && <EmotionIndicator analysis={latestAnalysis} />}
+            <AppErrorBoundary scope="section" sectionTitle="Controlli vocali" resetKeys={[tab]}>
+              <VoiceConversationPanel
+                capabilities={voiceCapabilities}
+                voiceModeEnabled={voiceModeEnabled}
+                autoSpeakResponses={autoSpeakResponses}
+                recognitionStatus={recognitionStatus}
+                synthesisStatus={synthesisStatus}
+                turnTaking={turnTaking}
+                handsFree={handsFree}
+                busy={busy}
+                transcriptDraft={input}
+                interimTranscript={interimTranscript}
+                voiceNotice={voiceNotice}
+                latestAssistantReply={latestAssistantReply}
+                onToggleVoiceMode={handleToggleVoiceMode}
+                onToggleHandsFree={handleToggleHandsFree}
+                onStopHandsFree={handleStopHandsFree}
+                onToggleAutoSpeak={handleToggleAutoSpeak}
+                onStartListening={startListening}
+                onStopListening={stopListening}
+                onInterrupt={handleInterruptVoice}
+                onUpdateTurnConfig={handleUpdateTurnConfig}
+                onChangeTranscriptDraft={setInput}
+                onSendTranscript={() => void sendMessage(input)}
+                onClearTranscript={() => {
+                  setInput("");
+                  setInterimTranscript("");
+                }}
+                onSpeakLatestReply={() => {
+                  if (latestAssistantReply) speakText(latestAssistantReply, true);
+                }}
+                onPauseSpeaking={handlePauseSpeaking}
+                onResumeSpeaking={handleResumeSpeaking}
+                onStopSpeaking={handleStopSpeaking}
+              />
+            </AppErrorBoundary>
+            <div className="chat-window">{messages.map((m,i)=><div key={i} className={`message-row ${m.role}`}><div className="message-avatar">{m.role === "assistant" ? <Waves size={16}/> : "TU"}</div><div className="message-bubble"><div className="message-meta">{m.role === "assistant" ? "AURA" : "TU"} <span>{m.time}</span></div>{m.text}</div></div>)}{pendingCognitiveAction && <CognitiveActionCard action={pendingCognitiveAction} busy={busy} onConfirm={() => void handleConfirmCognitiveAction()} onCancel={handleCancelCognitiveAction} />}{busy && streamingReply && <div className="message-row assistant"><div className="message-avatar"><Waves size={16}/></div><div className="message-bubble"><div className="message-meta">AURA <span>{now()}</span></div>{streamingReply}</div></div>}{busy && !streamingReply && <div className="typing"><span/><span/><span/> AURA sta elaborando</div>}{chatError && <div className="chat-error" role="alert"><AlertCircle size={16}/><span>{chatError}</span>{lastFailedMessage && <button className="retry-btn" onClick={() => void retryLastMessage()} disabled={busy}><RotateCcw size={13}/> Riprova</button>}</div>}<div ref={bottomRef}/></div>
+            <div className="chat-composer"><button className={`round-btn mic-composer ${listening ? "recording" : ""}`} onClick={listening ? stopListening : startListening} title={listening ? "Interrompi ascolto" : "Parla"} aria-label={listening ? "Interrompi ascolto" : "Parla con AURA"}><Mic size={19}/></button><input value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==="Enter" && void sendMessage()} placeholder="Scrivi qui quello che senti..." aria-label="Messaggio per AURA" /><button className="send-btn" onClick={()=>void sendMessage()} disabled={!input.trim() || busy} aria-label="Invia messaggio"><Send size={18}/></button></div>
+            <div className="chat-foot"><ShieldCheck size={14}/> {consent ? "Memoria attiva su questo dispositivo · AURA AI non costituisce assistenza clinica." : "Memoria disattivata · AURA AI offre supporto al benessere e non costituisce assistenza clinica o medica."}</div>
+          </section>
+        </AppErrorBoundary>
+      )}
 
       {tab === "missions" && (
-        <MissionsView
-          missions={missions}
-          goals={activeGoals}
-          availableMinutes={availableMinutes}
-          energyLevel={energyLevel}
-          consent={consent}
-          generating={generatingMissions}
-          crisisBlocked={sessionCrisisBlocked}
-          preferencePrompt={missionPreferencePrompt}
-          generationNotice={missionNotice}
-          onChangeAvailableMinutes={setAvailableMinutes}
-          onChangeEnergyLevel={setEnergyLevel}
-          onGenerateMissions={(note) => void handleGenerateMissions(note)}
-          onTransitionStatus={handleTransitionMissionStatus}
-          onEditMission={handleEditMission}
-          onAddGoal={handleAddGoal}
-          onRemoveGoal={handleRemoveGoal}
-        />
+        <AppErrorBoundary
+          scope="section"
+          sectionTitle="Missioni"
+          resetKeys={[tab]}
+          onNavigateOverview={() => setTab("overview")}
+        >
+          <MissionsView
+            missions={missions}
+            goals={activeGoals}
+            availableMinutes={availableMinutes}
+            energyLevel={energyLevel}
+            consent={consent}
+            generating={generatingMissions}
+            crisisBlocked={sessionCrisisBlocked}
+            preferencePrompt={missionPreferencePrompt}
+            generationNotice={missionNotice}
+            onChangeAvailableMinutes={setAvailableMinutes}
+            onChangeEnergyLevel={setEnergyLevel}
+            onGenerateMissions={(note) => void handleGenerateMissions(note)}
+            onTransitionStatus={handleTransitionMissionStatus}
+            onEditMission={handleEditMission}
+            onAddGoal={handleAddGoal}
+            onRemoveGoal={handleRemoveGoal}
+          />
+        </AppErrorBoundary>
       )}
 
       {tab === "planning" && (
-        <PlanningDashboard
-          plans={plans}
-          consent={consent}
-          crisisBlocked={sessionCrisisBlocked}
-          onCreatePlan={handleCreatePlan}
-          onTogglePausePlan={handleTogglePausePlan}
-          onRecalculatePlan={handleRecalculatePlan}
-          onTransitionTaskStatus={handleTransitionPlanTask}
-          onDeletePlan={handleDeletePlan}
-          onExportPlans={handleExportPlans}
-          onDeleteAllPlans={handleDeleteAllPlans}
-        />
+        <AppErrorBoundary
+          scope="section"
+          sectionTitle="Piani"
+          resetKeys={[tab]}
+          onNavigateOverview={() => setTab("overview")}
+        >
+          <PlanningDashboard
+            plans={plans}
+            consent={consent}
+            crisisBlocked={sessionCrisisBlocked}
+            onCreatePlan={handleCreatePlan}
+            onTogglePausePlan={handleTogglePausePlan}
+            onRecalculatePlan={handleRecalculatePlan}
+            onTransitionTaskStatus={handleTransitionPlanTask}
+            onDeletePlan={handleDeletePlan}
+            onExportPlans={handleExportPlans}
+            onDeleteAllPlans={handleDeleteAllPlans}
+          />
+        </AppErrorBoundary>
       )}
 
       {tab === "proactive" && (
-        <ProactiveDashboard
-          plans={plans}
-          missions={missions}
-          growthGoals={growthGoals}
-          consent={consent}
-          crisisBlocked={sessionCrisisBlocked}
-        />
+        <AppErrorBoundary
+          scope="section"
+          sectionTitle="Proattività"
+          resetKeys={[tab]}
+          onNavigateOverview={() => setTab("overview")}
+        >
+          <ProactiveDashboard
+            plans={plans}
+            missions={missions}
+            growthGoals={growthGoals}
+            consent={consent}
+            crisisBlocked={sessionCrisisBlocked}
+          />
+        </AppErrorBoundary>
       )}
 
       {tab === "orchestration" && (
-        <OrchestrationDashboard
-          consent={consent}
-          crisisBlocked={sessionCrisisBlocked}
-        />
+        <AppErrorBoundary
+          scope="section"
+          sectionTitle="Strumenti"
+          resetKeys={[tab]}
+          onNavigateOverview={() => setTab("overview")}
+        >
+          <OrchestrationDashboard
+            consent={consent}
+            crisisBlocked={sessionCrisisBlocked}
+          />
+        </AppErrorBoundary>
       )}
 
       {tab === "datacenter" && (
-        <AuraDataCenter
-          repository={dataRepository}
-          snapshot={{
-            ...dataRepository.loadSnapshot(),
-            plans,
-            missions,
-            growthGoals,
-          }}
-          consent={consent}
-          onRefreshFromRepository={() => {
-            const snap = dataRepository.loadSnapshot();
-            setPlans(snap.plans.map((p) => detectOverdueTasks(p)));
-            setMissions(
-              snap.missions.length > 0 ? snap.missions : createInitialAdaptiveMissions()
-            );
-            setGrowthGoals(snap.growthGoals);
-          }}
-          onOpenAiMemorySettings={() => setShowSettings(true)}
-          onExportAiMemory={handleExportData}
-          onDeleteOperationalData={() => {
-            dataRepository.deleteOperationalData(true);
-            clearPlansFromStorage();
-            setPlans([]);
-            setMissions(createInitialAdaptiveMissions());
-            setGrowthGoals([]);
-          }}
-        />
+        <AppErrorBoundary
+          scope="section"
+          sectionTitle="Data Center"
+          resetKeys={[tab]}
+          onNavigateOverview={() => setTab("overview")}
+        >
+          <AuraDataCenter
+            repository={dataRepository}
+            snapshot={{
+              ...dataRepository.loadSnapshot(),
+              plans,
+              missions,
+              growthGoals,
+            }}
+            consent={consent}
+            onRefreshFromRepository={() => {
+              const snap = dataRepository.loadSnapshot();
+              const nextPlans = snap.plans.map((p) => detectOverdueTasks(p));
+              const nextMissions =
+                snap.missions.length > 0 ? snap.missions : createInitialAdaptiveMissions();
+              plansRef.current = nextPlans;
+              missionsRef.current = nextMissions;
+              growthGoalsRef.current = snap.growthGoals;
+              setPlans(nextPlans);
+              setMissions(nextMissions);
+              setGrowthGoals(snap.growthGoals);
+            }}
+            onOpenAiMemorySettings={() => setShowSettings(true)}
+            onExportAiMemory={handleExportData}
+            onDeleteOperationalData={() => {
+              const deleted = dataRepository.deleteOperationalData(true);
+              try {
+                clearPlansFromStorage();
+              } catch {
+                // Non blocca il reset in memoria
+              }
+              if (deleted) {
+                const nextMissions = createInitialAdaptiveMissions();
+                plansRef.current = [];
+                missionsRef.current = nextMissions;
+                growthGoalsRef.current = [];
+                setPlans([]);
+                setMissions(nextMissions);
+                setGrowthGoals([]);
+              }
+            }}
+          />
+        </AppErrorBoundary>
       )}
 
-      {tab === "progress" && <section className="content"><div className="page-heading"><span className="eyebrow">PROGRESS CENTER</span><h1>Il tuo percorso.</h1><p>Osservare come ti senti può aiutarti a riconoscere schemi e cambiamenti nel tempo.</p></div><div className="panel progress-panel"><div className="panel-head"><div><span className="eyebrow">CHECK-IN</span><h2>Stress percepito</h2></div><span className="panel-icon"><Activity size={19}/></span></div><div className="chart-placeholder"><div className="chart-y"><span>10</span><span>5</span><span>0</span></div><div className="chart-area"><div className="chart-grid"><i/><i/><i/></div><div className="chart-bars">{(stressHistory.length?stressHistory:[stress]).slice(-14).map((v,i)=><div key={i} className="chart-bar-wrap"><i style={{height:`${Math.max(4,v*10)}%`}}/><span>{i+1}</span></div>)}</div></div></div><p className="chart-note">{consent ? "I valori rappresentano autovalutazioni personali, non misurazioni cliniche. I dati vengono salvati localmente in questo browser." : "Memoria disattivata: i check-in restano visibili solo durante la sessione corrente e non vengono salvati."}</p></div><EmotionalTrendSection trends={emotionalTrends} consent={consent} /><GrowthDashboardSection goals={growthGoals} preferences={consent ? longTermMemory.preferences : []} missions={missions} checkIns={checkIns} emotionalTrends={emotionalTrends} consent={consent} insightsResult={insightsResult} generatingInsights={generatingInsights} crisisBlocked={sessionCrisisBlocked} onCreateGoal={handleCreateGrowthGoal} onEditGoal={handleEditGrowthGoal} onChangeGoalStatus={handleChangeGrowthGoalStatus} onDeleteGoal={handleDeleteGrowthGoal} onAddGoalStep={handleAddGrowthGoalStep} onToggleGoalStep={handleToggleGrowthGoalStep} onRemoveGoalStep={handleRemoveGrowthGoalStep} onRefreshInsights={(prompt) => void handleRefreshPersonalInsights(prompt)} /><div className="grid two"><div className="metric-card"><div className="metric-top"><span>ULTIMO CHECK-IN</span><HeartPulse size={17}/></div><div className="metric-value">{stress}<small>/10</small></div><span className="metric-caption">Stress percepito oggi</span></div><div className="metric-card"><div className="metric-top"><span>UMORE DICHIARATO</span><Moon size={17}/></div><div className="metric-value text-value">{mood}</div><span className="metric-caption">La tua percezione attuale</span></div></div></section>}
+      {tab === "progress" && (
+        <AppErrorBoundary
+          scope="section"
+          sectionTitle="Progressi"
+          resetKeys={[tab]}
+          onNavigateOverview={() => setTab("overview")}
+        >
+          <section className="content">
+            <div className="page-heading"><span className="eyebrow">PROGRESS CENTER</span><h1>Il tuo percorso.</h1><p>Osservare come ti senti può aiutarti a riconoscere schemi e cambiamenti nel tempo.</p></div>
+            <div className="panel progress-panel"><div className="panel-head"><div><span className="eyebrow">CHECK-IN</span><h2>Stress percepito</h2></div><span className="panel-icon"><Activity size={19}/></span></div><div className="chart-placeholder"><div className="chart-y"><span>10</span><span>5</span><span>0</span></div><div className="chart-area"><div className="chart-grid"><i/><i/><i/></div><div className="chart-bars">{(stressHistory.length?stressHistory:[stress]).slice(-14).map((v,i)=><div key={i} className="chart-bar-wrap"><i style={{height:`${Math.max(4,v*10)}%`}}/><span>{i+1}</span></div>)}</div></div></div><p className="chart-note">{consent ? "I valori rappresentano autovalutazioni personali, non misurazioni cliniche. I dati vengono salvati localmente in questo browser." : "Memoria disattivata: i check-in restano visibili solo durante la sessione corrente e non vengono salvati."}</p></div>
+            <AppErrorBoundary scope="section" sectionTitle="Andamento emotivo" resetKeys={[tab]}>
+              <EmotionalTrendSection trends={emotionalTrends} consent={consent} />
+            </AppErrorBoundary>
+            <AppErrorBoundary scope="section" sectionTitle="Crescita personale" resetKeys={[tab]}>
+              <GrowthDashboardSection goals={growthGoals} preferences={consent ? longTermMemory.preferences : []} missions={missions} checkIns={checkIns} emotionalTrends={emotionalTrends} consent={consent} insightsResult={insightsResult} generatingInsights={generatingInsights} crisisBlocked={sessionCrisisBlocked} onCreateGoal={handleCreateGrowthGoal} onEditGoal={handleEditGrowthGoal} onChangeGoalStatus={handleChangeGrowthGoalStatus} onDeleteGoal={handleDeleteGrowthGoal} onAddGoalStep={handleAddGrowthGoalStep} onToggleGoalStep={handleToggleGrowthGoalStep} onRemoveGoalStep={handleRemoveGrowthGoalStep} onRefreshInsights={(prompt) => void handleRefreshPersonalInsights(prompt)} />
+            </AppErrorBoundary>
+            <div className="grid two"><div className="metric-card"><div className="metric-top"><span>ULTIMO CHECK-IN</span><HeartPulse size={17}/></div><div className="metric-value">{stress}<small>/10</small></div><span className="metric-caption">Stress percepito oggi</span></div><div className="metric-card"><div className="metric-top"><span>UMORE DICHIARATO</span><Moon size={17}/></div><div className="metric-value text-value">{mood}</div><span className="metric-caption">La tua percezione attuale</span></div></div>
+          </section>
+        </AppErrorBoundary>
+      )}
     </main>
 
     <nav className="mobile-nav" aria-label="Navigazione mobile">
@@ -1359,6 +2243,6 @@ export default function App() {
       <button type="button" className={tab === "progress" ? "active" : ""} onClick={() => setTab("progress")}><History size={17}/><span>Progressi</span></button>
     </nav>
 
-    {showSettings && <div className="modal-backdrop" onClick={()=>setShowSettings(false)}><div className="settings-modal settings-modal-wide" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">CONFIGURAZIONE</span><h2>Impostazioni AURA</h2></div><button className="icon-btn" onClick={()=>setShowSettings(false)} aria-label="Chiudi impostazioni"><X size={19}/></button></div><label className="setting-row"><div><b>Modalità vocale</b><small>Abilita i controlli vocali e la lettura naturale delle risposte in italiano.</small></div><input type="checkbox" checked={voiceModeEnabled} onChange={e=>handleToggleVoiceMode(e.target.checked)} aria-label="Modalità vocale"/></label><label className="setting-row"><div><b>Lettura automatica risposte</b><small>Legge automaticamente le risposte di AURA quando la modalità vocale è attiva.</small></div><input type="checkbox" checked={autoSpeakResponses} onChange={e=>handleToggleAutoSpeak(e.target.checked)} aria-label="Lettura automatica risposte"/></label><label className="setting-row"><div><b>Consenso alla memoria locale</b><small>Salva su questo browser la cronologia recente, preferenze, obiettivi e check-in. Disattivandola, ogni dato salvato viene rimosso.</small></div><input type="checkbox" checked={consent} onChange={e=>handleToggleConsent(e.target.checked)} aria-label="Consenso alla memoria locale"/></label><MemoryModalSection consent={consent} memory={longTermMemory} onUpdateMemory={handleUpdateLongTermMemory} onExportData={handleExportData} onDeleteMemory={handleDeleteMemory} /><div className="safety-box"><ShieldCheck size={18}/><span>Contenuti di crisi o informazioni cliniche/sanitarie non vengono mai memorizzati automaticamente. AURA non formula diagnosi mediche né sostituisce un professionista sanitario.</span></div><button className="primary-btn full" onClick={()=>setShowSettings(false)}>Salva e chiudi</button></div></div>}
+    {showSettings && <div className="modal-backdrop" onClick={()=>setShowSettings(false)}><div className="settings-modal settings-modal-wide" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">CONFIGURAZIONE</span><h2>Impostazioni AURA</h2></div><button className="icon-btn" onClick={()=>setShowSettings(false)} aria-label="Chiudi impostazioni"><X size={19}/></button></div><label className="setting-row"><div><b>Modalità vocale</b><small>Abilita i controlli vocali e la lettura naturale delle risposte in italiano.</small></div><input type="checkbox" checked={voiceModeEnabled} onChange={e=>handleToggleVoiceMode(e.target.checked)} aria-label="Modalità vocale"/></label><label className="setting-row"><div><b>Lettura automatica risposte</b><small>Legge automaticamente le risposte di AURA quando la modalità vocale è attiva.</small></div><input type="checkbox" checked={autoSpeakResponses} onChange={e=>handleToggleAutoSpeak(e.target.checked)} aria-label="Lettura automatica risposte"/></label><label className="setting-row"><div><b>Consenso alla memoria locale</b><small>Salva su questo browser la cronologia recente, preferenze, obiettivi e check-in. Disattivandola, ogni dato salvato viene rimosso.</small></div><input type="checkbox" checked={consent} onChange={e=>handleToggleConsent(e.target.checked)} aria-label="Consenso alla memoria locale"/></label><AppErrorBoundary scope="section" sectionTitle="Gestione memoria" resetKeys={[showSettings]}><MemoryModalSection consent={consent} memory={longTermMemory} onUpdateMemory={handleUpdateLongTermMemory} onExportData={handleExportData} onDeleteMemory={handleDeleteMemory} /></AppErrorBoundary><div className="safety-box"><ShieldCheck size={18}/><span>Contenuti di crisi o informazioni cliniche/sanitarie non vengono mai memorizzati automaticamente. AURA non formula diagnosi mediche né sostituisce un professionista sanitario.</span></div><button className="primary-btn full" onClick={()=>setShowSettings(false)}>Salva e chiudi</button></div></div>}
   </div>;
 }

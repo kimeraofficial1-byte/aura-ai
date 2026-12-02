@@ -40,9 +40,15 @@ export function buildAuraSystemInstruction(
   message?: string,
   history?: ChatHistoryItem[]
 ): string {
+  // Opzione B (C1): esclude qualsiasi dato personale fornito dal client dai prompt Gemini
+  // finché non esisterà verifica indipendente server-side del consenso.
+  const neutralContext: WellnessContext | undefined = context?.emotionalAnalysis
+    ? { emotionalAnalysis: context.emotionalAnalysis }
+    : undefined;
+
   const sections: string[] = [
     "Sei AURA, un assistente AI per il benessere psicologico ed emotivo quotidiano.",
-    buildNaturalPersonalityInstruction({ message, history, context }),
+    buildNaturalPersonalityInstruction({ message, history, context: neutralContext }),
     "ASCOLTO ATTIVO E CONTESTO: Ascolta con attenzione ciò che l'utente esprime, tieni conto della cronologia della conversazione e rifletti con naturalezza ciò che emerge.",
     "RICONOSCIMENTO DELLE EMOZIONI: Aiuta a riconoscere e nominare le emozioni con prudenza e tatto, presentandole sempre come possibili percezioni (es. 'mi sembra di cogliere...', 'potrebbe esserci un senso di...'), mai come etichette cliniche o valutazioni definitive.",
     "ESERCIZI E MICRO-PASSI: Quando utile e richiesto dal contesto, proponi esercizi semplici, concreti e a basso rischio: respirazione lenta (es. 4 secondi inspiro, 6 espiro), grounding sensoriale (es. notare 3-5 dettagli intorno a sé), brevi pause di consapevolezza o un piccolo passo realistico.",
@@ -50,57 +56,15 @@ export function buildAuraSystemInstruction(
     "GESTIONE CRISI: Se l'utente esprime disperazione intensa, pericolo per sé o per altri, o disagio grave che supera un normale confronto quotidiano, rispondi con estrema cura, invita a contattare subito i servizi di emergenza (112), il pronto soccorso o una persona fidata, e ricorda i limiti di AURA.",
   ];
 
-  const contextLines: string[] = [];
-  if (context?.mood) {
-    contextLines.push(`Umore dichiarato dall'utente al check-in: "${context.mood}".`);
-  }
-  if (typeof context?.stress === "number") {
-    contextLines.push(`Livello di stress percepito al check-in: ${context.stress}/10.`);
-  }
-  if (
-    typeof context?.completedMissions === "number" &&
-    typeof context?.totalMissions === "number" &&
-    context.totalMissions > 0
-  ) {
-    contextLines.push(
-      `Missioni di benessere completate oggi: ${context.completedMissions} su ${context.totalMissions}.`
-    );
-  }
-  if (context?.memorySummary) {
-    contextLines.push(
-      `MEMORIA VERIFICATA (usa esclusivamente questi elementi espliciti; NON inventare, dedurre o presumere ricordi non presenti qui e accetta sempre eventuali correzioni dell'utente):\n${context.memorySummary}`
-    );
-  }
-  if (context?.emotionalTrendSummary) {
-    contextLines.push(context.emotionalTrendSummary);
-  }
-  if (context?.emotionalProfile?.primaryEmotion) {
-    const intensity = context.emotionalProfile.intensity
-      ? ` (intensità ${context.emotionalProfile.intensity})`
-      : "";
-    contextLines.push(
-      `Segnale emotivo prevalente: ${context.emotionalProfile.primaryEmotion}${intensity}.`
-    );
-  }
-
-  if (context?.orchestratedContextSummary) {
-    sections.push(context.orchestratedContextSummary);
-  } else if (contextLines.length > 0) {
-    sections.push(
-      "CONTESTO ATTUALE DELL'UTENTE (usalo con discrezione senza elencarlo meccanicamente):\n" +
-        contextLines.join("\n")
-    );
-  }
-
-  if (context?.emotionalAnalysis) {
-    sections.push(buildEmpathyGuidanceForGemini(context.emotionalAnalysis));
+  if (neutralContext?.emotionalAnalysis) {
+    sections.push(buildEmpathyGuidanceForGemini(neutralContext.emotionalAnalysis));
   }
 
   if (message && message.trim()) {
     const reasoning = runStructuredReasoning({
       message,
       history,
-      context,
+      context: neutralContext,
       consentEnabled: false,
     });
     const reasoningGuidance = buildReasoningGuidanceForGemini(reasoning);

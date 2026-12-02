@@ -1,4 +1,4 @@
-import { ThinkingLevel, Type } from "@google/genai";
+import { ThinkingLevel, Type, type GoogleGenAI } from "@google/genai";
 import {
   analyzeEmotionDeterministic,
   parseAndValidateEmotionalAnalysisJson,
@@ -80,6 +80,7 @@ export async function classifyEmotionWithGemini(params: {
   context?: WellnessContext;
   timeoutMs?: number;
   signal?: AbortSignal;
+  clientOverride?: Pick<GoogleGenAI, "models">;
 }): Promise<EmotionalAnalysis | null> {
   const safety = evaluatePreModelSafety(params.message);
   if (safety.crisisDetected) {
@@ -87,7 +88,7 @@ export async function classifyEmotionWithGemini(params: {
   }
 
   const model = getEmotionClassifierModelName();
-  const ai = createGeminiClient(params.apiKey);
+  const ai = params.clientOverride ?? createGeminiClient(params.apiKey);
   const timeoutMs = params.timeoutMs ?? EMOTION_CLASSIFIER_TIMEOUT_MS;
 
   const controller = new AbortController();
@@ -106,14 +107,11 @@ export async function classifyEmotionWithGemini(params: {
     .map((h) => `${h.role === "user" ? "Utente" : "AURA"}: ${h.text}`)
     .join("\n");
 
+  // Opzione B (C1): non inviare mai mood, stress o dati personali del check-in a Gemini
+  // nemmeno su chiamate dirette, finché non esiste verifica server-side del consenso.
   const promptParts: string[] = [];
   if (recentSnippet) {
     promptParts.push(`Contesto recente:\n${recentSnippet}`);
-  }
-  if (params.context?.mood || typeof params.context?.stress === "number") {
-    promptParts.push(
-      `Check-in attuale: umore="${params.context?.mood ?? "non indicato"}", stress=${params.context?.stress ?? "non indicato"}/10.`
-    );
   }
   promptParts.push(`Messaggio attuale dell'utente da analizzare:\n"${params.message}"`);
 
@@ -155,6 +153,7 @@ export async function analyzeMessageEmotion(params: {
   signal?: AbortSignal;
   useGeminiClassifier?: boolean;
   timeoutMs?: number;
+  clientOverride?: Pick<GoogleGenAI, "models">;
 }): Promise<{ crisisBlocked: boolean; analysis: EmotionalAnalysis | null }> {
   // Il controllo di crisi pre-modello ha sempre priorità assoluta
   const safety = evaluatePreModelSafety(params.message);
@@ -162,9 +161,8 @@ export async function analyzeMessageEmotion(params: {
     return { crisisBlocked: true, analysis: null };
   }
 
+  // Opzione B (C1): esclude mood/stress client-side anche in chiamate dirette server-side
   const deterministic = analyzeEmotionDeterministic(params.message, {
-    mood: params.context?.mood,
-    stress: params.context?.stress,
     history: params.history,
   });
 
@@ -172,17 +170,18 @@ export async function analyzeMessageEmotion(params: {
     params.useGeminiClassifier ??
     process.env.AURA_ENABLE_LLM_EMOTION_CLASSIFIER === "true";
 
-  if (!enableLlmClassifier || !params.apiKey?.trim()) {
+  const hasClientOverride = Boolean(params.clientOverride);
+  if (!enableLlmClassifier || (!hasClientOverride && !params.apiKey?.trim())) {
     return { crisisBlocked: false, analysis: deterministic };
   }
 
   const llmAnalysis = await classifyEmotionWithGemini({
-    apiKey: params.apiKey,
+    apiKey: params.apiKey ?? "",
     message: params.message,
     history: params.history,
-    context: params.context,
     timeoutMs: params.timeoutMs,
     signal: params.signal,
+    clientOverride: params.clientOverride,
   });
 
   if (!llmAnalysis) {

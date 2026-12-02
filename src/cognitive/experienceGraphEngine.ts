@@ -5,9 +5,12 @@ import type { PersonalPlan } from "../planning/types";
 import {
   LocalStorageAdapter,
   MemoryStorageAdapter,
+  safeAdapterGetItem,
+  safeAdapterRemoveItem,
+  safeAdapterSetItem,
   type MinimalWebStorage,
 } from "../persistence/storageAdapters";
-import type { StorageAdapter } from "../persistence/types";
+import type { StorageAdapter, StorageWriteResult } from "../persistence/types";
 import {
   evaluateAssociativeAccess,
   propagatePathEpistemicTag,
@@ -389,6 +392,7 @@ export class ExperienceGraphEngine {
   private readonly sessionNodes = new Map<string, AssociativeMemoryNode>();
   private readonly sessionEdges = new Map<string, AssociativeEdge>();
   private readonly auditLog: AssociativeAuditEntry[] = [];
+  private lastWriteResult: StorageWriteResult | null = null;
 
   constructor(storage?: MinimalWebStorage | StorageAdapter | null) {
     if (storage && "isAvailable" in storage) {
@@ -397,6 +401,10 @@ export class ExperienceGraphEngine {
       const local = new LocalStorageAdapter(storage);
       this.adapter = local.isAvailable() ? local : new MemoryStorageAdapter();
     }
+  }
+
+  getLastWriteResult(): StorageWriteResult | null {
+    return this.lastWriteResult ? { ...this.lastWriteResult } : null;
   }
 
   private recordAudit(entry: AssociativeAuditEntry): void {
@@ -438,7 +446,14 @@ export class ExperienceGraphEngine {
     }
 
     const key = getStorageKeyForScope(scope);
-    const raw = this.adapter.getItem(key);
+    const read = safeAdapterGetItem(this.adapter, key);
+    if (!read.ok) {
+      return {
+        corrupted: true,
+        snapshot: this.createEmptyPartition(scope, nowIso),
+      };
+    }
+    const raw = read.value;
     if (!raw) {
       return {
         corrupted: false,
@@ -496,7 +511,7 @@ export class ExperienceGraphEngine {
     scope: PersistentAssociativeScope,
     snapshot: LoadedPartitionSnapshot,
     nowIso: string
-  ): void {
+  ): StorageWriteResult {
     const key = getStorageKeyForScope(scope);
     const normalized: AssociativePartitionSnapshot = {
       version: 1,
@@ -505,7 +520,9 @@ export class ExperienceGraphEngine {
       nodes: snapshot.nodes.map(cloneNode),
       edges: snapshot.edges.map(cloneEdge),
     };
-    this.adapter.setItem(key, JSON.stringify(normalized));
+    const res = safeAdapterSetItem(this.adapter, key, JSON.stringify(normalized));
+    this.lastWriteResult = res;
+    return res;
   }
 
   private getScopeNodes(scope: AssociativeConsentScope, nowIso: string): LoadedPartition {
@@ -731,7 +748,38 @@ export class ExperienceGraphEngine {
         this.sessionNodes.set(updatedNode.id, cloneNode(updatedNode));
       } else {
         nodes[existingIdx] = cloneNode(updatedNode);
-        this.savePersistentPartition(sanitized.consentScope, loaded.snapshot, nowIso);
+        const writeRes = this.savePersistentPartition(
+          sanitized.consentScope,
+          loaded.snapshot,
+          nowIso
+        );
+        if (!writeRes.ok) {
+          const writeAudit: AssociativeAuditEntry = {
+            ...validation.decision.auditEntry,
+            allowed: false,
+            blockedBy: "storage_unavailable",
+            targetId: updatedNode.id,
+            reason: `Errore di persistenza nello storage locale durante aggiornamento nodo (${writeRes.errorCode ?? writeRes.status}).`,
+          };
+          this.recordAudit(writeAudit);
+          return {
+            allowed: false,
+            failClosed: true,
+            created: false,
+            updated: false,
+            deduplicated: false,
+            reason: writeAudit.reason,
+            blockedBy: "storage_unavailable",
+            decision: {
+              ...validation.decision,
+              allowed: false,
+              failClosed: true,
+              blockedBy: "storage_unavailable",
+              reason: writeAudit.reason,
+              auditEntry: writeAudit,
+            },
+          };
+        }
       }
 
       this.recordAudit({
@@ -789,7 +837,38 @@ export class ExperienceGraphEngine {
       this.sessionNodes.set(sanitized.id, cloneNode(sanitized));
     } else {
       nodes.push(cloneNode(sanitized));
-      this.savePersistentPartition(sanitized.consentScope, loaded.snapshot, nowIso);
+      const writeRes = this.savePersistentPartition(
+        sanitized.consentScope,
+        loaded.snapshot,
+        nowIso
+      );
+      if (!writeRes.ok) {
+        const writeAudit: AssociativeAuditEntry = {
+          ...validation.decision.auditEntry,
+          allowed: false,
+          blockedBy: "storage_unavailable",
+          targetId: sanitized.id,
+          reason: `Errore di persistenza nello storage locale durante creazione nodo (${writeRes.errorCode ?? writeRes.status}).`,
+        };
+        this.recordAudit(writeAudit);
+        return {
+          allowed: false,
+          failClosed: true,
+          created: false,
+          updated: false,
+          deduplicated: false,
+          reason: writeAudit.reason,
+          blockedBy: "storage_unavailable",
+          decision: {
+            ...validation.decision,
+            allowed: false,
+            failClosed: true,
+            blockedBy: "storage_unavailable",
+            reason: writeAudit.reason,
+            auditEntry: writeAudit,
+          },
+        };
+      }
     }
 
     this.recordAudit({
@@ -964,11 +1043,38 @@ export class ExperienceGraphEngine {
         this.sessionEdges.set(updatedEdge.id, cloneEdge(updatedEdge));
       } else {
         edges[existingIdx] = cloneEdge(updatedEdge);
-        this.savePersistentPartition(
+        const writeRes = this.savePersistentPartition(
           updatedEdge.storageScope,
           storageLoaded.snapshot,
           nowIso
         );
+        if (!writeRes.ok) {
+          const writeAudit: AssociativeAuditEntry = {
+            ...validation.decision.auditEntry,
+            allowed: false,
+            blockedBy: "storage_unavailable",
+            targetId: updatedEdge.id,
+            reason: `Errore di persistenza nello storage locale durante aggiornamento relazione (${writeRes.errorCode ?? writeRes.status}).`,
+          };
+          this.recordAudit(writeAudit);
+          return {
+            allowed: false,
+            failClosed: true,
+            created: false,
+            updated: false,
+            deduplicated: false,
+            reason: writeAudit.reason,
+            blockedBy: "storage_unavailable",
+            decision: {
+              ...validation.decision,
+              allowed: false,
+              failClosed: true,
+              blockedBy: "storage_unavailable",
+              reason: writeAudit.reason,
+              auditEntry: writeAudit,
+            },
+          };
+        }
       }
 
       this.recordAudit({
@@ -1103,7 +1209,38 @@ export class ExperienceGraphEngine {
       this.sessionEdges.set(sanitized.id, cloneEdge(sanitized));
     } else {
       edges.push(cloneEdge(sanitized));
-      this.savePersistentPartition(sanitized.storageScope, storageLoaded.snapshot, nowIso);
+      const writeRes = this.savePersistentPartition(
+        sanitized.storageScope,
+        storageLoaded.snapshot,
+        nowIso
+      );
+      if (!writeRes.ok) {
+        const writeAudit: AssociativeAuditEntry = {
+          ...validation.decision.auditEntry,
+          allowed: false,
+          blockedBy: "storage_unavailable",
+          targetId: sanitized.id,
+          reason: `Errore di persistenza nello storage locale durante creazione relazione (${writeRes.errorCode ?? writeRes.status}).`,
+        };
+        this.recordAudit(writeAudit);
+        return {
+          allowed: false,
+          failClosed: true,
+          created: false,
+          updated: false,
+          deduplicated: false,
+          reason: writeAudit.reason,
+          blockedBy: "storage_unavailable",
+          decision: {
+            ...validation.decision,
+            allowed: false,
+            failClosed: true,
+            blockedBy: "storage_unavailable",
+            reason: writeAudit.reason,
+            auditEntry: writeAudit,
+          },
+        };
+      }
     }
 
     this.recordAudit({
@@ -1285,7 +1422,35 @@ export class ExperienceGraphEngine {
       this.sessionNodes.set(updated.id, cloneNode(updated));
     } else {
       loaded.snapshot.nodes[nodeIdx] = cloneNode(updated);
-      this.savePersistentPartition(input.scope, loaded.snapshot, nowIso);
+      const writeRes = this.savePersistentPartition(
+        input.scope,
+        loaded.snapshot,
+        nowIso
+      );
+      if (!writeRes.ok) {
+        const writeAudit: AssociativeAuditEntry = {
+          ...decision.auditEntry,
+          allowed: false,
+          blockedBy: "storage_unavailable",
+          reason: `Errore di persistenza nello storage locale durante registrazione conflitto (${writeRes.errorCode ?? writeRes.status}).`,
+        };
+        this.recordAudit(writeAudit);
+        return {
+          allowed: false,
+          failClosed: true,
+          updated: false,
+          reason: writeAudit.reason,
+          blockedBy: "storage_unavailable",
+          decision: {
+            ...decision,
+            allowed: false,
+            failClosed: true,
+            blockedBy: "storage_unavailable",
+            reason: writeAudit.reason,
+            auditEntry: writeAudit,
+          },
+        };
+      }
     }
 
     this.recordAudit({
@@ -1510,7 +1675,35 @@ export class ExperienceGraphEngine {
       this.sessionNodes.set(updated.id, cloneNode(updated));
     } else {
       loaded.snapshot.nodes[nodeIdx] = cloneNode(updated);
-      this.savePersistentPartition(input.scope, loaded.snapshot, nowIso);
+      const writeRes = this.savePersistentPartition(
+        input.scope,
+        loaded.snapshot,
+        nowIso
+      );
+      if (!writeRes.ok) {
+        const writeAudit: AssociativeAuditEntry = {
+          ...decision.auditEntry,
+          allowed: false,
+          blockedBy: "storage_unavailable",
+          reason: `Errore di persistenza nello storage locale durante marcatura superseded (${writeRes.errorCode ?? writeRes.status}).`,
+        };
+        this.recordAudit(writeAudit);
+        return {
+          allowed: false,
+          failClosed: true,
+          updated: false,
+          reason: writeAudit.reason,
+          blockedBy: "storage_unavailable",
+          decision: {
+            ...decision,
+            allowed: false,
+            failClosed: true,
+            blockedBy: "storage_unavailable",
+            reason: writeAudit.reason,
+            auditEntry: writeAudit,
+          },
+        };
+      }
     }
 
     this.recordAudit({
@@ -2245,7 +2438,11 @@ export class ExperienceGraphEngine {
     const removedNodesCount = before.snapshot.nodes.length;
     let removedEdgesCount = before.snapshot.edges.length;
 
-    this.adapter.removeItem(getStorageKeyForScope(scope));
+    const removeRes = safeAdapterRemoveItem(
+      this.adapter,
+      getStorageKeyForScope(scope)
+    );
+    let failedClearResult: StorageWriteResult | null = removeRes.ok ? null : removeRes;
 
     // Pulizia completa di eventuali archi o riferimenti residui nello scope effimero o in altre partizioni
     for (const [edgeId, edge] of this.sessionEdges.entries()) {
@@ -2319,7 +2516,7 @@ export class ExperienceGraphEngine {
       const edgesRemovedHere = beforeEdgesLen - filteredEdges.length;
       if (edgesRemovedHere > 0 || nodesModified) {
         removedEdgesCount += edgesRemovedHere;
-        this.savePersistentPartition(
+        const scrubRes = this.savePersistentPartition(
           otherScope,
           {
             version: 1,
@@ -2330,9 +2527,42 @@ export class ExperienceGraphEngine {
           },
           nowIso
         );
+        if (!scrubRes.ok && !failedClearResult) {
+          failedClearResult = scrubRes;
+        }
       }
     }
 
+    if (failedClearResult) {
+      this.lastWriteResult = failedClearResult;
+      const failAudit: AssociativeAuditEntry = {
+        ...decision.auditEntry,
+        allowed: false,
+        blockedBy: "storage_unavailable",
+        reason: `Cancellazione partizione "${scope}" fallita nello storage locale (${failedClearResult.errorCode ?? failedClearResult.status}).`,
+      };
+      this.recordAudit(failAudit);
+      return {
+        allowed: false,
+        failClosed: true,
+        cleared: false,
+        scope,
+        removedNodesCount: 0,
+        removedEdgesCount: 0,
+        reason: failAudit.reason,
+        blockedBy: "storage_unavailable",
+        decision: {
+          ...decision,
+          allowed: false,
+          failClosed: true,
+          blockedBy: "storage_unavailable",
+          reason: failAudit.reason,
+          auditEntry: failAudit,
+        },
+      };
+    }
+
+    this.lastWriteResult = { ok: true, status: "succeeded" };
     this.recordAudit({
       ...decision.auditEntry,
       reason: `Partizione "${scope}" rimossa integralmente (${removedNodesCount} nodi, ${removedEdgesCount} archi).`,

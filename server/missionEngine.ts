@@ -1,13 +1,11 @@
 import { ThinkingLevel, Type } from "@google/genai";
-import { parseAndValidateEmotionalAnalysisJson } from "../src/emotion/analyzer";
-import { isSafeForLongTermMemory, normalizeText } from "../src/memory/privacyFilter";
+import { normalizeText } from "../src/memory/privacyFilter";
 import {
   generateAdaptiveMissionsLocal,
   parseAndValidateMissionsJson,
 } from "../src/missions/engine";
 import {
   MISSION_CATEGORIES,
-  type AdaptiveMission,
   type EnergyLevel,
   type MissionGenerationContext,
   type MissionGenerationResult,
@@ -86,7 +84,7 @@ export function validateMissionGenerateRequest(
       ? body.energyLevel
       : "media";
 
-  const sanitizeList = (val: unknown, maxLen = 140): string[] => {
+  const collectStrings = (val: unknown, maxLen = 200): string[] => {
     if (!Array.isArray(val)) return [];
     return val
       .filter((x): x is string => typeof x === "string")
@@ -95,49 +93,30 @@ export function validateMissionGenerateRequest(
       .slice(0, 10);
   };
 
-  const goals = sanitizeList(body.goals);
-  const preferences = sanitizeList(body.preferences);
-  const recentMood =
-    typeof body.recentMood === "string" ? body.recentMood.trim().slice(0, 64) : undefined;
-  const recentStress =
-    typeof body.recentStress === "number" && Number.isFinite(body.recentStress)
-      ? Math.max(0, Math.min(10, Math.round(body.recentStress)))
-      : undefined;
-
-  let emotionalAnalysis = null;
-  if (body.emotionalAnalysis && typeof body.emotionalAnalysis === "object") {
-    const validatedEmotion = parseAndValidateEmotionalAnalysisJson(body.emotionalAnalysis);
-    if (validatedEmotion.ok) {
-      emotionalAnalysis = validatedEmotion.data;
-    }
-  }
-
-  const existingMissions: AdaptiveMission[] = Array.isArray(body.existingMissions)
-    ? body.existingMissions
-        .filter((m): m is AdaptiveMission => {
-          if (!m || typeof m !== "object") return false;
-          const rec = m as Record<string, unknown>;
-          return typeof rec.title === "string" && typeof rec.status === "string";
-        })
-        .slice(-30)
-    : [];
-
-  const focusNote =
-    typeof body.focusNote === "string" ? body.focusNote.trim().slice(0, 400) : undefined;
+  // Mantiene il controllo di sicurezza pre-modello su eventuali testi di crisi in ingresso,
+  // escludendo invece ogni dato personale dal payload validato (Opzione B / C1).
+  const candidateSafetyTexts = [
+    typeof body.focusNote === "string" ? body.focusNote.trim().slice(0, 400) : "",
+    ...collectStrings(body.goals),
+    ...collectStrings(body.preferences),
+  ].filter(Boolean);
+  const crisisTrigger = candidateSafetyTexts.find(
+    (text) => evaluatePreModelSafety(text).crisisDetected
+  );
 
   return {
     ok: true,
     data: {
       availableMinutes,
       energyLevel,
-      goals,
-      preferences,
-      recentMood,
-      recentStress,
-      emotionalAnalysis,
-      consentEnabled: body.consentEnabled === true,
-      existingMissions,
-      focusNote,
+      goals: [],
+      preferences: [],
+      recentMood: undefined,
+      recentStress: undefined,
+      emotionalAnalysis: null,
+      consentEnabled: false,
+      existingMissions: [],
+      focusNote: crisisTrigger,
       useGemini: body.useGemini !== false,
     },
   };
@@ -154,44 +133,14 @@ function checkMissionContextSafety(ctx: MissionGenerationContext): boolean {
 }
 
 function buildMissionGeminiPrompt(ctx: MissionGenerationContext): string {
-  const safeGoals = ctx.goals.filter((g) => isSafeForLongTermMemory(g));
-  const safePrefs = ctx.preferences.filter((p) => isSafeForLongTermMemory(p));
-  const rejectedTitles = ctx.existingMissions
-    .filter((m) => m.status === "rifiutata" || m.status === "annullata")
-    .map((m) => m.title);
-  const completedCount = ctx.existingMissions.filter((m) => m.status === "completata").length;
-
-  const uncertain =
-    Boolean(ctx.emotionalAnalysis?.uncertain) ||
-    ctx.emotionalAnalysis?.primaryEmotion === "Incerto";
-
-  const emotionLine = ctx.emotionalAnalysis
-    ? uncertain
-      ? "Contesto emotivo attuale: incerto/sfumato -> NON fare supposizioni emotive; proponi esclusivamente attività neutre, gentili e facoltative."
-      : `Contesto emotivo non clinico: ${ctx.emotionalAnalysis.primaryEmotion} (intensità ${ctx.emotionalAnalysis.intensity}/10). Usa solo come riferimento contestuale delicato.`
-    : "Contesto emotivo attuale: non disponibile.";
-
+  // Opzione B (C1): esclude completamente goals, preferences, recentMood, recentStress,
+  // emotionalAnalysis, existingMissions e focusNote dal prompt Gemini.
   return [
     `Tempo disponibile dichiarato: massimo ${ctx.availableMinutes} minuti per missione.`,
     `Livello di energia attuale: ${ctx.energyLevel}. (Se 'bassa', usa solo effortLevel='basso'.)`,
-    `Missioni già completate: ${completedCount}. (Aumenta la complessità a 'medio' o 'alto' solo se energia buona e completate >= 2.)`,
-    safeGoals.length > 0
-      ? `Obiettivi reali dichiarati dall'utente: ${safeGoals.join(" | ")}.`
-      : "Obiettivi dichiarati: nessuno specificato. NON inventare obiettivi personali dell'utente.",
-    safePrefs.length > 0
-      ? `Preferenze espresse reali: ${safePrefs.join(" | ")}.`
-      : "Preferenze espresse: nessuna specificata. NON inventare preferenze.",
-    ctx.recentMood || typeof ctx.recentStress === "number"
-      ? `Check-in recente: umore "${ctx.recentMood ?? "non indicato"}", stress ${ctx.recentStress ?? "non indicato"}/10.`
-      : "Check-in recente: non disponibile.",
-    emotionLine,
-    rejectedTitles.length > 0
-      ? `Titoli già rifiutati/annullati da NON riproporre: ${rejectedTitles.join(" | ")}.`
-      : "Nessuna missione rifiutata in precedenza.",
-    ctx.focusNote ? `Richiesta attuale dell'utente: "${ctx.focusNote}".` : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
+    "Dati personali, obiettivi e storico dell'utente non inclusi lato server (modalità neutra senza consenso verificato server-side).",
+    "Proponi esclusivamente 3 micro-missioni quotidiane neutre, gentili e accessibili adatte al tempo e all'energia indicati, senza presumere obiettivi, preferenze o stato emotivo dell'utente.",
+  ].join("\n");
 }
 
 export async function generateAdaptiveMissions(params: {
@@ -221,7 +170,21 @@ export async function generateAdaptiveMissions(params: {
     };
   }
 
-  const localResult = generateAdaptiveMissionsLocal(context, 3);
+  // Opzione B (C1): minimizzazione stretta su contesto neutro non personale
+  const neutralContext: MissionGenerationContext = {
+    availableMinutes: context.availableMinutes,
+    energyLevel: context.energyLevel,
+    goals: [],
+    preferences: [],
+    recentMood: undefined,
+    recentStress: undefined,
+    emotionalAnalysis: null,
+    consentEnabled: false,
+    existingMissions: [],
+    focusNote: undefined,
+  };
+
+  const localResult = generateAdaptiveMissionsLocal(neutralContext, 3);
   const hasCustomGenerator = typeof params.generateJsonFn === "function";
   const shouldUseGemini =
     params.useGemini !== false && (hasCustomGenerator || Boolean(params.apiKey?.trim()));
@@ -250,13 +213,12 @@ export async function generateAdaptiveMissions(params: {
 
   const systemInstruction = [
     "Sei il modulo Adaptive Mission Engine di AURA AI.",
-    "Genera esattamente 3 micro-missioni di benessere quotidiane personalizzate in italiano.",
+    "Genera esattamente 3 micro-missioni di benessere quotidiane neutre e gentili in italiano.",
     `Categorie consentite (esatte): ${MISSION_CATEGORIES.join(", ")}.`,
     "REGOLE RIGOROSE:",
-    "- NON inventare obiettivi, preferenze o ricordi non forniti nel prompt.",
+    "- NON inventare obiettivi, preferenze, check-in o ricordi non forniti nel prompt.",
     "- NON formulare diagnosi cliniche né usare tono colpevolizzante, classifiche o pressioni.",
-    "- Rispetta rigorosamente il limite di tempo disponibile e riduci l'impegno a 'basso' se l'energia è bassa o lo stress è elevato.",
-    "- Non riproporre missioni presenti nell'elenco dei titoli rifiutati.",
+    "- Rispetta rigorosamente il limite di tempo disponibile e riduci l'impegno a 'basso' se l'energia è bassa.",
     "- Restituisci esclusivamente JSON valido conforme allo schema.",
   ].join("\n");
 
@@ -265,7 +227,7 @@ export async function generateAdaptiveMissions(params: {
     : ThinkingLevel.LOW;
 
   try {
-    const prompt = buildMissionGeminiPrompt(context);
+    const prompt = buildMissionGeminiPrompt(neutralContext);
     let rawText = "";
     if (params.generateJsonFn) {
       rawText = await params.generateJsonFn({

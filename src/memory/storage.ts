@@ -6,6 +6,8 @@ import { normalizeMissionCategory } from "../missions/engine";
 import type { AdaptiveMission } from "../missions/types";
 import { createEmptyLongTermMemory, dedupeAndCap } from "./extractor";
 import { isSafeForLongTermMemory, redactSensitiveTokens } from "./privacyFilter";
+import { classifyStorageError } from "../persistence/storageAdapters";
+import type { StorageWriteResult } from "../persistence/types";
 import type {
   AuraExportBundle,
   CheckInRecord,
@@ -31,20 +33,83 @@ const MAX_CHECKINS = 60;
 const MAX_EMOTIONAL_TRENDS = 60;
 const MAX_MISSIONS = 40;
 
-export function createBrowserStorageDriver(): StorageDriver {
-  if (typeof window !== "undefined" && window.localStorage) {
-    return window.localStorage;
-  }
-  const map = new Map<string, string>();
-  return {
-    getItem: (key) => map.get(key) ?? null,
-    setItem: (key, value) => {
-      map.set(key, value);
+const MEMORY_STORAGE_PROBE_KEY = "__aura_memory_storage_probe__";
+const unavailableBrowserDrivers = new WeakSet<object>();
+
+function createUnavailableFailClosedDriver(): StorageDriver {
+  const driver: StorageDriver = {
+    getItem: () => null,
+    setItem: () => {
+      // Fail-closed: nessuna persistenza AI Memory quando lo storage è assente o bloccato
     },
-    removeItem: (key) => {
-      map.delete(key);
-    },
+    removeItem: () => {},
   };
+  unavailableBrowserDrivers.add(driver);
+  return driver;
+}
+
+function isDriverUnavailable(driver: StorageDriver): boolean {
+  if (!driver || typeof driver !== "object") return true;
+  if (unavailableBrowserDrivers.has(driver as object)) return true;
+  const withAvailability = driver as { isAvailable?: unknown };
+  if (typeof withAvailability.isAvailable === "function") {
+    try {
+      return !(withAvailability.isAvailable as () => boolean)();
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSecurityOrBlockedStorageError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { name?: unknown; code?: unknown };
+  return record.name === "SecurityError" || record.code === 18;
+}
+
+function isQuotaError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { name?: unknown; code?: unknown };
+  return (
+    record.name === "QuotaExceededError" ||
+    record.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    record.code === 22 ||
+    record.code === 1014
+  );
+}
+
+export function createBrowserStorageDriver(): StorageDriver {
+  try {
+    if (typeof window !== "undefined") {
+      const ls = window.localStorage;
+      if (
+        ls &&
+        typeof ls.getItem === "function" &&
+        typeof ls.setItem === "function" &&
+        typeof ls.removeItem === "function"
+      ) {
+        try {
+          ls.setItem(MEMORY_STORAGE_PROBE_KEY, "1");
+          ls.removeItem(MEMORY_STORAGE_PROBE_KEY);
+          return ls;
+        } catch (probeErr) {
+          if (
+            !isSecurityOrBlockedStorageError(probeErr) &&
+            isQuotaError(probeErr) &&
+            typeof ls.length === "number" &&
+            ls.length > 0
+          ) {
+            return ls;
+          }
+          return createUnavailableFailClosedDriver();
+        }
+      }
+    }
+  } catch {
+    return createUnavailableFailClosedDriver();
+  }
+  return createUnavailableFailClosedDriver();
 }
 
 function safeParseJson<T>(raw: string | null, fallback: T): T {
@@ -56,42 +121,218 @@ function safeParseJson<T>(raw: string | null, fallback: T): T {
   }
 }
 
+let forcedRevocationGeneration = 1;
+const forcedAiMemoryRevokedDrivers = new WeakMap<
+  object,
+  { revoked: boolean; generation: number }
+>();
+
+export function setForcedAiMemoryRevocation(
+  driver: unknown,
+  revoked: boolean
+): void {
+  if (!driver || (typeof driver !== "object" && typeof driver !== "function")) {
+    return;
+  }
+  forcedAiMemoryRevokedDrivers.set(driver, {
+    revoked: revoked === true,
+    generation: forcedRevocationGeneration,
+  });
+}
+
+export function isForcedAiMemoryRevoked(driver: unknown): boolean {
+  if (!driver || (typeof driver !== "object" && typeof driver !== "function")) {
+    return false;
+  }
+  const entry = forcedAiMemoryRevokedDrivers.get(driver);
+  return Boolean(
+    entry && entry.generation === forcedRevocationGeneration && entry.revoked
+  );
+}
+
+export function clearForcedAiMemoryRevocationsForTests(): void {
+  forcedRevocationGeneration += 1;
+}
+
+export interface AuraMemoryStoreOptions {
+  onConsentChange?: (state: MemoryConsentState) => void;
+}
+
 export class AuraMemoryStore {
   private readonly driver: StorageDriver;
+  private onConsentChange?: (state: MemoryConsentState) => void;
+  private lastWriteResult: StorageWriteResult | null = null;
 
-  constructor(driver: StorageDriver = createBrowserStorageDriver()) {
+  constructor(
+    driver: StorageDriver = createBrowserStorageDriver(),
+    options?: AuraMemoryStoreOptions
+  ) {
     this.driver = driver;
+    this.onConsentChange = options?.onConsentChange;
+  }
+
+  getDriver(): StorageDriver {
+    return this.driver;
+  }
+
+  getLastWriteResult(): StorageWriteResult | null {
+    return this.lastWriteResult ? { ...this.lastWriteResult } : null;
+  }
+
+  setOnConsentChange(listener?: (state: MemoryConsentState) => void): void {
+    this.onConsentChange = listener;
+  }
+
+  notifyConsentChange(state: MemoryConsentState): void {
+    this.onConsentChange?.(state);
+  }
+
+  hasConsent(): boolean {
+    return this.getConsent().enabled === true;
+  }
+
+  private safeGetItem(key: string): string | null {
+    if (isDriverUnavailable(this.driver)) {
+      return null;
+    }
+    try {
+      return this.driver.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  private safeSetItem(key: string, value: string): StorageWriteResult {
+    if (isDriverUnavailable(this.driver)) {
+      this.lastWriteResult = {
+        ok: false,
+        status: "unverifiable",
+        errorCode: "STORAGE_UNAVAILABLE",
+        message: "Storage driver non disponibile.",
+      };
+      return { ...this.lastWriteResult };
+    }
+    const withTry = this.driver as StorageDriver & {
+      trySetItem?: (k: string, v: string) => StorageWriteResult;
+    };
+    if (typeof withTry.trySetItem === "function") {
+      this.lastWriteResult = withTry.trySetItem(key, value);
+      return { ...this.lastWriteResult };
+    }
+    try {
+      this.driver.setItem(key, value);
+      this.lastWriteResult = { ok: true, status: "succeeded" };
+      return { ...this.lastWriteResult };
+    } catch (error) {
+      const classified = classifyStorageError(error);
+      this.lastWriteResult = {
+        ok: false,
+        status: "failed",
+        errorCode: classified.errorCode,
+        errorName: classified.errorName,
+        message: classified.message,
+      };
+      return { ...this.lastWriteResult };
+    }
+  }
+
+  private safeRemoveItem(key: string): StorageWriteResult {
+    if (isDriverUnavailable(this.driver)) {
+      this.lastWriteResult = {
+        ok: false,
+        status: "unverifiable",
+        errorCode: "STORAGE_UNAVAILABLE",
+        message: "Storage driver non disponibile.",
+      };
+      return { ...this.lastWriteResult };
+    }
+    const withTry = this.driver as StorageDriver & {
+      tryRemoveItem?: (k: string) => StorageWriteResult;
+    };
+    if (typeof withTry.tryRemoveItem === "function") {
+      this.lastWriteResult = withTry.tryRemoveItem(key);
+      return { ...this.lastWriteResult };
+    }
+    try {
+      this.driver.removeItem(key);
+      this.lastWriteResult = { ok: true, status: "succeeded" };
+      return { ...this.lastWriteResult };
+    } catch (error) {
+      const classified = classifyStorageError(error);
+      this.lastWriteResult = {
+        ok: false,
+        status: "failed",
+        errorCode: classified.errorCode,
+        errorName: classified.errorName,
+        message: classified.message,
+      };
+      return { ...this.lastWriteResult };
+    }
   }
 
   getConsent(): MemoryConsentState {
-    const parsed = safeParseJson<Partial<MemoryConsentState>>(
-      this.driver.getItem(MEMORY_STORAGE_KEYS.consent),
-      {}
-    );
-    return {
-      enabled: parsed.enabled === true,
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
-    };
+    if (isForcedAiMemoryRevoked(this.driver)) {
+      return { enabled: false, updatedAt: null };
+    }
+    if (isDriverUnavailable(this.driver)) {
+      return { enabled: false, updatedAt: null };
+    }
+    try {
+      const parsed = safeParseJson<unknown>(
+        this.driver.getItem(MEMORY_STORAGE_KEYS.consent),
+        null
+      );
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { enabled: false, updatedAt: null };
+      }
+      const record = parsed as Partial<MemoryConsentState>;
+      return {
+        enabled: record.enabled === true,
+        updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : null,
+      };
+    } catch {
+      return { enabled: false, updatedAt: null };
+    }
   }
 
   setConsent(enabled: boolean, nowIso = new Date().toISOString()): MemoryConsentState {
-    const next: MemoryConsentState = { enabled, updatedAt: nowIso };
-    if (enabled) {
-      this.driver.setItem(MEMORY_STORAGE_KEYS.consent, JSON.stringify(next));
+    const next: MemoryConsentState = { enabled: enabled === true, updatedAt: nowIso };
+    if (next.enabled) {
+      const writeRes = this.safeSetItem(
+        MEMORY_STORAGE_KEYS.consent,
+        JSON.stringify(next)
+      );
+      if (!writeRes.ok) {
+        const disabledState: MemoryConsentState = { enabled: false, updatedAt: null };
+        this.onConsentChange?.(disabledState);
+        return disabledState;
+      }
+      setForcedAiMemoryRevocation(this.driver, false);
     } else {
-      // Revoca del consenso: rimuove immediatamente tutta la memoria personale salvata
+      // Revoca del consenso: attiva subito la revoca forzata in memoria prima di tentare la persistenza
+      setForcedAiMemoryRevocation(this.driver, true);
+      const writeRes = this.safeSetItem(
+        MEMORY_STORAGE_KEYS.consent,
+        JSON.stringify(next)
+      );
+      if (writeRes.ok) {
+        setForcedAiMemoryRevocation(this.driver, false);
+      }
       this.clearAllPersonalMemory();
-      this.driver.setItem(MEMORY_STORAGE_KEYS.consent, JSON.stringify(next));
+      if (!writeRes.ok) {
+        this.lastWriteResult = writeRes;
+      }
     }
+    this.onConsentChange?.(next);
     return next;
   }
 
   getShortTermMemory(): ShortTermMemory {
-    if (!this.getConsent().enabled) {
+    if (!this.hasConsent()) {
       return { messages: [], updatedAt: null };
     }
     const parsed = safeParseJson<Partial<ShortTermMemory>>(
-      this.driver.getItem(MEMORY_STORAGE_KEYS.shortTerm),
+      this.safeGetItem(MEMORY_STORAGE_KEYS.shortTerm),
       {}
     );
     const messages = Array.isArray(parsed.messages)
@@ -115,21 +356,23 @@ export class AuraMemoryStore {
     messages: ShortTermMemory["messages"],
     nowIso = new Date().toISOString()
   ): boolean {
-    if (!this.getConsent().enabled) return false;
+    if (!this.hasConsent()) return false;
     const payload: ShortTermMemory = {
       messages: messages.slice(-MAX_SHORT_TERM_MESSAGES),
       updatedAt: nowIso,
     };
-    this.driver.setItem(MEMORY_STORAGE_KEYS.shortTerm, JSON.stringify(payload));
-    return true;
+    return this.safeSetItem(
+      MEMORY_STORAGE_KEYS.shortTerm,
+      JSON.stringify(payload)
+    ).ok;
   }
 
   getLongTermMemory(): LongTermMemory {
-    if (!this.getConsent().enabled) {
+    if (!this.hasConsent()) {
       return createEmptyLongTermMemory();
     }
     const parsed = safeParseJson<Partial<LongTermMemory>>(
-      this.driver.getItem(MEMORY_STORAGE_KEYS.longTerm),
+      this.safeGetItem(MEMORY_STORAGE_KEYS.longTerm),
       {}
     );
     return {
@@ -162,7 +405,7 @@ export class AuraMemoryStore {
   }
 
   saveLongTermMemory(memory: LongTermMemory): boolean {
-    if (!this.getConsent().enabled) return false;
+    if (!this.hasConsent()) return false;
     const sanitized: LongTermMemory = {
       preferences: dedupeAndCap(memory.preferences),
       goalsAndStrategies: dedupeAndCap(memory.goalsAndStrategies),
@@ -174,14 +417,16 @@ export class AuraMemoryStore {
           : "",
       updatedAt: memory.updatedAt ?? new Date().toISOString(),
     };
-    this.driver.setItem(MEMORY_STORAGE_KEYS.longTerm, JSON.stringify(sanitized));
-    return true;
+    return this.safeSetItem(
+      MEMORY_STORAGE_KEYS.longTerm,
+      JSON.stringify(sanitized)
+    ).ok;
   }
 
   getCheckIns(): CheckInRecord[] {
-    if (!this.getConsent().enabled) return [];
+    if (!this.hasConsent()) return [];
     const parsed = safeParseJson<unknown[]>(
-      this.driver.getItem(MEMORY_STORAGE_KEYS.checkIns),
+      this.safeGetItem(MEMORY_STORAGE_KEYS.checkIns),
       []
     );
     if (!Array.isArray(parsed)) return [];
@@ -198,19 +443,22 @@ export class AuraMemoryStore {
   }
 
   saveCheckIn(record: CheckInRecord): CheckInRecord[] {
-    if (!this.getConsent().enabled) {
+    if (!this.hasConsent()) {
       return [];
     }
     const existing = this.getCheckIns();
     const next = [...existing, record].slice(-MAX_CHECKINS);
-    this.driver.setItem(MEMORY_STORAGE_KEYS.checkIns, JSON.stringify(next));
-    return next;
+    const writeRes = this.safeSetItem(
+      MEMORY_STORAGE_KEYS.checkIns,
+      JSON.stringify(next)
+    );
+    return writeRes.ok ? next : existing;
   }
 
   getEmotionalTrends(): EmotionalTrendEntry[] {
-    if (!this.getConsent().enabled) return [];
+    if (!this.hasConsent()) return [];
     const parsed = safeParseJson<unknown[]>(
-      this.driver.getItem(MEMORY_STORAGE_KEYS.emotionalTrends),
+      this.safeGetItem(MEMORY_STORAGE_KEYS.emotionalTrends),
       []
     );
     if (!Array.isArray(parsed)) return [];
@@ -233,7 +481,7 @@ export class AuraMemoryStore {
     entry: EmotionalTrendEntry,
     options?: { rawText?: string; crisisDetected?: boolean }
   ): EmotionalTrendEntry[] {
-    if (!this.getConsent().enabled) {
+    if (!this.hasConsent()) {
       return [];
     }
     const existing = this.getEmotionalTrends();
@@ -257,14 +505,17 @@ export class AuraMemoryStore {
     };
 
     const next = [...existing, safeEntry].slice(-MAX_EMOTIONAL_TRENDS);
-    this.driver.setItem(MEMORY_STORAGE_KEYS.emotionalTrends, JSON.stringify(next));
-    return next;
+    const writeRes = this.safeSetItem(
+      MEMORY_STORAGE_KEYS.emotionalTrends,
+      JSON.stringify(next)
+    );
+    return writeRes.ok ? next : existing;
   }
 
   getMissions(): AdaptiveMission[] {
-    if (!this.getConsent().enabled) return [];
+    if (!this.hasConsent()) return [];
     const parsed = safeParseJson<unknown[]>(
-      this.driver.getItem(MEMORY_STORAGE_KEYS.missions),
+      this.safeGetItem(MEMORY_STORAGE_KEYS.missions),
       []
     );
     if (!Array.isArray(parsed)) return [];
@@ -286,7 +537,7 @@ export class AuraMemoryStore {
   }
 
   saveMissions(missions: AdaptiveMission[]): boolean {
-    if (!this.getConsent().enabled) return false;
+    if (!this.hasConsent()) return false;
     const sanitized: AdaptiveMission[] = [];
     for (const m of missions) {
       if (
@@ -306,40 +557,52 @@ export class AuraMemoryStore {
           .map((step) => redactSensitiveTokens(step).slice(0, 140)),
       });
     }
-    this.driver.setItem(
+    return this.safeSetItem(
       MEMORY_STORAGE_KEYS.missions,
       JSON.stringify(sanitized.slice(-MAX_MISSIONS))
-    );
-    return true;
+    ).ok;
   }
 
   getGrowthGoals(): GrowthGoal[] {
-    if (!this.getConsent().enabled) return [];
+    if (!this.hasConsent()) return [];
     const parsed = safeParseJson<unknown[]>(
-      this.driver.getItem(MEMORY_STORAGE_KEYS.growthGoals),
+      this.safeGetItem(MEMORY_STORAGE_KEYS.growthGoals),
       []
     );
     return sanitizeGrowthGoalList(parsed);
   }
 
   saveGrowthGoals(goals: GrowthGoal[]): boolean {
-    if (!this.getConsent().enabled) return false;
+    if (!this.hasConsent()) return false;
     const sanitized = sanitizeGrowthGoalList(goals);
-    this.driver.setItem(
+    return this.safeSetItem(
       MEMORY_STORAGE_KEYS.growthGoals,
       JSON.stringify(sanitized.slice(-25))
-    );
-    return true;
+    ).ok;
   }
 
   clearAllPersonalMemory(): void {
-    this.driver.removeItem(MEMORY_STORAGE_KEYS.shortTerm);
-    this.driver.removeItem(MEMORY_STORAGE_KEYS.longTerm);
-    this.driver.removeItem(MEMORY_STORAGE_KEYS.checkIns);
-    this.driver.removeItem(MEMORY_STORAGE_KEYS.emotionalTrends);
-    this.driver.removeItem(MEMORY_STORAGE_KEYS.missions);
-    this.driver.removeItem(MEMORY_STORAGE_KEYS.growthGoals);
-    this.driver.removeItem(MEMORY_STORAGE_KEYS.legacyCheckIns);
+    const keys = [
+      MEMORY_STORAGE_KEYS.shortTerm,
+      MEMORY_STORAGE_KEYS.longTerm,
+      MEMORY_STORAGE_KEYS.checkIns,
+      MEMORY_STORAGE_KEYS.emotionalTrends,
+      MEMORY_STORAGE_KEYS.missions,
+      MEMORY_STORAGE_KEYS.growthGoals,
+      MEMORY_STORAGE_KEYS.legacyCheckIns,
+    ];
+    let firstFailure: StorageWriteResult | null = null;
+    for (const key of keys) {
+      const res = this.safeRemoveItem(key);
+      if (!res.ok && !firstFailure) {
+        firstFailure = res;
+      }
+    }
+    if (firstFailure) {
+      this.lastWriteResult = firstFailure;
+    } else {
+      this.lastWriteResult = { ok: true, status: "succeeded" };
+    }
   }
 
   exportBundle(inMemoryFallback?: {

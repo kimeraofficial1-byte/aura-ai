@@ -15,11 +15,16 @@ import { DataRepository } from "../persistence/dataManagement";
 import { MemoryStorageAdapter } from "../persistence/storageAdapters";
 import { createPlan } from "../planning/planningEngine";
 import { ControlledLearningEngine } from "../proactive/controlledLearningEngine";
+import {
+  ConsentLifecycleService,
+  resetConsentLifecycleServiceForTests,
+} from "../cognitive/consentLifecycleService";
 import { LEARNING_CONSENT_STORAGE_KEY } from "./CognitiveEvolutionDashboard";
 import {
   buildInitialMetaDashboardState,
   buildMetaReportExportJson,
   executeManualMetaAnalysis,
+  executeSaveProposalWithLifecycle,
   formatMetaReportAsText,
   formatReliabilityLabel,
   loadPersistedLearningConsentReadOnly,
@@ -248,5 +253,147 @@ describe("MetaCognitiveDashboard V1 Controller & UI Helpers (Phase 10.5)", () =>
     assert.equal(failState.status, "error");
     assert.ok(failState.errorMessage);
     assert.equal(failState.result, null);
+  });
+
+  it("10.5.7 blocks executeManualMetaAnalysis when forcedRevoked.learning is active, storage is corrupted, or consentEpoch is stale", () => {
+    resetConsentLifecycleServiceForTests();
+    const backing = new Map<string, string>();
+    let failLearningRevokeWrite = false;
+    const storage = {
+      name: "FlakyMetaStorage",
+      isAvailable: () => true,
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        if (k === LEARNING_CONSENT_STORAGE_KEY && failLearningRevokeWrite) {
+          throw new Error("Write failed");
+        }
+        backing.set(k, v);
+      },
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+      keys: () => Array.from(backing.keys()),
+    };
+
+    const consentService = new ConsentLifecycleService(storage);
+    const snapGranted = consentService.grantLearningConsent().snapshot;
+    assert.equal(snapGranted.consentState.learningConsent, true);
+
+    // 1. Revoke fails persistence -> disk still says learningConsent: true, but forcedRevoked.learning is true
+    failLearningRevokeWrite = true;
+    consentService.revokeLearningConsent();
+    const blockedForced = executeManualMetaAnalysis({
+      aiMemoryConsent: false,
+      crisisBlocked: false,
+      consentService,
+      repository: new DataRepository(storage),
+      timeline: new CognitiveTimeline(storage),
+      authorizationLedger: new AuthorizationLedger(storage),
+      adaptiveLearning: new AdaptiveLearningEngine(storage),
+      knowledgeStore: new KnowledgeEvolutionStore(storage),
+      nowIso: "2026-12-01T10:00:00.000Z",
+    });
+    assert.equal(blockedForced.status, "blocked");
+    assert.equal(blockedForced.learningConsentActive, false);
+    assert.equal(blockedForced.result?.allowed, false);
+
+    // 2. Re-grant creates newer epoch -> passing old snapGranted is rejected as staleEpoch
+    failLearningRevokeWrite = false;
+    consentService.grantLearningConsent();
+    const blockedStale = executeManualMetaAnalysis({
+      aiMemoryConsent: false,
+      crisisBlocked: false,
+      consentService,
+      consentSnapshot: snapGranted,
+      repository: new DataRepository(storage),
+      timeline: new CognitiveTimeline(storage),
+      authorizationLedger: new AuthorizationLedger(storage),
+      adaptiveLearning: new AdaptiveLearningEngine(storage),
+      knowledgeStore: new KnowledgeEvolutionStore(storage),
+      nowIso: "2026-12-01T10:05:00.000Z",
+    });
+    assert.equal(blockedStale.status, "blocked");
+    assert.equal(blockedStale.learningConsentActive, false);
+    assert.match(blockedStale.notice ?? "", /consentEpoch invalidato/i);
+
+    // 3. Corrupted learning storage fails closed
+    const corruptedStorage = new MemoryStorageAdapter();
+    corruptedStorage.setItem(LEARNING_CONSENT_STORAGE_KEY, "{not-valid-json");
+    const corruptedService = new ConsentLifecycleService(corruptedStorage);
+    const blockedCorrupted = executeManualMetaAnalysis({
+      aiMemoryConsent: false,
+      crisisBlocked: false,
+      consentService: corruptedService,
+      repository: new DataRepository(corruptedStorage),
+      timeline: new CognitiveTimeline(corruptedStorage),
+      authorizationLedger: new AuthorizationLedger(corruptedStorage),
+      adaptiveLearning: new AdaptiveLearningEngine(corruptedStorage),
+      knowledgeStore: new KnowledgeEvolutionStore(corruptedStorage),
+      nowIso: "2026-12-01T10:10:00.000Z",
+    });
+    assert.equal(blockedCorrupted.status, "blocked");
+    assert.equal(blockedCorrupted.learningConsentActive, false);
+    resetConsentLifecycleServiceForTests();
+  });
+
+  it("10.5.8 executeSaveProposalWithLifecycle blocks stale consentEpoch and forced revocation", () => {
+    resetConsentLifecycleServiceForTests();
+    const storage = new MemoryStorageAdapter();
+    const consentService = new ConsentLifecycleService(storage);
+    const knowledgeStore = new KnowledgeEvolutionStore(storage);
+
+    const epochAtAnalysis = consentService.grantLearningConsent().snapshot.consentEpoch;
+    const proposal: MetaLearningProposal = {
+      id: "ml-prop-epoch-1",
+      targetEngine: "KnowledgeEvolutionStore",
+      status: "proposed",
+      requiresExplicitUserApproval: true,
+      userExplicitApproval: false,
+      autoApplied: false,
+      title: "Blocchi da 15 min",
+      rationale: "3 completamenti osservati",
+      supportingDataSources: ["ExperienceAnalyzer"],
+      supportingEvidence: ["3 task completati"],
+      epistemicTag: "fatto_osservato",
+      confidence: 0.8,
+      knowledgeProposalPayload: {
+        title: "Blocchi da 15 min",
+        content: "Preferire blocchi brevi da 15 minuti.",
+        evidenceType: "observed_behavior",
+        epistemicTag: "fatto_osservato",
+        confidence: 0.8,
+        dataSource: "ExperienceAnalyzer",
+        uncertaintyNote: "Richiede conferma esplicita.",
+      },
+    };
+
+    // Revoke and re-grant bumps consentEpoch -> saving with stale epochAtAnalysis must fail closed
+    consentService.revokeLearningConsent();
+    consentService.grantLearningConsent();
+
+    const staleSave = executeSaveProposalWithLifecycle({
+      consentService,
+      knowledgeStore,
+      proposal,
+      aiMemoryConsent: false,
+      crisisBlocked: false,
+      expectedConsentEpoch: epochAtAnalysis,
+    });
+    assert.equal(staleSave.allowed, false);
+    assert.equal(knowledgeStore.listEntries(consentService.getLearningConsentState()).data?.length, 0);
+
+    // Saving with current epoch succeeds with status='proposed'
+    const currentEpoch = consentService.getSnapshot().consentEpoch;
+    const validSave = executeSaveProposalWithLifecycle({
+      consentService,
+      knowledgeStore,
+      proposal,
+      aiMemoryConsent: false,
+      crisisBlocked: false,
+      expectedConsentEpoch: currentEpoch,
+    });
+    assert.equal(validSave.allowed, true);
+    assert.equal(validSave.data?.status, "proposed");
+    resetConsentLifecycleServiceForTests();
   });
 });

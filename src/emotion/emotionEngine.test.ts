@@ -259,7 +259,7 @@ test("blocks saving sensitive crisis, clinical diagnosis, or medication messages
   assert.equal(driver.getItem(MEMORY_STORAGE_KEYS.emotionalTrends), null);
 });
 
-test("integrates Empathy Engine and trend context cleanly with Gemini system instructions and request validation", async () => {
+test("integrates Empathy Engine with Gemini system instructions while excluding unverified trend/mood/stress (Option B)", async () => {
   const emotion = await analyzeMessageEmotion({
     message: "Mi sento sopraffatto dall'ansia prima della riunione",
     context: { mood: "Teso", stress: 8 },
@@ -278,7 +278,9 @@ test("integrates Empathy Engine and trend context cleanly with Gemini system ins
 
   assert.match(instruction, /EMPATHY ENGINE/);
   assert.match(instruction, /Emozione prevalente ipotizzata: Ansia/);
-  assert.match(instruction, /Andamento emotivo recente: Ansia/);
+  assert.doesNotMatch(instruction, /Andamento emotivo recente: Ansia/);
+  assert.doesNotMatch(instruction, /Umore dichiarato/);
+  assert.doesNotMatch(instruction, /8\/10/);
   assert.match(instruction, /Non formulare mai diagnosi mediche/);
 
   const validated = validateChatRequest({
@@ -289,9 +291,6 @@ test("integrates Empathy Engine and trend context cleanly with Gemini system ins
   });
   assert.equal(validated.ok, true);
   if (validated.ok) {
-    assert.equal(
-      validated.data.context?.emotionalTrendSummary,
-      "Andamento emotivo recente: Ansia (7/10)."
-    );
+    assert.equal(validated.data.context?.emotionalTrendSummary, undefined);
   }
 });

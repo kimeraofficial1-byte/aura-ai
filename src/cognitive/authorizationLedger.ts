@@ -2,13 +2,18 @@ import type { DataRepository } from "../persistence/dataManagement";
 import {
   LocalStorageAdapter,
   MemoryStorageAdapter,
+  safeAdapterGetItem,
+  safeAdapterRemoveItem,
+  safeAdapterSetItem,
 } from "../persistence/storageAdapters";
-import type { StorageAdapter } from "../persistence/types";
+import type { StorageAdapter, StorageWriteResult } from "../persistence/types";
 import type { TaskPriority, TaskStatus } from "../planning/types";
 import type { ProactiveMode } from "../proactive/types";
 import { evaluateCognitiveSafety } from "./cognitiveCoordinator";
 
 export const AUTHORIZATION_LEDGER_STORAGE_KEY = "aura_autonomy_audit_v1";
+const MAX_AUDIT_EVENTS = 250;
+const MAX_NON_ACTIVE_AUTHORIZATIONS = 200;
 
 export const WHITELISTED_ACTIONS = [
   "update_plan_task_status",
@@ -169,6 +174,9 @@ interface StoredLedgerState {
 export class AuthorizationLedger {
   private readonly storage: StorageAdapter;
   private readonly storageKey: string;
+  private lastWriteResult: StorageWriteResult | null = null;
+  private readonly forcedRevokedAuthIds = new Set<string>();
+  private forcedRevokedAll = false;
 
   constructor(
     storage: StorageAdapter = createDefaultStorage(),
@@ -178,14 +186,69 @@ export class AuthorizationLedger {
     this.storageKey = storageKey;
   }
 
+  getLastWriteResult(): StorageWriteResult | null {
+    return this.lastWriteResult ? { ...this.lastWriteResult } : null;
+  }
+
+  private applyForcedRevocations(
+    authorizations: GranularAuthorization[]
+  ): GranularAuthorization[] {
+    if (!this.forcedRevokedAll && this.forcedRevokedAuthIds.size === 0) {
+      return authorizations;
+    }
+    return authorizations.map((auth) =>
+      this.forcedRevokedAll || this.forcedRevokedAuthIds.has(auth.id)
+        ? { ...auth, status: "revoked" as const }
+        : auth
+    );
+  }
+
+  private trimState(state: StoredLedgerState): StoredLedgerState {
+    const activeAuthorizations = state.authorizations.filter(
+      (a) => a.status === "active"
+    );
+    const nonActiveAuthorizations = state.authorizations
+      .filter((a) => a.status !== "active")
+      .slice(0, MAX_NON_ACTIVE_AUTHORIZATIONS);
+    const orderedAuthorizations = state.authorizations.filter(
+      (a) => a.status === "active" || nonActiveAuthorizations.includes(a)
+    );
+    const finalAuthorizations =
+      orderedAuthorizations.length >= activeAuthorizations.length
+        ? orderedAuthorizations
+        : [...activeAuthorizations, ...nonActiveAuthorizations];
+
+    let trimmedEvents = state.events;
+    if (state.events.length > MAX_AUDIT_EVENTS) {
+      const recent = state.events.slice(0, MAX_AUDIT_EVENTS);
+      const recentIds = new Set(recent.map((e) => e.id));
+      const preservedRollbackEvents = state.events
+        .slice(MAX_AUDIT_EVENTS)
+        .filter((e) => e.eventType === "execution_succeeded" && Boolean(e.rollbackSnapshot) && !recentIds.has(e.id))
+        .slice(0, 50);
+      trimmedEvents = [...recent, ...preservedRollbackEvents];
+    }
+
+    return {
+      version: 1,
+      authorizations: finalAuthorizations,
+      events: trimmedEvents,
+    };
+  }
+
   private loadState(): StoredLedgerState {
     try {
-      const raw = this.storage.getItem(this.storageKey);
-      if (!raw) return { version: 1, authorizations: [], events: [] };
-      const parsed = JSON.parse(raw) as Partial<StoredLedgerState>;
+      const read = safeAdapterGetItem(this.storage, this.storageKey);
+      if (!read.ok || !read.value) {
+        return { version: 1, authorizations: [], events: [] };
+      }
+      const parsed = JSON.parse(read.value) as Partial<StoredLedgerState>;
+      const rawAuthorizations = Array.isArray(parsed.authorizations)
+        ? parsed.authorizations
+        : [];
       return {
         version: 1,
-        authorizations: Array.isArray(parsed.authorizations) ? parsed.authorizations : [],
+        authorizations: this.applyForcedRevocations(rawAuthorizations),
         events: Array.isArray(parsed.events) ? parsed.events : [],
       };
     } catch {
@@ -193,8 +256,15 @@ export class AuthorizationLedger {
     }
   }
 
-  private saveState(state: StoredLedgerState): void {
-    this.storage.setItem(this.storageKey, JSON.stringify(state));
+  private saveState(state: StoredLedgerState): StorageWriteResult {
+    const trimmed = this.trimState(state);
+    const res = safeAdapterSetItem(
+      this.storage,
+      this.storageKey,
+      JSON.stringify(trimmed)
+    );
+    this.lastWriteResult = res;
+    return res;
   }
 
   recordAuditEvent(
@@ -288,7 +358,13 @@ export class AuthorizationLedger {
       outcome: "allowed",
       detail: `Autorizzazione concessa (${authorization.scope}, max ${authorization.maxUses} utilizzi).`,
     });
-    this.saveState(state);
+    const writeRes = this.saveState(state);
+    if (!writeRes.ok) {
+      return {
+        granted: false,
+        reason: `Impossibile salvare l'autorizzazione nello storage locale (${writeRes.errorCode ?? writeRes.status}): operazione bloccata fail-closed.`,
+      };
+    }
 
     return { granted: true, authorization };
   }
@@ -299,6 +375,7 @@ export class AuthorizationLedger {
     if (!target) return false;
 
     target.status = "revoked";
+    this.forcedRevokedAuthIds.add(authorizationId);
     state.events.unshift({
       id: generateId("audit"),
       timestamp: nowIso ?? new Date().toISOString(),
@@ -309,7 +386,10 @@ export class AuthorizationLedger {
       outcome: "revoked",
       detail: reason,
     });
-    this.saveState(state);
+    const writeRes = this.saveState(state);
+    if (writeRes.ok) {
+      this.forcedRevokedAuthIds.delete(authorizationId);
+    }
     return true;
   }
 
@@ -320,9 +400,11 @@ export class AuthorizationLedger {
     for (const auth of state.authorizations) {
       if (auth.status === "active") {
         auth.status = "revoked";
+        this.forcedRevokedAuthIds.add(auth.id);
         count += 1;
       }
     }
+    this.forcedRevokedAll = true;
     state.events.unshift({
       id: generateId("audit"),
       timestamp: ts,
@@ -331,7 +413,11 @@ export class AuthorizationLedger {
       outcome: "revoked",
       detail: `${reason} (${count} permessi attivi revocati).`,
     });
-    this.saveState(state);
+    const writeRes = this.saveState(state);
+    if (writeRes.ok) {
+      this.forcedRevokedAll = false;
+      this.forcedRevokedAuthIds.clear();
+    }
     return count;
   }
 
@@ -343,8 +429,8 @@ export class AuthorizationLedger {
     const target = state.authorizations.find((a) => a.id === authorizationId);
     if (!target) return null;
     updater(target);
-    this.saveState(state);
-    return target;
+    const writeRes = this.saveState(state);
+    return writeRes.ok ? target : null;
   }
 
   getAuthorizations(): GranularAuthorization[] {
@@ -376,7 +462,11 @@ export class AuthorizationLedger {
 
   clearLedger(confirmed: boolean): boolean {
     if (!confirmed) return false;
-    this.storage.removeItem(this.storageKey);
+    const res = safeAdapterRemoveItem(this.storage, this.storageKey);
+    this.lastWriteResult = res;
+    if (!res.ok) return false;
+    this.forcedRevokedAuthIds.clear();
+    this.forcedRevokedAll = false;
     return true;
   }
 }
@@ -554,11 +644,21 @@ export class ControlledExecutionEngine {
           : p
       );
       this.repository.savePlans(updatedPlans);
+      const repoWrite = this.repository.getLastWriteResult();
+      if (repoWrite && !repoWrite.ok) {
+        return block(
+          `Salvataggio del piano nello storage non riuscito (${repoWrite.errorCode ?? repoWrite.status}): esecuzione annullata.`
+        );
+      }
 
       // 11. Verifica post-condizione
       const verifiedPlan = this.repository.getPlans().find((p) => p.id === parsed.planId);
       const verifiedTask = verifiedPlan?.tasks.find((t) => t.id === parsed.taskId);
-      if (!verifiedTask) {
+      if (
+        !verifiedTask ||
+        verifiedTask.status !== updatedTask.status ||
+        verifiedTask.priority !== updatedTask.priority
+      ) {
         throw new Error("Verifica post-esecuzione fallita.");
       }
 

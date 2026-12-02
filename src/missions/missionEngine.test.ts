@@ -272,11 +272,22 @@ test("8. Gemini valid JSON path works and still filters out previously rejected 
     context: makeBaseContext({
       availableMinutes: 10,
       energyLevel: "media",
+      goals: ["Obiettivo segreto da non inviare"],
+      preferences: ["Preferenza privata da non inviare"],
+      recentMood: "Teso",
+      recentStress: 9,
+      focusNote: "Nota personale privata",
       existingMissions: [rejectedPrior],
     }),
     useGemini: true,
-    generateJsonFn: async () =>
-      JSON.stringify({
+    generateJsonFn: async ({ prompt }) => {
+      assert.doesNotMatch(prompt, /Obiettivo segreto da non inviare/);
+      assert.doesNotMatch(prompt, /Preferenza privata da non inviare/);
+      assert.doesNotMatch(prompt, /Teso/);
+      assert.doesNotMatch(prompt, /9\/10/);
+      assert.doesNotMatch(prompt, /Nota personale privata/);
+      assert.doesNotMatch(prompt, /Respiro già rifiutato/);
+      return JSON.stringify({
         missions: [
           {
             title: "Respiro già rifiutato",
@@ -297,7 +308,8 @@ test("8. Gemini valid JSON path works and still filters out previously rejected 
             instructions: ["Pensa a un dettaglio positivo", "Scrivilo in due righe"],
           },
         ],
-      }),
+      });
+    },
   });
 
   assert.equal(res.source, "gemini-json");
@@ -436,14 +448,16 @@ test("13. Pre-model safety blocks mission generation on crisis signals in focusN
   assert.match(crisisGoal.safetyReply ?? "", /112/);
 });
 
-test("14. Request validator clamps bounds and sanitizes invalid payloads", () => {
+test("14. Request validator clamps non-personal bounds and excludes untrusted personal/consent fields (Option B)", () => {
   assert.equal(validateMissionGenerateRequest(null).ok, false);
 
   const valid = validateMissionGenerateRequest({
     availableMinutes: 999,
     energyLevel: "sconosciuta",
+    recentMood: "Teso",
     recentStress: -4,
     goals: ["  Dormire meglio  ", "", 123],
+    preferences: ["Preferenza privata"],
     consentEnabled: true,
     useGemini: false,
   });
@@ -452,9 +466,11 @@ test("14. Request validator clamps bounds and sanitizes invalid payloads", () =>
   if (valid.ok) {
     assert.equal(valid.data.availableMinutes, 60);
     assert.equal(valid.data.energyLevel, "media");
-    assert.equal(valid.data.recentStress, 0);
-    assert.deepEqual(valid.data.goals, ["Dormire meglio"]);
-    assert.equal(valid.data.consentEnabled, true);
+    assert.equal(valid.data.recentMood, undefined);
+    assert.equal(valid.data.recentStress, undefined);
+    assert.deepEqual(valid.data.goals, []);
+    assert.deepEqual(valid.data.preferences, []);
+    assert.equal(valid.data.consentEnabled, false);
     assert.equal(valid.data.useGemini, false);
   }
 });

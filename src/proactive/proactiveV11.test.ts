@@ -198,3 +198,11 @@ test("9 & 10. V1.1 Protezione Safety Engine e funzionamento con Memoria AI disat
   );
   assert.equal(blockedCtx.length, 0);
 });
+
+test("11. V1.1 ControlledLearningEngine predefinito parte disabilitato (fail-closed)", () => {
+  const defaultEngine = new ControlledLearningEngine();
+  assert.equal(defaultEngine.isEnabled(), false);
+  defaultEngine.recordInteraction("mission_ready", "accepted");
+  assert.equal(defaultEngine.getInteractionCount(), 0);
+  assert.equal(defaultEngine.getCategoryWeight("mission_ready"), 1.0);
+});

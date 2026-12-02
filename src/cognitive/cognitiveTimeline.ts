@@ -1,9 +1,12 @@
 import {
   LocalStorageAdapter,
   MemoryStorageAdapter,
+  safeAdapterGetItem,
+  safeAdapterRemoveItem,
+  safeAdapterSetItem,
   type MinimalWebStorage,
 } from "../persistence/storageAdapters";
-import type { StorageAdapter } from "../persistence/types";
+import type { StorageAdapter, StorageWriteResult } from "../persistence/types";
 import type {
   CognitiveTimelineEvent,
   CognitiveTimelineExport,
@@ -34,6 +37,7 @@ function isValidTimelineEvent(item: unknown): item is CognitiveTimelineEvent {
  */
 export class CognitiveTimeline {
   private readonly adapter: StorageAdapter;
+  private lastWriteResult: StorageWriteResult | null = null;
 
   constructor(storage?: MinimalWebStorage | StorageAdapter | null) {
     if (storage && "isAvailable" in storage) {
@@ -44,11 +48,15 @@ export class CognitiveTimeline {
     }
   }
 
+  getLastWriteResult(): StorageWriteResult | null {
+    return this.lastWriteResult ? { ...this.lastWriteResult } : null;
+  }
+
   getEvents(): CognitiveTimelineEvent[] {
-    const raw = this.adapter.getItem(COGNITIVE_TIMELINE_STORAGE_KEY);
-    if (!raw) return [];
+    const read = safeAdapterGetItem(this.adapter, COGNITIVE_TIMELINE_STORAGE_KEY);
+    if (!read.ok || !read.value) return [];
     try {
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(read.value);
       if (!Array.isArray(parsed)) return [];
       return parsed.filter(isValidTimelineEvent).slice(0, MAX_TIMELINE_EVENTS);
     } catch {
@@ -76,7 +84,11 @@ export class CognitiveTimeline {
       0,
       MAX_TIMELINE_EVENTS
     );
-    this.adapter.setItem(COGNITIVE_TIMELINE_STORAGE_KEY, JSON.stringify(deduped));
+    this.lastWriteResult = safeAdapterSetItem(
+      this.adapter,
+      COGNITIVE_TIMELINE_STORAGE_KEY,
+      JSON.stringify(deduped)
+    );
     return entry;
   }
 
@@ -97,7 +109,8 @@ export class CognitiveTimeline {
 
   clearTimeline(confirmed: boolean): boolean {
     if (!confirmed) return false;
-    this.adapter.removeItem(COGNITIVE_TIMELINE_STORAGE_KEY);
-    return true;
+    const res = safeAdapterRemoveItem(this.adapter, COGNITIVE_TIMELINE_STORAGE_KEY);
+    this.lastWriteResult = res;
+    return res.ok;
   }
 }

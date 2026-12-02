@@ -7,16 +7,23 @@ import {
   IndexedDbMirror,
   LocalStorageAdapter,
   MemoryStorageAdapter,
+  safeAdapterGetItem,
+  safeAdapterRemoveItem,
+  safeAdapterSetItem,
   type MinimalWebStorage,
 } from "./storageAdapters";
 import {
   CURRENT_SCHEMA_VERSION,
+  type DataRepositoryOptions,
   type ImportPreview,
+  type IndexedDbMirrorOptions,
+  type IndexedDbMirrorPort,
   type IntegrityReport,
   type OperationalDataSnapshot,
   type OperationalPreferences,
   type StorageAdapter,
   type StorageRecordEnvelope,
+  type StorageWriteResult,
   type TechnicalLogEntry,
 } from "./types";
 
@@ -80,6 +87,15 @@ function dedupeById<T extends { id: string }>(items: T[]): T[] {
     }
   }
   return out;
+}
+
+function isValidBackupCandidate(raw: string): boolean {
+  try {
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -175,10 +191,10 @@ export class DataIntegrityValidator {
  */
 export class DataMigrationManager {
   private readLegacyArray(adapter: StorageAdapter, key: string): unknown[] {
-    const rawStr = adapter.getItem(key);
-    if (!rawStr) return [];
+    const read = safeAdapterGetItem(adapter, key);
+    if (!read.ok || !read.value) return [];
     try {
-      const parsed = JSON.parse(rawStr);
+      const parsed = JSON.parse(read.value);
       return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
@@ -223,14 +239,20 @@ export class DataMigrationManager {
     raw: unknown,
     adapter: StorageAdapter,
     validator: DataIntegrityValidator
-  ): { snapshot: OperationalDataSnapshot; migrated: boolean; fromVersion: number } {
+  ): {
+    snapshot: OperationalDataSnapshot;
+    migrated: boolean;
+    fromVersion: number;
+    backupWriteResult?: StorageWriteResult;
+  } {
     const nowIso = new Date().toISOString();
 
     // Caso 1: nessun dato operativo presente -> prova migrazione da tutte le chiavi legacy
     if (!raw) {
       const legacy = this.readLegacyOperationalData(adapter, validator);
       if (legacy.hasAny) {
-        adapter.setItem(
+        const backupWriteResult = safeAdapterSetItem(
+          adapter,
           OPERATIONAL_BACKUP_KEY,
           JSON.stringify({
             backedUpAt: nowIso,
@@ -249,7 +271,7 @@ export class DataMigrationManager {
           growthGoals: legacy.growthGoals,
           preferences: {},
         });
-        return { snapshot, migrated: true, fromVersion: 0 };
+        return { snapshot, migrated: true, fromVersion: 0, backupWriteResult };
       }
       return {
         snapshot: createEmptySnapshot(nowIso),
@@ -274,7 +296,11 @@ export class DataMigrationManager {
       fromVersion >= CURRENT_SCHEMA_VERSION && payload.legacyMigrationCompleted === true;
 
     if (!alreadyMigrated) {
-      adapter.setItem(OPERATIONAL_BACKUP_KEY, JSON.stringify(raw));
+      const backupWriteResult = safeAdapterSetItem(
+        adapter,
+        OPERATIONAL_BACKUP_KEY,
+        JSON.stringify(raw)
+      );
       const { snapshot: sanitizedExisting } = validator.validateAndSanitize(payload);
       const legacy = this.readLegacyOperationalData(adapter, validator);
 
@@ -292,12 +318,69 @@ export class DataMigrationManager {
         missions: mergedMissions,
         growthGoals: mergedGoals,
       };
-      return { snapshot, migrated: true, fromVersion };
+      return { snapshot, migrated: true, fromVersion, backupWriteResult };
     }
 
     const { snapshot } = validator.validateAndSanitize(payload);
     return { snapshot, migrated: false, fromVersion };
   }
+}
+
+function isIndexedDbMirrorPort(candidate: unknown): candidate is IndexedDbMirrorPort {
+  if (!candidate || typeof candidate !== "object") return false;
+  const obj = candidate as Partial<IndexedDbMirrorPort>;
+  return (
+    typeof obj.get === "function" &&
+    typeof obj.put === "function" &&
+    typeof obj.delete === "function" &&
+    typeof obj.isSupported === "function" &&
+    typeof obj.getDbName === "function" &&
+    typeof obj.getLastResult === "function"
+  );
+}
+
+function resolveRepositoryIdbMirror(
+  options?: DataRepositoryOptions
+): { idbMirror: IndexedDbMirrorPort; idbMirrorEnabled: boolean } {
+  if (
+    options?.disableIndexedDb === true ||
+    options?.idbMirror === null ||
+    options?.idbMirror === false
+  ) {
+    return {
+      idbMirror: new IndexedDbMirror({ enabled: false, idbFactory: null }),
+      idbMirrorEnabled: false,
+    };
+  }
+
+  if (options?.idbMirror && isIndexedDbMirrorPort(options.idbMirror)) {
+    return {
+      idbMirror: options.idbMirror,
+      idbMirrorEnabled: true,
+    };
+  }
+
+  if (options?.idbMirror && typeof options.idbMirror === "object") {
+    const mirrorOpts = options.idbMirror as IndexedDbMirrorOptions;
+    const mirror = new IndexedDbMirror(mirrorOpts);
+    const enabled = mirrorOpts.enabled !== false && mirrorOpts.idbFactory !== null;
+    return {
+      idbMirror: mirror,
+      idbMirrorEnabled: enabled,
+    };
+  }
+
+  if (options?.isolated === true) {
+    return {
+      idbMirror: new IndexedDbMirror({ enabled: false, idbFactory: null }),
+      idbMirrorEnabled: false,
+    };
+  }
+
+  return {
+    idbMirror: new IndexedDbMirror(),
+    idbMirrorEnabled: true,
+  };
 }
 
 /**
@@ -306,19 +389,27 @@ export class DataMigrationManager {
  */
 export class DataRepository {
   private readonly adapter: StorageAdapter;
-  private readonly idbMirror = new IndexedDbMirror();
+  private readonly idbMirror: IndexedDbMirrorPort;
+  private readonly idbMirrorEnabled: boolean;
   private readonly validator = new DataIntegrityValidator();
   private readonly migrationManager = new DataMigrationManager();
   private readonly technicalLogs: TechnicalLogEntry[] = [];
   private writeLock = false;
+  private lastWriteResult: StorageWriteResult | null = null;
 
-  constructor(storage?: MinimalWebStorage | StorageAdapter | null) {
+  constructor(
+    storage?: MinimalWebStorage | StorageAdapter | null,
+    options?: DataRepositoryOptions
+  ) {
     if (storage && "isAvailable" in storage) {
       this.adapter = storage;
     } else {
       const local = new LocalStorageAdapter(storage);
       this.adapter = local.isAvailable() ? local : new MemoryStorageAdapter();
     }
+    const resolvedMirror = resolveRepositoryIdbMirror(options);
+    this.idbMirror = resolvedMirror.idbMirror;
+    this.idbMirrorEnabled = resolvedMirror.idbMirrorEnabled;
   }
 
   private log(level: TechnicalLogEntry["level"], event: string, details?: string) {
@@ -333,6 +424,10 @@ export class DataRepository {
     }
   }
 
+  isIndexedDbEnabled(): boolean {
+    return this.idbMirrorEnabled;
+  }
+
   getStorageStatus(): {
     adapterName: string;
     indexedDbSupported: boolean;
@@ -341,24 +436,54 @@ export class DataRepository {
   } {
     return {
       adapterName: this.adapter.name,
-      indexedDbSupported: this.idbMirror.isSupported(),
+      indexedDbSupported: this.idbMirrorEnabled && this.idbMirror.isSupported(),
       available: this.adapter.isAvailable(),
       schemaVersion: CURRENT_SCHEMA_VERSION,
     };
+  }
+
+  getLastWriteResult(): StorageWriteResult | null {
+    return this.lastWriteResult ? { ...this.lastWriteResult } : null;
   }
 
   getTechnicalLogs(): TechnicalLogEntry[] {
     return [...this.technicalLogs];
   }
 
-  loadSnapshot(): OperationalDataSnapshot {
-    const rawStr = this.adapter.getItem(OPERATIONAL_STORAGE_KEY);
-    if (!rawStr) {
-      const { snapshot, migrated, fromVersion } = this.migrationManager.migrate(
-        null,
-        this.adapter,
-        this.validator
+  private recoverSnapshotFromBackup(): OperationalDataSnapshot | null {
+    const backupRead = safeAdapterGetItem(this.adapter, OPERATIONAL_BACKUP_KEY);
+    if (!backupRead.ok || !backupRead.value) {
+      return null;
+    }
+    try {
+      const parsedBackup = JSON.parse(backupRead.value);
+      if (!parsedBackup || typeof parsedBackup !== "object") {
+        return null;
+      }
+      const { snapshot } = this.validator.validateAndSanitize(
+        (parsedBackup as Record<string, unknown>).payload ?? parsedBackup
       );
+      this.log("info", "backup_recovered");
+      return snapshot;
+    } catch {
+      return null;
+    }
+  }
+
+  loadSnapshot(): OperationalDataSnapshot {
+    const primaryRead = safeAdapterGetItem(this.adapter, OPERATIONAL_STORAGE_KEY);
+    if (!primaryRead.ok) {
+      this.log("warn", "storage_read_unavailable", primaryRead.errorCode);
+      return this.recoverSnapshotFromBackup() ?? createEmptySnapshot();
+    }
+
+    const rawStr = primaryRead.value;
+    if (!rawStr) {
+      const { snapshot, migrated, fromVersion, backupWriteResult } =
+        this.migrationManager.migrate(null, this.adapter, this.validator);
+      if (backupWriteResult && !backupWriteResult.ok) {
+        this.log("warn", "migration_backup_write_failed", backupWriteResult.errorCode);
+      }
       if (migrated) {
         this.log("info", "migration_completed", `from v${fromVersion} to v${CURRENT_SCHEMA_VERSION}`);
         this.persistSnapshot(snapshot, "migration");
@@ -368,11 +493,14 @@ export class DataRepository {
 
     try {
       const parsed = JSON.parse(rawStr);
-      const { snapshot, migrated, fromVersion } = this.migrationManager.migrate(
-        parsed,
-        this.adapter,
-        this.validator
-      );
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Invalid operational snapshot structure");
+      }
+      const { snapshot, migrated, fromVersion, backupWriteResult } =
+        this.migrationManager.migrate(parsed, this.adapter, this.validator);
+      if (backupWriteResult && !backupWriteResult.ok) {
+        this.log("warn", "migration_backup_write_failed", backupWriteResult.errorCode);
+      }
       if (migrated) {
         this.log("info", "migration_completed", `from v${fromVersion} to v${CURRENT_SCHEMA_VERSION}`);
         this.persistSnapshot(snapshot, "migration");
@@ -380,20 +508,7 @@ export class DataRepository {
       return snapshot;
     } catch {
       this.log("warn", "corrupted_storage_detected", "Attempting safe backup recovery");
-      const backupStr = this.adapter.getItem(OPERATIONAL_BACKUP_KEY);
-      if (backupStr) {
-        try {
-          const parsedBackup = JSON.parse(backupStr);
-          const { snapshot } = this.validator.validateAndSanitize(
-            parsedBackup.payload ?? parsedBackup
-          );
-          this.log("info", "backup_recovered");
-          return snapshot;
-        } catch {
-          // fallback a stato pulito
-        }
-      }
-      return createEmptySnapshot();
+      return this.recoverSnapshotFromBackup() ?? createEmptySnapshot();
     }
   }
 
@@ -403,6 +518,12 @@ export class DataRepository {
   ): OperationalDataSnapshot {
     if (this.writeLock) {
       this.log("warn", "concurrent_write_prevented");
+      this.lastWriteResult = {
+        ok: false,
+        status: "failed",
+        errorCode: "WRITE_ERROR",
+        message: "Concurrent write prevented",
+      };
       return snapshot;
     }
     this.writeLock = true;
@@ -432,12 +553,47 @@ export class DataRepository {
       };
 
       const serialized = JSON.stringify(envelope);
-      const existing = this.adapter.getItem(OPERATIONAL_STORAGE_KEY);
-      if (existing) {
-        this.adapter.setItem(OPERATIONAL_BACKUP_KEY, existing);
+      const existingRead = safeAdapterGetItem(this.adapter, OPERATIONAL_STORAGE_KEY);
+      if (
+        existingRead.ok &&
+        existingRead.value &&
+        isValidBackupCandidate(existingRead.value)
+      ) {
+        const backupWrite = safeAdapterSetItem(
+          this.adapter,
+          OPERATIONAL_BACKUP_KEY,
+          existingRead.value
+        );
+        if (!backupWrite.ok) {
+          this.log(
+            "warn",
+            "backup_write_failed",
+            `${backupWrite.status}:${backupWrite.errorCode ?? "UNKNOWN"}`
+          );
+        }
       }
-      this.adapter.setItem(OPERATIONAL_STORAGE_KEY, serialized);
-      void this.idbMirror.put(OPERATIONAL_STORAGE_KEY, serialized);
+
+      const primaryWrite = safeAdapterSetItem(
+        this.adapter,
+        OPERATIONAL_STORAGE_KEY,
+        serialized
+      );
+      this.lastWriteResult = primaryWrite;
+
+      if (!primaryWrite.ok) {
+        this.log(
+          "error",
+          primaryWrite.status === "unverifiable"
+            ? "snapshot_write_unverifiable"
+            : "snapshot_write_failed",
+          `${primaryWrite.errorCode ?? "WRITE_ERROR"}:${primaryWrite.message ?? ""}`
+        );
+        return snapshot;
+      }
+
+      if (this.idbMirrorEnabled) {
+        void this.idbMirror.put(OPERATIONAL_STORAGE_KEY, serialized);
+      }
       this.log("info", "snapshot_saved", `rev=${nextSnapshot.revision}`);
       return nextSnapshot;
     } finally {
@@ -481,7 +637,20 @@ export class DataRepository {
   }
 
   verifyIntegrity(): IntegrityReport {
-    const rawStr = this.adapter.getItem(OPERATIONAL_STORAGE_KEY);
+    const read = safeAdapterGetItem(this.adapter, OPERATIONAL_STORAGE_KEY);
+    if (!read.ok) {
+      return {
+        valid: false,
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        checkedAt: new Date().toISOString(),
+        totalRecords: 0,
+        validRecords: 0,
+        corruptedRecords: 0,
+        recoveredCount: 0,
+        issues: ["Storage operativo non accessibile o non verificabile."],
+      };
+    }
+    const rawStr = read.value;
     if (!rawStr) {
       return {
         valid: true,
@@ -517,10 +686,25 @@ export class DataRepository {
       this.log("warn", "delete_blocked_missing_confirmation");
       return false;
     }
-    this.adapter.removeItem(OPERATIONAL_STORAGE_KEY);
-    this.adapter.removeItem(OPERATIONAL_BACKUP_KEY);
-    this.adapter.removeItem(PLANS_STORAGE_KEY);
-    void this.idbMirror.delete(OPERATIONAL_STORAGE_KEY);
+    const results = [
+      safeAdapterRemoveItem(this.adapter, OPERATIONAL_STORAGE_KEY),
+      safeAdapterRemoveItem(this.adapter, OPERATIONAL_BACKUP_KEY),
+      safeAdapterRemoveItem(this.adapter, PLANS_STORAGE_KEY),
+    ];
+    const failed = results.find((r) => !r.ok);
+    if (failed) {
+      this.lastWriteResult = failed;
+      this.log(
+        "error",
+        "operational_data_delete_failed",
+        `${failed.status}:${failed.errorCode ?? "WRITE_ERROR"}`
+      );
+      return false;
+    }
+    this.lastWriteResult = { ok: true, status: "succeeded" };
+    if (this.idbMirrorEnabled) {
+      void this.idbMirror.delete(OPERATIONAL_STORAGE_KEY);
+    }
     this.log("info", "operational_data_deleted");
     return true;
   }
@@ -673,20 +857,29 @@ export class DataImportManager {
     }
 
     const current = repo.loadSnapshot();
-    if (options.mode === "overwrite") {
-      return repo.persistSnapshot(preview.snapshot, "import");
-    }
+    const saved =
+      options.mode === "overwrite"
+        ? repo.persistSnapshot(preview.snapshot, "import")
+        : repo.persistSnapshot(
+            {
+              ...current,
+              plans: dedupeById([...preview.snapshot.plans, ...current.plans]),
+              missions: dedupeById([...preview.snapshot.missions, ...current.missions]),
+              growthGoals: dedupeById([
+                ...preview.snapshot.growthGoals,
+                ...current.growthGoals,
+              ]),
+              preferences: { ...current.preferences, ...preview.snapshot.preferences },
+            },
+            "import"
+          );
 
-    // Merge deduplicato per ID
-    return repo.persistSnapshot(
-      {
-        ...current,
-        plans: dedupeById([...preview.snapshot.plans, ...current.plans]),
-        missions: dedupeById([...preview.snapshot.missions, ...current.missions]),
-        growthGoals: dedupeById([...preview.snapshot.growthGoals, ...current.growthGoals]),
-        preferences: { ...current.preferences, ...preview.snapshot.preferences },
-      },
-      "import"
-    );
+    const writeResult = repo.getLastWriteResult();
+    if (writeResult && !writeResult.ok) {
+      throw new Error(
+        `Impossibile completare l'importazione nello storage locale (${writeResult.errorCode ?? writeResult.status}).`
+      );
+    }
+    return saved;
   }
 }

@@ -8,6 +8,10 @@ import {
   type AssociativeContextItem,
 } from "../cognitive/associativeSynapticAdapter";
 import type {
+  ConsentLifecycleService,
+  ConsentLifecycleSnapshot,
+} from "../cognitive/consentLifecycleService";
+import type {
   AssociativeConsentScope,
   AssociativeNodeKind,
   AssociativeRelationType,
@@ -57,6 +61,7 @@ export interface OrchestratedContext {
   safetyBlocked: boolean;
   consentEnabled: boolean;
   learningConsentEnabled?: boolean;
+  consentEpoch?: number;
   items: ContextItem[];
   excludedDuplicateMissions: string[];
   totalChars: number;
@@ -66,6 +71,7 @@ export interface OrchestratedContext {
     excludedDuplicateCount: number;
     excludedScopes: AssociativeConsentScope[];
     insufficientSignal: boolean;
+    staleBundleInvalidated?: boolean;
   };
 }
 
@@ -93,6 +99,10 @@ export interface ContextOrchestrationInput {
   associativeRetrievalEngine?: AssociativeRetrievalEngine;
   enableAssociativeRetrieval?: boolean;
   allowOperationalInNoConsentMode?: boolean;
+  /** Optional Fase 11.2.5-B ConsentLifecycleService integration */
+  consentService?: ConsentLifecycleService;
+  consentSnapshot?: ConsentLifecycleSnapshot;
+  expectedConsentEpoch?: number;
 }
 
 const DEFAULT_MAX_CONTEXT_CHARS = 1800;
@@ -171,19 +181,70 @@ export function orchestratePersonalContext(
   input: ContextOrchestrationInput
 ): OrchestratedContext {
   const maxChars = Math.max(400, Math.min(2400, input.maxTotalChars ?? DEFAULT_MAX_CONTEXT_CHARS));
-  const aiMemoryConsent = input.consentEnabled === true;
-  const learningConsent = input.learningConsentEnabled === true;
-  const allowOperationalInNoConsentMode = input.allowOperationalInNoConsentMode === true;
-
   const safetyBlocked =
     Boolean(input.crisisBlocked) || hasPreModelCrisisSignal(input.userMessage);
+
+  const liveSnapshot = input.consentService
+    ? input.consentService.getSnapshot({
+        crisisBlocked: safetyBlocked,
+        operationalInNoConsentMode: input.allowOperationalInNoConsentMode,
+      })
+    : input.consentSnapshot;
+
+  const epochMismatch =
+    Boolean(
+      liveSnapshot &&
+        input.expectedConsentEpoch !== undefined &&
+        liveSnapshot.consentEpoch !== input.expectedConsentEpoch
+    ) ||
+    Boolean(
+      input.consentService &&
+        input.consentSnapshot &&
+        liveSnapshot &&
+        input.consentSnapshot.consentEpoch !== liveSnapshot.consentEpoch
+    );
+
+  const persistentStorageAvailable = liveSnapshot ? liveSnapshot.storageAvailable : true;
+
+  const aiMemoryConsent =
+    !safetyBlocked &&
+    !epochMismatch &&
+    persistentStorageAvailable &&
+    input.consentEnabled === true &&
+    (liveSnapshot
+      ? liveSnapshot.consentState.aiMemoryConsent === true && !liveSnapshot.aiMemoryCorrupted
+      : true);
+
+  const learningConsent =
+    !safetyBlocked &&
+    !epochMismatch &&
+    persistentStorageAvailable &&
+    (input.learningConsentEnabled !== undefined
+      ? input.learningConsentEnabled === true
+      : liveSnapshot
+        ? liveSnapshot.consentState.learningConsent === true
+        : false) &&
+    (liveSnapshot
+      ? liveSnapshot.consentState.learningConsent === true && !liveSnapshot.learningCorrupted
+      : true);
+
+  const allowOperationalInNoConsentMode =
+    !safetyBlocked &&
+    !epochMismatch &&
+    persistentStorageAvailable &&
+    (input.allowOperationalInNoConsentMode !== undefined
+      ? input.allowOperationalInNoConsentMode === true
+      : liveSnapshot
+        ? liveSnapshot.operationalInNoConsentMode === true
+        : false);
 
   // Priorità assoluta al Safety Engine: in caso di crisi non trasmette contesto/missioni automatiche
   if (safetyBlocked) {
     return {
       safetyBlocked: true,
-      consentEnabled: aiMemoryConsent,
-      learningConsentEnabled: learningConsent,
+      consentEnabled: false,
+      learningConsentEnabled: false,
+      ...(liveSnapshot ? { consentEpoch: liveSnapshot.consentEpoch } : {}),
       items: [],
       excludedDuplicateMissions: [],
       totalChars: 0,
@@ -489,10 +550,11 @@ export function orchestratePersonalContext(
     }
   }
 
-  // 7. Recupero Associativo Read-Only opzionale (Fase 11.2.4)
+  // 7. Recupero Associativo Read-Only opzionale (Fase 11.2.4 + 11.2.5-B Epoch Check)
   let resolvedBundle: AssociativeContextBundle | undefined = input.associativeBundle;
   if (
     !resolvedBundle &&
+    !epochMismatch &&
     input.enableAssociativeRetrieval === true &&
     input.associativeRetrievalEngine
   ) {
@@ -509,6 +571,9 @@ export function orchestratePersonalContext(
       allowOperationalInNoConsentMode,
       includeSessionEphemeral: true,
       crisisBlocked: false,
+      consentService: input.consentService,
+      consentSnapshot: liveSnapshot,
+      expectedConsentEpoch: input.expectedConsentEpoch ?? liveSnapshot?.consentEpoch,
     });
   }
 
@@ -517,11 +582,31 @@ export function orchestratePersonalContext(
   if (resolvedBundle) {
     let includedCount = 0;
     let excludedDuplicateCount = 0;
+    const bundleStaleByEpoch =
+      epochMismatch ||
+      Boolean(
+        liveSnapshot &&
+          resolvedBundle.consentEpoch !== undefined &&
+          resolvedBundle.consentEpoch !== liveSnapshot.consentEpoch
+      ) ||
+      Boolean(
+        input.expectedConsentEpoch !== undefined &&
+          resolvedBundle.consentEpoch !== undefined &&
+          resolvedBundle.consentEpoch !== input.expectedConsentEpoch
+      );
 
-    if (!resolvedBundle.safetyBlocked && resolvedBundle.allowed && !resolvedBundle.failClosed) {
+    if (
+      !bundleStaleByEpoch &&
+      !resolvedBundle.safetyBlocked &&
+      resolvedBundle.allowed &&
+      !resolvedBundle.failClosed
+    ) {
       const seenAssocNodeIds = new Set<string>();
 
       for (const assoc of resolvedBundle.items) {
+        if (!persistentStorageAvailable && assoc.scope !== "session_ephemeral") {
+          continue;
+        }
         // Verifica rigorosa dei consensi correnti (fail-closed su revoca o bundle obsoleto)
         if (
           !isAssociativeScopeAllowedForContext(
@@ -605,7 +690,9 @@ export function orchestratePersonalContext(
       includedCount,
       excludedDuplicateCount,
       excludedScopes: [...resolvedBundle.excludedScopes],
-      insufficientSignal: resolvedBundle.insufficientSignal || includedCount === 0,
+      insufficientSignal:
+        bundleStaleByEpoch || resolvedBundle.insufficientSignal || includedCount === 0,
+      ...(bundleStaleByEpoch ? { staleBundleInvalidated: true } : {}),
     };
   }
 
@@ -613,6 +700,7 @@ export function orchestratePersonalContext(
     safetyBlocked: false,
     consentEnabled: aiMemoryConsent,
     learningConsentEnabled: learningConsent,
+    ...(liveSnapshot ? { consentEpoch: liveSnapshot.consentEpoch } : {}),
     items,
     excludedDuplicateMissions,
     totalChars,

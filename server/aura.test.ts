@@ -51,7 +51,7 @@ test("evaluatePreModelSafety allows normal emotional distress messages through t
   assert.equal(res.reply, undefined);
 });
 
-test("validateChatRequest enforces non-empty message and sanitizes history and context", () => {
+test("validateChatRequest enforces non-empty message, sanitizes history, and strips untrusted personal context (Option B)", () => {
   const invalid = validateChatRequest({ message: "   " });
   assert.equal(invalid.ok, false);
 
@@ -68,6 +68,8 @@ test("validateChatRequest enforces non-empty message and sanitizes history and c
       completedMissions: 1,
       totalMissions: 3,
       memorySummary: "Ricorrente stress lavorativo serale.",
+      emotionalTrendSummary: "Andamento emotivo: Ansia.",
+      orchestratedContextSummary: "CONTESTO PERSONALE AUTORIZZATO",
     },
   });
 
@@ -75,12 +77,12 @@ test("validateChatRequest enforces non-empty message and sanitizes history and c
   if (valid.ok) {
     assert.equal(valid.data.message, "Mi sento teso");
     assert.equal(valid.data.history?.length, 2);
-    assert.equal(valid.data.context?.stress, 10);
-    assert.equal(valid.data.context?.mood, "Teso");
-    assert.equal(
-      valid.data.context?.memorySummary,
-      "Ricorrente stress lavorativo serale."
-    );
+    assert.deepEqual(valid.data.context, {});
+    assert.equal(valid.data.context?.stress, undefined);
+    assert.equal(valid.data.context?.mood, undefined);
+    assert.equal(valid.data.context?.memorySummary, undefined);
+    assert.equal(valid.data.context?.emotionalTrendSummary, undefined);
+    assert.equal(valid.data.context?.orchestratedContextSummary, undefined);
   }
 });
 
@@ -105,7 +107,7 @@ test("buildGeminiContents starts with user turn, avoids duplicating last message
   assert.equal(deduped[0].parts?.[0]?.text, "Stesso messaggio");
 });
 
-test("buildAuraSystemInstruction includes non-diagnostic guardrails and user context", () => {
+test("buildAuraSystemInstruction includes non-diagnostic guardrails and excludes unverified personal context (Option B)", () => {
   const instruction = buildAuraSystemInstruction({
     mood: "Teso",
     stress: 8,
@@ -115,9 +117,10 @@ test("buildAuraSystemInstruction includes non-diagnostic guardrails and user con
   });
 
   assert.match(instruction, /Non formulare mai diagnosi mediche/i);
-  assert.match(instruction, /Umore dichiarato.*"Teso"/);
-  assert.match(instruction, /8\/10/);
-  assert.match(instruction, /Apprezza esercizi di respirazione/);
+  assert.doesNotMatch(instruction, /Umore dichiarato.*"Teso"/);
+  assert.doesNotMatch(instruction, /8\/10/);
+  assert.doesNotMatch(instruction, /Apprezza esercizi di respirazione/);
+  assert.doesNotMatch(instruction, /MEMORIA VERIFICATA/);
 });
 
 test("mapGeminiError maps auth, quota, model-not-found, and timeout errors cleanly", () => {
@@ -180,7 +183,7 @@ test("server/auraAgent.ts forces fail-closed consentEnabled: false and never ded
   );
 });
 
-test("buildAuraSystemInstruction continues forwarding conversational context and reasoning guidance without payload consent deduction", () => {
+test("buildAuraSystemInstruction excludes all client personal summaries under Option B while keeping neutral reasoning guidance", () => {
   const orchestratedText =
     "CONTESTO PERSONALE AUTORIZZATO (test 11.2.4): preferisce pause brevi di respirazione.";
   const withOrchestrated = buildAuraSystemInstruction(
@@ -194,7 +197,10 @@ test("buildAuraSystemInstruction continues forwarding conversational context and
     [{ role: "user", text: "Ciao AURA" }]
   );
 
-  assert.match(withOrchestrated, /CONTESTO PERSONALE AUTORIZZATO \(test 11\.2\.4\)/);
+  assert.doesNotMatch(withOrchestrated, /CONTESTO PERSONALE AUTORIZZATO \(test 11\.2\.4\)/);
+  assert.doesNotMatch(withOrchestrated, /Fallback summary non prioritario/);
+  assert.doesNotMatch(withOrchestrated, /Affaticato/);
+  assert.doesNotMatch(withOrchestrated, /7\/10/);
   assert.match(withOrchestrated, /GUIDA DI RAGIONAMENTO STRUTTURATO/);
 
   const withMemoryOnly = buildAuraSystemInstruction(
@@ -202,12 +208,15 @@ test("buildAuraSystemInstruction continues forwarding conversational context and
       mood: "Calmo",
       stress: 3,
       memorySummary: "Preferisce camminate pomeridiane.",
+      emotionalTrendSummary: "Andamento emotivo recente: Serenità.",
     },
     "Come posso organizzare la serata?"
   );
 
-  assert.match(withMemoryOnly, /MEMORIA VERIFICATA/);
-  assert.match(withMemoryOnly, /Preferisce camminate pomeridiane/);
+  assert.doesNotMatch(withMemoryOnly, /MEMORIA VERIFICATA/);
+  assert.doesNotMatch(withMemoryOnly, /Preferisce camminate pomeridiane/);
+  assert.doesNotMatch(withMemoryOnly, /Andamento emotivo recente/);
+  assert.doesNotMatch(withMemoryOnly, /Calmo/);
   assert.match(withMemoryOnly, /GUIDA DI RAGIONAMENTO STRUTTURATO/);
 
   const req = validateChatRequest({
@@ -220,7 +229,9 @@ test("buildAuraSystemInstruction continues forwarding conversational context and
   });
   assert.equal(req.ok, true);
   if (req.ok) {
-    assert.equal(req.data.context?.orchestratedContextSummary, orchestratedText);
+    assert.equal(req.data.context?.orchestratedContextSummary, undefined);
+    assert.equal(req.data.context?.mood, undefined);
+    assert.equal(req.data.context?.stress, undefined);
     assert.equal("consentEnabled" in (req.data.context ?? {}), false);
   }
 });

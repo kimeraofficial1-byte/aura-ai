@@ -1,5 +1,6 @@
 import type { GrowthGoal } from "../growth/types";
 import type { AdaptiveMission, EnergyLevel } from "../missions/types";
+import type { ToolStorageAdapter } from "../orchestration/types";
 import { DataRepository } from "../persistence/dataManagement";
 import type { PersonalPlan } from "../planning/types";
 import { ControlledLearningEngine } from "../proactive/controlledLearningEngine";
@@ -15,6 +16,10 @@ import {
   CognitiveCoordinator,
   evaluateCognitiveSafety,
 } from "./cognitiveCoordinator";
+import {
+  ConsentLifecycleService,
+  getConsentLifecycleService,
+} from "./consentLifecycleService";
 import type {
   CognitiveIntent,
   CognitiveRequest,
@@ -391,6 +396,8 @@ export class UnifiedCognitiveOrchestrator {
   private readonly coordinator: CognitiveCoordinator;
   private readonly repository: DataRepository;
   private readonly learningEngine: ControlledLearningEngine;
+  private readonly consentService: ConsentLifecycleService;
+  private readonly hasCustomLearningEngine: boolean;
   private proactiveMode: ProactiveMode;
 
   constructor(options?: {
@@ -398,15 +405,30 @@ export class UnifiedCognitiveOrchestrator {
     repository?: DataRepository;
     learningEngine?: ControlledLearningEngine;
     proactiveMode?: ProactiveMode;
+    consentService?: ConsentLifecycleService;
+    storage?: ToolStorageAdapter;
   }) {
-    this.repository = options?.repository ?? new DataRepository();
-    this.learningEngine = options?.learningEngine ?? new ControlledLearningEngine(true);
+    this.repository = options?.repository ?? new DataRepository(options?.storage);
+    this.consentService =
+      options?.consentService ?? getConsentLifecycleService(options?.storage);
+    const initialSnap = this.consentService.getSnapshot();
+    const initialLearningEnabled =
+      initialSnap.storageAvailable &&
+      !initialSnap.learningCorrupted &&
+      initialSnap.consentState.learningConsent === true;
+    this.hasCustomLearningEngine = Boolean(options?.learningEngine);
+    this.learningEngine =
+      options?.learningEngine ?? new ControlledLearningEngine(initialLearningEnabled);
     this.coordinator =
       options?.coordinator ??
-      new CognitiveCoordinator({
-        repository: this.repository,
-        learningEngine: this.learningEngine,
-      });
+      new CognitiveCoordinator(
+        {
+          repository: this.repository,
+          learningEngine: this.learningEngine,
+        },
+        options?.storage,
+        this.consentService
+      );
     this.proactiveMode = options?.proactiveMode ?? "PASSIVE";
   }
 
@@ -427,6 +449,17 @@ export class UnifiedCognitiveOrchestrator {
     action: LearningAction,
     nowIso: string = new Date().toISOString()
   ): ProactiveOpportunityV2 {
+    const snap = this.consentService.getSnapshot();
+    const effectiveLearning =
+      snap.storageAvailable &&
+      !snap.learningCorrupted &&
+      snap.consentState.learningConsent === true;
+    if (!this.hasCustomLearningEngine) {
+      this.learningEngine.setEnabled(effectiveLearning);
+    } else if (snap.storageAvailable && !effectiveLearning) {
+      this.learningEngine.setEnabled(false);
+    }
+
     this.learningEngine.recordInteraction(opportunity.category, action, nowIso);
     const cooldownUntil =
       action === "snoozed"
@@ -460,6 +493,30 @@ export class UnifiedCognitiveOrchestrator {
       return { intent: "CHAT", cognitiveResult: blocked };
     }
 
+    const activeConsentService = request.storage
+      ? getConsentLifecycleService(request.storage)
+      : this.consentService;
+    const consentSnap = activeConsentService.getSnapshot({
+      crisisBlocked: request.crisisBlocked,
+    });
+    const effectiveAiMemoryConsent =
+      consentSnap.storageAvailable &&
+      !consentSnap.aiMemoryCorrupted &&
+      request.consentEnabled === true &&
+      consentSnap.consentState.aiMemoryConsent === true &&
+      consentSnap.allowedScopes.includes("ai_memory");
+    const effectiveLearningConsent =
+      consentSnap.storageAvailable &&
+      !consentSnap.learningCorrupted &&
+      consentSnap.consentState.learningConsent === true &&
+      consentSnap.allowedScopes.includes("learning");
+
+    if (!this.hasCustomLearningEngine) {
+      this.learningEngine.setEnabled(effectiveLearningConsent);
+    } else if (!effectiveLearningConsent) {
+      this.learningEngine.setEnabled(false);
+    }
+
     const intent = classifyUnifiedIntent(request.input);
 
     if (intent === "PROACTIVE_ANALYSIS" || intent === "PROACTIVE_SUGGESTION") {
@@ -474,7 +531,7 @@ export class UnifiedCognitiveOrchestrator {
         availableMinutes: request.availableMinutes,
         energyLevel: request.energyLevel,
         stressLevel: request.sessionContext?.recentStress,
-        consentEnabled: request.consentEnabled,
+        consentEnabled: effectiveAiMemoryConsent,
         crisisBlocked: false,
         previousOpportunities: request.previousOpportunities,
         learningEngine: this.learningEngine,
@@ -484,7 +541,10 @@ export class UnifiedCognitiveOrchestrator {
     }
 
     // Delegazione diretta al CognitiveCoordinator V1 esistente (zero duplicazione)
-    const cognitiveResult = await this.coordinator.execute(request);
+    const cognitiveResult = await this.coordinator.execute({
+      ...request,
+      consentEnabled: effectiveAiMemoryConsent,
+    });
     return { intent: cognitiveResult.intent, cognitiveResult };
   }
 }

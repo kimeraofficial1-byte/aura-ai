@@ -323,7 +323,7 @@ test("11. Compatible with Personality Engine V2, validateChatRequest, and Progre
   });
   assert.equal(validated.ok, true);
   if (validated.ok) {
-    assert.ok(validated.data.context?.orchestratedContextSummary);
+    assert.equal(validated.data.context?.orchestratedContextSummary, undefined);
   }
 
   const systemPrompt = buildAuraSystemInstruction(
@@ -332,7 +332,7 @@ test("11. Compatible with Personality Engine V2, validateChatRequest, and Progre
     []
   );
   assert.match(systemPrompt, /PERSONALITÀ CONVERSAZIONALE DI AURA/);
-  assert.match(systemPrompt, /CONTESTO PERSONALE AUTORIZZATO/);
+  assert.doesNotMatch(systemPrompt, /CONTESTO PERSONALE AUTORIZZATO/);
   assert.match(systemPrompt, /CONFINI CLINICI RIGOROSI/);
 
   const buffer = new ProgressiveSpeechBuffer();
@@ -599,6 +599,9 @@ test("14. GeminiContextAdapter keeps 3 core sections and adds associative, hypot
     context: { orchestratedContextSummary: formatted },
   });
   assert.equal(validated.ok, true);
+  if (validated.ok) {
+    assert.equal(validated.data.context?.orchestratedContextSummary, undefined);
+  }
 });
 
 test("15. Strictly enforces <= 2400 chars in GeminiContextAdapter and returns undefined on safety block", () => {

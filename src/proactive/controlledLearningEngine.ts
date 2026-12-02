@@ -30,7 +30,7 @@ export class ControlledLearningEngine {
   private interactions: LearningInteraction[] = [];
   private categoryWeights: Record<string, number> = {};
 
-  constructor(enabled: boolean = true) {
+  constructor(enabled: boolean = false) {
     this.enabled = enabled;
   }
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Brain, Check, Download, ShieldCheck, Sliders, Trash2, X } from "lucide-react";
 import {
   AdaptiveLearningEngine,
@@ -10,6 +10,11 @@ import {
   type CognitiveSelfEvaluationReport,
 } from "../cognitive/cognitiveSelfEvaluation";
 import { CognitiveTimeline } from "../cognitive/cognitiveTimeline";
+import {
+  getConsentLifecycleService,
+  LEARNING_CONSENT_STORAGE_KEY,
+  type ConsentLifecycleSnapshot,
+} from "../cognitive/consentLifecycleService";
 import { analyzeExperience } from "../cognitive/experienceAnalyzer";
 import {
   KnowledgeEvolutionStore,
@@ -22,39 +27,7 @@ import type { ControlledLearningEngine } from "../proactive/controlledLearningEn
 import { CognitiveSelfEvaluationPanel } from "./CognitiveSelfEvaluationPanel";
 import { KnowledgeEvolutionPanel } from "./KnowledgeEvolutionPanel";
 
-export const LEARNING_CONSENT_STORAGE_KEY = "aura_learning_consent_v1";
-
-interface PersistedLearningConsent {
-  learningConsent: boolean;
-  revokedAt?: string;
-}
-
-function loadPersistedLearningConsent(): PersistedLearningConsent {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return { learningConsent: false };
-    }
-    const raw = window.localStorage.getItem(LEARNING_CONSENT_STORAGE_KEY);
-    if (!raw) return { learningConsent: false };
-    const parsed = JSON.parse(raw) as Partial<PersistedLearningConsent>;
-    return {
-      learningConsent: parsed.learningConsent === true,
-      revokedAt: typeof parsed.revokedAt === "string" ? parsed.revokedAt : undefined,
-    };
-  } catch {
-    return { learningConsent: false };
-  }
-}
-
-function savePersistedLearningConsent(next: PersistedLearningConsent): void {
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.setItem(LEARNING_CONSENT_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {
-    // Fail-closed: non interrompe mai chat o voce
-  }
-}
+export { LEARNING_CONSENT_STORAGE_KEY };
 
 function triggerJsonDownload(filename: string, json: string): void {
   try {
@@ -86,22 +59,54 @@ export function CognitiveEvolutionDashboard({
   const timeline = useMemo(() => new CognitiveTimeline(), []);
   const ledger = useMemo(() => new AuthorizationLedger(), []);
   const repository = useMemo(() => new DataRepository(), []);
+  const consentService = useMemo(
+    () =>
+      getConsentLifecycleService({
+        knowledgeStore,
+        adaptiveEngine,
+      }),
+    [knowledgeStore, adaptiveEngine]
+  );
 
-  const [persistedConsent, setPersistedConsent] = useState<PersistedLearningConsent>(() =>
-    loadPersistedLearningConsent()
+  const [consentSnapshot, setConsentSnapshot] = useState<ConsentLifecycleSnapshot>(() =>
+    consentService.getSnapshot({ crisisBlocked })
   );
   const [evalReport, setEvalReport] = useState<CognitiveSelfEvaluationReport | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmAdaptiveReset, setConfirmAdaptiveReset] = useState(false);
 
+  const isLearningEffectivelyEnabled = (snap: ConsentLifecycleSnapshot) =>
+    !crisisBlocked &&
+    snap.storageAvailable === true &&
+    !snap.learningCorrupted &&
+    snap.consentState.learningConsent === true &&
+    snap.allowedScopes.includes("learning");
+
+  useEffect(() => {
+    const syncSnapshot = (next: ConsentLifecycleSnapshot) => {
+      setConsentSnapshot(next);
+      controlledLearning.setEnabled(isLearningEffectivelyEnabled(next));
+      setRefreshTick((t) => t + 1);
+    };
+    syncSnapshot(consentService.getSnapshot({ crisisBlocked }));
+    const unsub = consentService.subscribe(syncSnapshot);
+    const detachStorage = consentService.attachWindowStorageListener();
+    return () => {
+      unsub();
+      detachStorage();
+    };
+  }, [consentService, controlledLearning, crisisBlocked]);
+
+  const effectiveLearningConsent = isLearningEffectivelyEnabled(consentSnapshot);
+
   const consentState: LearningConsentState = useMemo(
     () => ({
-      learningConsent: persistedConsent.learningConsent,
+      learningConsent: effectiveLearningConsent,
       aiMemoryConsent,
-      revokedAt: persistedConsent.revokedAt,
+      revokedAt: consentSnapshot.consentState.revokedAt,
     }),
-    [persistedConsent, aiMemoryConsent]
+    [effectiveLearningConsent, consentSnapshot, aiMemoryConsent]
   );
 
   const guardStatus = useMemo(
@@ -110,18 +115,20 @@ export function CognitiveEvolutionDashboard({
         operation: "read",
         consentState,
         crisisBlocked,
+        storageAvailable: consentSnapshot.storageAvailable,
+        corruptedDataDetected: consentSnapshot.learningCorrupted,
       }),
-    [consentState, crisisBlocked, refreshTick]
+    [consentState, crisisBlocked, consentSnapshot, refreshTick]
   );
 
   const knowledgeEntries: EvolvedKnowledgeEntry[] = useMemo(() => {
-    if (!consentState.learningConsent || crisisBlocked) return [];
+    if (!effectiveLearningConsent || crisisBlocked) return [];
     const res = knowledgeStore.listEntries(consentState, {
       includeExpired: true,
       crisisBlocked,
     });
     return res.allowed ? (res.data ?? []) : [];
-  }, [knowledgeStore, consentState, crisisBlocked, refreshTick]);
+  }, [knowledgeStore, consentState, effectiveLearningConsent, crisisBlocked, refreshTick]);
 
   const adaptationHints: AdaptationHints = useMemo(
     () =>
@@ -136,20 +143,28 @@ export function CognitiveEvolutionDashboard({
   const rejectedCount = knowledgeEntries.filter((e) => e.status === "rejected").length;
 
   function handleToggleLearningConsent() {
-    const nextEnabled = !persistedConsent.learningConsent;
-    const nextState: PersistedLearningConsent = {
-      learningConsent: nextEnabled,
-      revokedAt: nextEnabled ? undefined : new Date().toISOString(),
-    };
-    setPersistedConsent(nextState);
-    savePersistedLearningConsent(nextState);
+    const nextEnabled = !effectiveLearningConsent;
     if (!nextEnabled) {
+      const revoked = consentService.revokeLearningConsent({
+        clearLearningData: false,
+        crisisBlocked,
+      });
+      controlledLearning.setEnabled(false);
+      setConsentSnapshot(revoked.snapshot);
       setEvalReport(null);
       setNotice(
         "Apprendimento adattivo disattivato: letture e scritture bloccate immediatamente. I dati esistenti non sono stati cancellati."
       );
     } else {
-      setNotice("Consenso all'apprendimento adattivo attivato (indipendente da Memoria AI).");
+      const granted = consentService.grantLearningConsent();
+      const allowed = granted.allowed && isLearningEffectivelyEnabled(granted.snapshot);
+      controlledLearning.setEnabled(allowed);
+      setConsentSnapshot(granted.snapshot);
+      setNotice(
+        granted.allowed
+          ? "Consenso all'apprendimento adattivo attivato (indipendente da Memoria AI)."
+          : granted.reason
+      );
     }
     setRefreshTick((t) => t + 1);
   }
@@ -225,7 +240,12 @@ export function CognitiveEvolutionDashboard({
       true,
       { crisisBlocked }
     );
-    setNotice(res.reason);
+    const assocRes = consentService.clearAuthorizedScope("learning", {
+      explicitClearRequested: true,
+      crisisBlocked,
+    });
+    setConsentSnapshot(assocRes.snapshot);
+    setNotice(assocRes.partialFailure ? `${res.reason} ${assocRes.reason}` : res.reason);
     setRefreshTick((t) => t + 1);
   }
 

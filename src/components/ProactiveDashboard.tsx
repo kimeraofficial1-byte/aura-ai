@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Bell,
   Check,
@@ -12,6 +12,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import {
+  ConsentLifecycleService,
+  getConsentLifecycleService,
+  type ConsentLifecycleSnapshot,
+} from "../cognitive/consentLifecycleService";
 import type { GrowthGoal } from "../growth/types";
 import type { AdaptiveMission } from "../missions/types";
 import type { PersonalPlan } from "../planning/types";
@@ -71,6 +76,60 @@ function getCategoryFromKey(dedupeKey: string): string {
   return idx > 0 ? dedupeKey.slice(0, idx) : "general";
 }
 
+export function isProactiveLearningAllowed(
+  snapshot: ConsentLifecycleSnapshot,
+  crisisBlocked: boolean
+): boolean {
+  return (
+    !crisisBlocked &&
+    snapshot.storageAvailable === true &&
+    !snapshot.learningCorrupted &&
+    snapshot.consentState.learningConsent === true &&
+    snapshot.allowedScopes.includes("learning")
+  );
+}
+
+export function createProactiveLearningEngineForConsent(
+  consentService: ConsentLifecycleService,
+  crisisBlocked = false
+): {
+  engine: ControlledLearningEngine;
+  snapshot: ConsentLifecycleSnapshot;
+  enabled: boolean;
+} {
+  const snapshot = consentService.getSnapshot({ crisisBlocked });
+  const enabled = isProactiveLearningAllowed(snapshot, crisisBlocked);
+  return {
+    engine: new ControlledLearningEngine(enabled),
+    snapshot,
+    enabled,
+  };
+}
+
+export function recordProactiveLearningInteraction(params: {
+  consentService: ConsentLifecycleService;
+  learningEngine: ControlledLearningEngine;
+  category: string;
+  action: "accepted" | "rejected" | "completed" | "snoozed" | "suspended";
+  crisisBlocked: boolean;
+  nowIso?: string;
+}): { recorded: boolean; snapshot: ConsentLifecycleSnapshot } {
+  const snapshot = params.consentService.getSnapshot({
+    crisisBlocked: params.crisisBlocked,
+  });
+  const allowed = isProactiveLearningAllowed(snapshot, params.crisisBlocked);
+  params.learningEngine.setEnabled(allowed);
+  if (!allowed) {
+    return { recorded: false, snapshot };
+  }
+  params.learningEngine.recordInteraction(
+    params.category,
+    params.action,
+    params.nowIso
+  );
+  return { recorded: true, snapshot };
+}
+
 export function ProactiveDashboard({
   plans,
   missions,
@@ -78,13 +137,40 @@ export function ProactiveDashboard({
   consent,
   crisisBlocked,
 }: ProactiveDashboardProps) {
+  const consentService = useMemo(() => getConsentLifecycleService(), []);
+  const initialSnapshot = consentService.getSnapshot({ crisisBlocked });
+  const initialLearningEnabled = isProactiveLearningAllowed(
+    initialSnapshot,
+    crisisBlocked
+  );
+
   const [mode, setMode] = useState<ProactiveMode>(() => loadPersistedProactiveMode());
   const scheduler = useMemo(() => new ProactiveScheduler({ mode }), []);
-  const learningEngine = useMemo(() => new ControlledLearningEngine(true), []);
+  const learningEngine = useMemo(
+    () => new ControlledLearningEngine(initialLearningEnabled),
+    []
+  );
 
   const [suspended, setSuspended] = useState(false);
-  const [learningEnabled, setLearningEnabled] = useState(true);
+  const [learningEnabled, setLearningEnabled] = useState<boolean>(
+    initialLearningEnabled
+  );
   const [learningCount, setLearningCount] = useState(0);
+
+  useEffect(() => {
+    const syncFromSnapshot = (snap: ConsentLifecycleSnapshot) => {
+      const allowed = isProactiveLearningAllowed(snap, crisisBlocked);
+      learningEngine.setEnabled(allowed);
+      setLearningEnabled(allowed);
+    };
+    syncFromSnapshot(consentService.getSnapshot({ crisisBlocked }));
+    const unsub = consentService.subscribe(syncFromSnapshot);
+    const detachStorage = consentService.attachWindowStorageListener();
+    return () => {
+      unsub();
+      detachStorage();
+    };
+  }, [consentService, learningEngine, crisisBlocked]);
 
   const [suggestions, setSuggestions] = useState<ProactiveSuggestion[]>([]);
   const [predictive, setPredictive] = useState<PredictiveAnalysisResult | null>(null);
@@ -119,13 +205,34 @@ export function ProactiveDashboard({
   }
 
   function handleToggleLearning() {
-    const next = !learningEnabled;
-    learningEngine.setEnabled(next);
-    setLearningEnabled(next);
+    if (learningEnabled) {
+      const revoked = consentService.revokeLearningConsent({
+        clearLearningData: false,
+        crisisBlocked,
+      });
+      const allowed = isProactiveLearningAllowed(revoked.snapshot, crisisBlocked);
+      learningEngine.setEnabled(allowed);
+      setLearningEnabled(allowed);
+      setNotice("Apprendimento controllato disattivato (consenso revocato senza cancellare i dati).");
+      return;
+    }
+
+    if (crisisBlocked) {
+      learningEngine.setEnabled(false);
+      setLearningEnabled(false);
+      setNotice("Apprendimento controllato bloccato dal Safety Engine durante stato di crisi.");
+      return;
+    }
+
+    const granted = consentService.grantLearningConsent();
+    const allowed =
+      granted.allowed && isProactiveLearningAllowed(granted.snapshot, crisisBlocked);
+    learningEngine.setEnabled(allowed);
+    setLearningEnabled(allowed);
     setNotice(
-      next
+      allowed
         ? "Apprendimento controllato attivato (solo locale, nessun profilo psicologico)."
-        : "Apprendimento controllato disattivato."
+        : granted.reason
     );
   }
 
@@ -188,7 +295,13 @@ export function ProactiveDashboard({
     sug: ProactiveSuggestion,
     action: "accepted" | "rejected" | "completed" | "snoozed"
   ) {
-    learningEngine.recordInteraction(getCategoryFromKey(sug.dedupeKey), action);
+    recordProactiveLearningInteraction({
+      consentService,
+      learningEngine,
+      category: getCategoryFromKey(sug.dedupeKey),
+      action,
+      crisisBlocked,
+    });
     setLearningCount(learningEngine.getInteractionCount());
     if (action === "snoozed") {
       setSuggestions((prev) => snoozeSuggestion(prev, sug.id, 4));

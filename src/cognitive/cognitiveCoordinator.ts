@@ -8,6 +8,10 @@ import { ControlledLearningEngine } from "../proactive/controlledLearningEngine"
 import { analyzeProactiveOpportunities } from "../proactive/proactiveEngine";
 import type { ProactiveAnalysisResult } from "../proactive/types";
 import { runStructuredReasoning } from "../reasoning/reasoningEngine";
+import {
+  ConsentLifecycleService,
+  getConsentLifecycleService,
+} from "./consentLifecycleService";
 import type {
   CognitiveAdapters,
   CognitiveAuthorizationRequirement,
@@ -186,7 +190,16 @@ export function createDefaultCognitiveAdapters(
 ): CognitiveAdapters {
   const repository = new DataRepository(storage);
   const memoryStore = new AuraMemoryStore(storage);
-  const learningEngine = new ControlledLearningEngine(true);
+  const consentService = getConsentLifecycleService({
+    storage,
+    memoryStore,
+  });
+  const snap = consentService.getSnapshot();
+  const learningEnabled =
+    snap.storageAvailable &&
+    !snap.learningCorrupted &&
+    snap.consentState.learningConsent === true;
+  const learningEngine = new ControlledLearningEngine(learningEnabled);
 
   return {
     evaluateSafety: evaluateCognitiveSafety,
@@ -255,10 +268,25 @@ async function withTimeoutAndAbort<T>(
  */
 export class CognitiveCoordinator {
   private readonly adapters: CognitiveAdapters;
+  private readonly consentService: ConsentLifecycleService;
+  private readonly storage?: ToolStorageAdapter;
+  private readonly hasCustomLearningEngine: boolean;
 
-  constructor(adapters?: Partial<CognitiveAdapters>, storage?: ToolStorageAdapter) {
+  constructor(
+    adapters?: Partial<CognitiveAdapters>,
+    storage?: ToolStorageAdapter,
+    consentService?: ConsentLifecycleService
+  ) {
     const defaults = createDefaultCognitiveAdapters(storage);
     this.adapters = { ...defaults, ...adapters };
+    this.storage = storage;
+    this.hasCustomLearningEngine = Boolean(adapters?.learningEngine);
+    this.consentService =
+      consentService ??
+      getConsentLifecycleService({
+        storage,
+        memoryStore: this.adapters.memoryStore,
+      });
   }
 
   async execute(request: CognitiveRequest): Promise<CognitiveResult> {
@@ -373,22 +401,57 @@ export class CognitiveCoordinator {
       : this.adapters.repository;
     const operationalSnapshot = repo.loadSnapshot();
 
+    const activeConsentService =
+      request.storage && request.storage !== this.storage
+        ? getConsentLifecycleService(request.storage)
+        : this.consentService;
+    const consentSnapshot = activeConsentService.getSnapshot({
+      crisisBlocked: request.crisisBlocked,
+    });
+
+    const effectiveAiMemoryConsent =
+      consentSnapshot.storageAvailable &&
+      !consentSnapshot.aiMemoryCorrupted &&
+      request.consentEnabled === true &&
+      consentSnapshot.consentState.aiMemoryConsent === true &&
+      consentSnapshot.allowedScopes.includes("ai_memory");
+    const effectiveLearningConsent =
+      consentSnapshot.storageAvailable &&
+      !consentSnapshot.learningCorrupted &&
+      consentSnapshot.consentState.learningConsent === true &&
+      consentSnapshot.allowedScopes.includes("learning");
+
+    if (!this.hasCustomLearningEngine) {
+      this.adapters.learningEngine?.setEnabled(effectiveLearningConsent);
+    } else if (!effectiveLearningConsent) {
+      this.adapters.learningEngine?.setEnabled(false);
+    }
+
+    const activeMemoryStore =
+      request.storage && request.storage !== this.storage
+        ? new AuraMemoryStore(request.storage)
+        : this.adapters.memoryStore;
+
     const longTermMemory =
-      request.consentEnabled && this.adapters.memoryStore
-        ? this.adapters.memoryStore.getLongTermMemory()
+      effectiveAiMemoryConsent && activeMemoryStore
+        ? activeMemoryStore.getLongTermMemory()
         : createEmptyLongTermMemory();
     const checkIns =
-      request.consentEnabled && this.adapters.memoryStore
-        ? this.adapters.memoryStore.getCheckIns()
+      effectiveAiMemoryConsent && activeMemoryStore
+        ? activeMemoryStore.getCheckIns()
         : [];
     const emotionalTrends =
-      request.consentEnabled && this.adapters.memoryStore
-        ? this.adapters.memoryStore.getEmotionalTrends()
+      effectiveAiMemoryConsent && activeMemoryStore
+        ? activeMemoryStore.getEmotionalTrends()
         : [];
 
     const contextBundle = this.adapters.orchestrateContext({
       userMessage: request.input,
-      consentEnabled: request.consentEnabled,
+      consentEnabled: effectiveAiMemoryConsent,
+      learningConsentEnabled: effectiveLearningConsent,
+      consentService: activeConsentService,
+      consentSnapshot,
+      expectedConsentEpoch: consentSnapshot.consentEpoch,
       crisisBlocked: false,
       longTermMemory,
       emotionalTrends,
@@ -397,7 +460,8 @@ export class CognitiveCoordinator {
       checkIns,
     });
 
-    const learningEnabled = this.adapters.learningEngine?.isEnabled() ?? false;
+    const learningEnabled =
+      effectiveLearningConsent && (this.adapters.learningEngine?.isEnabled() ?? false);
     if (learningEnabled) {
       addEngine("controlled_learning_engine");
     }
@@ -405,7 +469,7 @@ export class CognitiveCoordinator {
     recordPhase(
       "CONTEXT",
       `Contesto recuperato (${contextBundle.items.length} elementi autorizzati; memoria AI ${
-        request.consentEnabled ? "ON" : "OFF"
+        effectiveAiMemoryConsent ? "ON" : "OFF"
       }).`
     );
 
@@ -413,7 +477,7 @@ export class CognitiveCoordinator {
     addEngine("reasoning_engine");
     const reasoningResult = this.adapters.runReasoning({
       message: request.input,
-      consentEnabled: request.consentEnabled,
+      consentEnabled: effectiveAiMemoryConsent,
       crisisBlocked: false,
     });
     recordPhase(
@@ -509,11 +573,11 @@ export class CognitiveCoordinator {
           if (requiresOrchestration) {
             orchestrationRun = await this.adapters.runOrchestration({
               request: request.input,
-              consentEnabled: request.consentEnabled,
+              consentEnabled: effectiveAiMemoryConsent,
               crisisBlocked: false,
               explicitSteps: request.explicitSteps,
               approvedStepIds: request.approvedOperationIds,
-              storage: request.storage,
+              storage: request.storage ?? this.storage,
               signal,
             });
           } else if (requiresProactive) {
@@ -521,7 +585,7 @@ export class CognitiveCoordinator {
               plans: operationalSnapshot.plans,
               missions: operationalSnapshot.missions,
               growthGoals: operationalSnapshot.growthGoals,
-              consentEnabled: request.consentEnabled,
+              consentEnabled: effectiveAiMemoryConsent,
               crisisBlocked: false,
             });
           }

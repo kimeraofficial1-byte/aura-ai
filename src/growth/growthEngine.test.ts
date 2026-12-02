@@ -320,54 +320,48 @@ test("7. Strict JSON parser rejects malformed JSON, missing fields, and diagnost
   }
 });
 
-test("8. Server Personal Insights works with Gemini JSON and falls back cleanly without API key or on RATE_LIMIT", async () => {
+test("8. Server Personal Insights enforces Option B data minimization and never forwards personal data to Gemini", async () => {
   const richCtx = makeInsightsContext({
     goals: [createGrowthGoal({ title: "Pause consapevoli" })!],
+    preferences: ["Esercizi serali"],
     checkIns: [
       { date: "2026-11-13T10:00:00Z", mood: "Bene", stress: 4 },
       { date: "2026-11-14T10:00:00Z", mood: "Sereno", stress: 3 },
     ],
+    consentEnabled: true,
   });
 
-  const geminiRes = await generatePersonalInsights({
-    context: richCtx,
-    useGemini: true,
-    generateJsonFn: async () =>
-      JSON.stringify({
-        insufficientData: false,
-        insights: [
-          {
-            title: "Andamento degli ultimi check-in",
-            observedFacts: ["Check-in 1: stress 4/10", "Check-in 2: stress 3/10"],
-            cautiousInterpretation:
-              "Nei due check-in recenti hai segnalato valori moderati/bassi; servono più rilevazioni nel tempo per capire se sia un ritmo stabile.",
-            confidenceNote: "Dati iniziali basati su 2 check-in.",
-          },
-        ],
-      }),
-  });
-  assert.equal(geminiRes.source, "gemini-json");
-  assert.equal(geminiRes.fallbackUsed, false);
-
-  const noKeyRes = await generatePersonalInsights({
-    context: richCtx,
-    apiKey: "",
-    useGemini: true,
-  });
-  assert.equal(noKeyRes.source, "local-reflective");
-  assert.equal(noKeyRes.fallbackUsed, true);
-  assert.equal(noKeyRes.fallbackReason, "MISSING_API_KEY");
-
-  const rateLimitedRes = await generatePersonalInsights({
+  let geminiCalled = false;
+  const serverRes = await generatePersonalInsights({
     context: richCtx,
     useGemini: true,
     generateJsonFn: async () => {
-      throw Object.assign(new Error("429 RESOURCE_EXHAUSTED"), { status: 429 });
+      geminiCalled = true;
+      return "{}";
     },
   });
-  assert.equal(rateLimitedRes.source, "local-reflective");
-  assert.equal(rateLimitedRes.fallbackUsed, true);
-  assert.equal(rateLimitedRes.fallbackReason, "RATE_LIMIT");
+  assert.equal(geminiCalled, false);
+  assert.equal(serverRes.source, "local-reflective");
+  assert.equal(serverRes.insufficientData, true);
+  assert.equal(serverRes.insights.length, 0);
+
+  const validated = validateGrowthInsightsRequest({
+    goals: richCtx.goals,
+    preferences: richCtx.preferences,
+    checkIns: richCtx.checkIns,
+    emotionalTrends: [{ id: "t1" }],
+    consentEnabled: true,
+    focusPrompt: "Come sto andando?",
+  });
+  assert.equal(validated.ok, true);
+  if (validated.ok) {
+    assert.equal(validated.data.consentEnabled, false);
+    assert.deepEqual(validated.data.goals, []);
+    assert.deepEqual(validated.data.preferences, []);
+    assert.deepEqual(validated.data.checkIns, []);
+    assert.deepEqual(validated.data.emotionalTrends, []);
+    assert.equal(validated.data.focusPrompt, undefined);
+  }
 });
 
 test("9. Memory Engine V1 gates growth goals persistence, export, revocation, and full deletion", () => {

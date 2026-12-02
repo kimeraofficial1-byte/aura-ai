@@ -83,59 +83,9 @@ export function validateChatRequest(
       .slice(-MAX_HISTORY_ITEMS);
   }
 
+  // Opzione B (C1): il server non può verificare in modo indipendente il consenso client-side.
+  // Ogni campo personale o di consenso fornito dal client viene escluso prima di raggiungere Gemini.
   const context: WellnessContext = {};
-  if (body.context && typeof body.context === "object") {
-    const rawContext = body.context as Record<string, unknown>;
-    if (typeof rawContext.mood === "string" && rawContext.mood.trim()) {
-      context.mood = rawContext.mood.trim().slice(0, 64);
-    }
-    if (typeof rawContext.stress === "number" && Number.isFinite(rawContext.stress)) {
-      context.stress = Math.max(0, Math.min(10, Math.round(rawContext.stress)));
-    }
-    if (
-      typeof rawContext.completedMissions === "number" &&
-      Number.isFinite(rawContext.completedMissions)
-    ) {
-      context.completedMissions = Math.max(0, Math.round(rawContext.completedMissions));
-    }
-    if (
-      typeof rawContext.totalMissions === "number" &&
-      Number.isFinite(rawContext.totalMissions)
-    ) {
-      context.totalMissions = Math.max(0, Math.round(rawContext.totalMissions));
-    }
-    if (typeof rawContext.memorySummary === "string" && rawContext.memorySummary.trim()) {
-      context.memorySummary = rawContext.memorySummary.trim().slice(0, 2000);
-    }
-    if (
-      typeof rawContext.emotionalTrendSummary === "string" &&
-      rawContext.emotionalTrendSummary.trim()
-    ) {
-      context.emotionalTrendSummary = rawContext.emotionalTrendSummary.trim().slice(0, 600);
-    }
-    if (
-      typeof rawContext.orchestratedContextSummary === "string" &&
-      rawContext.orchestratedContextSummary.trim()
-    ) {
-      context.orchestratedContextSummary = rawContext.orchestratedContextSummary
-        .trim()
-        .slice(0, 2400);
-    }
-    if (rawContext.emotionalProfile && typeof rawContext.emotionalProfile === "object") {
-      const ep = rawContext.emotionalProfile as Record<string, unknown>;
-      context.emotionalProfile = {
-        primaryEmotion:
-          typeof ep.primaryEmotion === "string"
-            ? ep.primaryEmotion.trim().slice(0, 64)
-            : undefined,
-        intensity:
-          ep.intensity === "low" || ep.intensity === "moderate" || ep.intensity === "high"
-            ? ep.intensity
-            : undefined,
-        notes: typeof ep.notes === "string" ? ep.notes.trim().slice(0, 500) : undefined,
-      };
-    }
-  }
 
   return {
     ok: true,

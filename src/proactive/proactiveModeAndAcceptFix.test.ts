@@ -188,4 +188,18 @@ describe("Bug Fix Regression — Autonomy Mode Selection & ACCETTO Action", () =
     );
     assert.equal(ranked.skippedDuplicates, 3);
   });
+
+  it("BF.4 ControlledLearningEngine defaults to fail-closed (disabled) until explicitly enabled by consent", () => {
+    const learningDefault = new ControlledLearningEngine();
+    assert.equal(learningDefault.isEnabled(), false);
+
+    learningDefault.recordInteraction("planning", "accepted", "2026-12-01T09:00:00.000Z");
+    assert.equal(learningDefault.getInteractionCount(), 0);
+    assert.equal(learningDefault.getCategoryWeight("planning"), 1.0);
+
+    learningDefault.setEnabled(true);
+    learningDefault.recordInteraction("planning", "accepted", "2026-12-01T09:01:00.000Z");
+    assert.equal(learningDefault.isEnabled(), true);
+    assert.equal(learningDefault.getInteractionCount(), 1);
+  });
 });

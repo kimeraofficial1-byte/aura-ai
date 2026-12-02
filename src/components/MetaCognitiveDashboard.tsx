@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -48,7 +48,13 @@ import type { AdaptiveMission } from "../missions/types";
 import { DataRepository } from "../persistence/dataManagement";
 import type { PersonalPlan } from "../planning/types";
 import type { ControlledLearningEngine } from "../proactive/controlledLearningEngine";
-import { LEARNING_CONSENT_STORAGE_KEY } from "./CognitiveEvolutionDashboard";
+import {
+  ConsentLifecycleService,
+  getConsentLifecycleService,
+  readPersistedLearningConsentReadOnly,
+  type ConsentLifecycleSnapshot,
+  type PersistedLearningConsentRead,
+} from "../cognitive/consentLifecycleService";
 
 export type MetaDashboardStatus =
   | "idle"
@@ -77,32 +83,12 @@ export interface MetaDashboardControllerState {
   learningConsentActive: boolean;
 }
 
-export interface PersistedLearningConsentRead {
-  learningConsent: boolean;
-  revokedAt?: string;
-}
+export type { PersistedLearningConsentRead };
 
 export function loadPersistedLearningConsentReadOnly(
   storage?: Pick<Storage, "getItem"> | null
 ): PersistedLearningConsentRead {
-  try {
-    const targetStorage =
-      storage !== undefined
-        ? storage
-        : typeof window !== "undefined" && window.localStorage
-          ? window.localStorage
-          : null;
-    if (!targetStorage) return { learningConsent: false };
-    const raw = targetStorage.getItem(LEARNING_CONSENT_STORAGE_KEY);
-    if (!raw) return { learningConsent: false };
-    const parsed = JSON.parse(raw) as Partial<PersistedLearningConsentRead>;
-    return {
-      learningConsent: parsed.learningConsent === true,
-      revokedAt: typeof parsed.revokedAt === "string" ? parsed.revokedAt : undefined,
-    };
-  } catch {
-    return { learningConsent: false };
-  }
+  return readPersistedLearningConsentReadOnly(storage);
 }
 
 export function buildInitialMetaDashboardState(
@@ -116,6 +102,19 @@ export function buildInitialMetaDashboardState(
     notice: null,
     learningConsentActive: initialLearningConsent,
   };
+}
+
+export function isMetaLearningSnapshotAllowed(
+  snapshot: ConsentLifecycleSnapshot,
+  crisisBlocked: boolean
+): boolean {
+  return (
+    !crisisBlocked &&
+    snapshot.storageAvailable === true &&
+    !snapshot.learningCorrupted &&
+    snapshot.consentState.learningConsent === true &&
+    snapshot.allowedScopes.includes("learning")
+  );
 }
 
 export interface ExecuteManualMetaAnalysisParams {
@@ -133,6 +132,8 @@ export interface ExecuteManualMetaAnalysisParams {
   missions?: AdaptiveMission[];
   growthGoals?: GrowthGoal[];
   persistedConsent?: PersistedLearningConsentRead;
+  consentService?: ConsentLifecycleService;
+  consentSnapshot?: ConsentLifecycleSnapshot;
   nowIso?: string;
 }
 
@@ -144,16 +145,65 @@ export function executeManualMetaAnalysis(
   params: ExecuteManualMetaAnalysisParams
 ): MetaDashboardControllerState {
   const nowIso = params.nowIso ?? new Date().toISOString();
-  const persisted =
-    params.persistedConsent ?? loadPersistedLearningConsentReadOnly();
+  const hasLifecycleInput =
+    params.consentService !== undefined ||
+    params.consentSnapshot !== undefined ||
+    params.persistedConsent === undefined;
 
-  const consentState: LearningConsentState = {
-    learningConsent: persisted.learningConsent,
-    aiMemoryConsent: params.aiMemoryConsent,
-    revokedAt: persisted.revokedAt,
-  };
+  const activeService =
+    params.consentService ??
+    (hasLifecycleInput && !params.consentSnapshot
+      ? getConsentLifecycleService()
+      : undefined);
+
+  const liveSnapshot = activeService
+    ? activeService.getSnapshot({ crisisBlocked: params.crisisBlocked })
+    : params.consentSnapshot;
+
+  const staleEpochDetected =
+    Boolean(
+      params.consentService &&
+        params.consentSnapshot &&
+        !params.consentService.isSnapshotFresh(params.consentSnapshot)
+    );
+
+  let consentState: LearningConsentState;
+  let storageAvailable = true;
+  let corruptedDataDetected = false;
+
+  if (liveSnapshot) {
+    const allowedBySnapshot =
+      !staleEpochDetected &&
+      isMetaLearningSnapshotAllowed(liveSnapshot, params.crisisBlocked);
+    consentState = {
+      learningConsent: allowedBySnapshot,
+      aiMemoryConsent: params.aiMemoryConsent,
+      revokedAt: liveSnapshot.consentState.revokedAt,
+    };
+    storageAvailable = liveSnapshot.storageAvailable;
+    corruptedDataDetected = liveSnapshot.learningCorrupted;
+  } else {
+    const persisted = params.persistedConsent ?? { learningConsent: false };
+    consentState = {
+      learningConsent: persisted.learningConsent,
+      aiMemoryConsent: params.aiMemoryConsent,
+      revokedAt: persisted.revokedAt,
+    };
+  }
 
   try {
+    if (staleEpochDetected) {
+      return {
+        status: "blocked",
+        result: null,
+        lastUpdatedAt: nowIso,
+        errorMessage: null,
+        notice:
+          "Snapshot del consenso obsoleto (consentEpoch invalidato): analisi metacognitiva bloccata (fail-closed).",
+        learningConsentActive: false,
+      };
+    }
+
     const activeGoals = (params.growthGoals ?? [])
       .filter((g) => g.status === "attivo")
       .map((g) => g.title);
@@ -211,6 +261,8 @@ export function executeManualMetaAnalysis(
       adaptiveLearning: params.adaptiveLearning,
       knowledgeStore: params.knowledgeStore,
       crisisBlocked: params.crisisBlocked,
+      storageAvailable,
+      corruptedDataDetected,
       nowIso,
     });
 
@@ -250,7 +302,7 @@ export function executeManualMetaAnalysis(
       errorMessage:
         "Errore imprevisto durante l'analisi metacognitiva: esecuzione interrotta in modalità fail-closed senza alcuna modifica ai dati.",
       notice: null,
-      learningConsentActive: persisted.learningConsent && !persisted.revokedAt,
+      learningConsentActive: false,
     };
   }
 }
@@ -332,6 +384,72 @@ export function submitProposalToKnowledgeStoreOnly(
   });
 }
 
+export function executeSaveProposalWithLifecycle(params: {
+  consentService: ConsentLifecycleService;
+  knowledgeStore: KnowledgeEvolutionStore;
+  proposal: MetaLearningProposal;
+  aiMemoryConsent: boolean;
+  crisisBlocked: boolean;
+  expectedConsentEpoch?: number;
+}): KnowledgeStoreOperationResult {
+  const {
+    consentService,
+    knowledgeStore,
+    proposal,
+    aiMemoryConsent,
+    crisisBlocked,
+    expectedConsentEpoch,
+  } = params;
+
+  if (
+    expectedConsentEpoch !== undefined &&
+    !consentService.isSnapshotFresh(expectedConsentEpoch)
+  ) {
+    return {
+      allowed: false,
+      reason:
+        "Consenso modificato o revocato (consentEpoch obsoleto): salvataggio della proposta bloccato (fail-closed).",
+      guardDecision: {
+        allowed: false,
+        failClosed: true,
+        reason: "Snapshot del consenso obsoleto.",
+        blockedBy: "consent",
+        auditEvent: {
+          id: `guard-stale-epoch-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          operation: "propose",
+          allowed: false,
+          reason: "Snapshot del consenso obsoleto.",
+          blockedBy: "consent",
+        },
+      },
+    };
+  }
+
+  const safety = consentService.evaluateLearningOperation("read", {
+    crisisBlocked,
+  });
+  const snapshot = consentService.getSnapshot({ crisisBlocked });
+  if (!safety.allowed || !isMetaLearningSnapshotAllowed(snapshot, crisisBlocked)) {
+    return {
+      allowed: false,
+      reason: safety.reason,
+      guardDecision: safety,
+    };
+  }
+
+  return submitProposalToKnowledgeStoreOnly(
+    knowledgeStore,
+    {
+      learningConsent: true,
+      aiMemoryConsent,
+      revokedAt: snapshot.consentState.revokedAt,
+    },
+    proposal,
+    crisisBlocked
+  );
+}
+
 const LIFECYCLE_LABELS: Record<ProcessLifecycleState, string> = {
   iniziato: "Iniziato",
   in_elaborazione: "In elaborazione",
@@ -406,12 +524,49 @@ export function MetaCognitiveDashboard({
   const ledger = useMemo(() => new AuthorizationLedger(), []);
   const adaptiveEngine = useMemo(() => new AdaptiveLearningEngine(), []);
   const knowledgeStore = useMemo(() => new KnowledgeEvolutionStore(), []);
+  const consentService = useMemo(
+    () =>
+      getConsentLifecycleService({
+        adaptiveEngine,
+        knowledgeStore,
+      }),
+    [adaptiveEngine, knowledgeStore]
+  );
 
+  const [consentSnapshot, setConsentSnapshot] = useState<ConsentLifecycleSnapshot>(() =>
+    consentService.getSnapshot({ crisisBlocked })
+  );
   const [dashboardState, setDashboardState] = useState<MetaDashboardControllerState>(() =>
     buildInitialMetaDashboardState(
-      loadPersistedLearningConsentReadOnly().learningConsent
+      isMetaLearningSnapshotAllowed(
+        consentService.getSnapshot({ crisisBlocked }),
+        crisisBlocked
+      )
     )
   );
+  const analyzedEpochRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    const syncFromSnap = (nextSnap: ConsentLifecycleSnapshot) => {
+      const allowed = isMetaLearningSnapshotAllowed(nextSnap, crisisBlocked);
+      setConsentSnapshot(nextSnap);
+      controlledLearning.setEnabled(allowed);
+      if (!allowed || (analyzedEpochRef.current !== undefined && nextSnap.consentEpoch !== analyzedEpochRef.current)) {
+        setPendingProposalToSave(null);
+      }
+      setDashboardState((prev) => ({
+        ...prev,
+        learningConsentActive: allowed,
+      }));
+    };
+    syncFromSnap(consentService.getSnapshot({ crisisBlocked }));
+    const unsub = consentService.subscribe(syncFromSnap);
+    const detach = consentService.attachWindowStorageListener();
+    return () => {
+      unsub();
+      detach();
+    };
+  }, [consentService, controlledLearning, crisisBlocked]);
   const [declaredGoal, setDeclaredGoal] = useState<string>("");
   const [energyLevel, setEnergyLevel] = useState<"" | "low" | "medium" | "high">("");
   const [timeBudget, setTimeBudget] = useState<string>("");
@@ -475,6 +630,12 @@ export function MetaCognitiveDashboard({
             }
           : undefined;
 
+      const currentSnap = consentService.getSnapshot({ crisisBlocked });
+      const allowed = isMetaLearningSnapshotAllowed(currentSnap, crisisBlocked);
+      setConsentSnapshot(currentSnap);
+      controlledLearning.setEnabled(allowed);
+      analyzedEpochRef.current = currentSnap.consentEpoch;
+
       const nextState = executeManualMetaAnalysis({
         aiMemoryConsent,
         crisisBlocked,
@@ -489,6 +650,8 @@ export function MetaCognitiveDashboard({
         plans,
         missions,
         growthGoals,
+        consentService,
+        consentSnapshot: currentSnap,
       });
       setDashboardState(nextState);
     } finally {
@@ -530,18 +693,14 @@ export function MetaCognitiveDashboard({
 
   function handleConfirmSaveProposal() {
     if (!pendingProposalToSave) return;
-    const persisted = loadPersistedLearningConsentReadOnly();
-    const consentState: LearningConsentState = {
-      learningConsent: persisted.learningConsent,
-      aiMemoryConsent,
-      revokedAt: persisted.revokedAt,
-    };
-    const res = submitProposalToKnowledgeStoreOnly(
+    const res = executeSaveProposalWithLifecycle({
+      consentService,
       knowledgeStore,
-      consentState,
-      pendingProposalToSave,
-      crisisBlocked
-    );
+      proposal: pendingProposalToSave,
+      aiMemoryConsent,
+      crisisBlocked,
+      expectedConsentEpoch: analyzedEpochRef.current,
+    });
     if (res.allowed) {
       setSavedProposalIds((prev) => ({
         ...prev,
@@ -557,10 +716,10 @@ export function MetaCognitiveDashboard({
   }
 
   const result = dashboardState.result;
-  const currentConsentRead =
-    result !== null
-      ? result.learningConsentActive
-      : loadPersistedLearningConsentReadOnly().learningConsent;
+  const currentConsentRead = isMetaLearningSnapshotAllowed(
+    consentSnapshot,
+    crisisBlocked
+  );
 
   const statusBadgeClass =
     dashboardState.status === "blocked" || dashboardState.status === "error" || crisisBlocked

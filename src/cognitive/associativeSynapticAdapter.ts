@@ -24,6 +24,10 @@ import {
 } from "./associativeTypes";
 import { evaluateCognitiveSafety } from "./cognitiveCoordinator";
 import type {
+  ConsentLifecycleService,
+  ConsentLifecycleSnapshot,
+} from "./consentLifecycleService";
+import type {
   Confidence,
   EpistemicTag,
   LearningConsentState,
@@ -97,6 +101,9 @@ export interface AssociativeConversationRequest {
   correlationId?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  consentService?: ConsentLifecycleService;
+  consentSnapshot?: ConsentLifecycleSnapshot;
+  expectedConsentEpoch?: number;
 }
 
 export interface AssociativeContextItem {
@@ -152,6 +159,7 @@ export interface AssociativeContextBundle {
   explanations: AssociativeRetrievalExplanation[];
   edges: AssociativeEdge[];
   latencyMs: number;
+  consentEpoch?: number;
   rawResult?: AssociativeRetrievalDetailedResult;
 }
 
@@ -169,6 +177,9 @@ export interface BuiltAssociativeRetrievalInput {
   minFinalScore: number;
   preferredKinds?: AssociativeNodeKind[];
   timeoutMs: number;
+  consentEpoch?: number;
+  staleEpoch?: boolean;
+  storageAvailable?: boolean;
 }
 
 export interface RegisterAssociativeSynapticEngineDeps {
@@ -345,6 +356,7 @@ function createEmptyFailClosedBundle(params: {
   excludedScopes: AssociativeConsentScope[];
   effectiveMaxHops: number;
   latencyMs?: number;
+  consentEpoch?: number;
   rawResult?: AssociativeRetrievalDetailedResult;
 }): AssociativeContextBundle {
   return {
@@ -367,6 +379,7 @@ function createEmptyFailClosedBundle(params: {
     explanations: [],
     edges: [],
     latencyMs: params.latencyMs ?? 0,
+    ...(params.consentEpoch !== undefined ? { consentEpoch: params.consentEpoch } : {}),
     rawResult: params.rawResult,
   };
 }
@@ -381,11 +394,59 @@ export function buildAssociativeRetrievalInput(
   request: AssociativeConversationRequest
 ): BuiltAssociativeRetrievalInput {
   const nowIso = request?.nowIso ?? new Date().toISOString();
-  const consentState = normalizeAdapterConsentState(request?.consentState);
+  const liveSnapshot = request?.consentService
+    ? request.consentService.getSnapshot({
+        crisisBlocked: request?.crisisBlocked === true,
+        operationalInNoConsentMode: request?.allowOperationalInNoConsentMode,
+        nowIso,
+      })
+    : request?.consentSnapshot;
+
+  const baseConsentState = normalizeAdapterConsentState(request?.consentState);
+  const consentState: LearningConsentState = liveSnapshot
+    ? request?.consentState
+      ? {
+          aiMemoryConsent:
+            liveSnapshot.consentState.aiMemoryConsent === true &&
+            baseConsentState.aiMemoryConsent === true &&
+            !liveSnapshot.aiMemoryCorrupted &&
+            liveSnapshot.storageAvailable,
+          learningConsent:
+            liveSnapshot.consentState.learningConsent === true &&
+            baseConsentState.learningConsent === true &&
+            !liveSnapshot.learningCorrupted &&
+            liveSnapshot.storageAvailable,
+        }
+      : {
+          aiMemoryConsent:
+            liveSnapshot.consentState.aiMemoryConsent === true &&
+            !liveSnapshot.aiMemoryCorrupted &&
+            liveSnapshot.storageAvailable,
+          learningConsent:
+            liveSnapshot.consentState.learningConsent === true &&
+            !liveSnapshot.learningCorrupted &&
+            liveSnapshot.storageAvailable,
+        }
+    : baseConsentState;
+
   const allowOperationalInNoConsentMode =
-    request?.allowOperationalInNoConsentMode === true;
+    request?.allowOperationalInNoConsentMode !== undefined
+      ? request.allowOperationalInNoConsentMode === true
+      : liveSnapshot
+        ? liveSnapshot.operationalInNoConsentMode === true
+        : false;
   const includeSessionEphemeral = request?.includeSessionEphemeral !== false;
   const timeoutMs = clampTimeoutMs(request?.timeoutMs);
+
+  const staleEpoch =
+    (request?.expectedConsentEpoch !== undefined &&
+      liveSnapshot !== undefined &&
+      liveSnapshot.consentEpoch !== request.expectedConsentEpoch) ||
+    (request?.consentService !== undefined &&
+      request?.consentSnapshot !== undefined &&
+      liveSnapshot !== undefined &&
+      request.consentSnapshot.consentEpoch !== liveSnapshot.consentEpoch);
+  const storageAvailable = liveSnapshot ? liveSnapshot.storageAvailable : true;
 
   const effectiveMaxHops = Math.max(
     0,
@@ -419,12 +480,24 @@ export function buildAssociativeRetrievalInput(
       ? Math.max(0, Math.min(1, request.minFinalScore))
       : DEFAULT_MIN_ASSOCIATIVE_FINAL_SCORE;
 
-  const { authorizedScopes, excludedScopes } = resolveAuthorizedScopes({
+  const scoped = resolveAuthorizedScopes({
     consentState,
     allowOperationalInNoConsentMode,
     includeSessionEphemeral,
     requestedScopes: request?.requestedScopes,
   });
+
+  const authorizedScopes = storageAvailable
+    ? scoped.authorizedScopes
+    : scoped.authorizedScopes.filter((s) => s === "session_ephemeral");
+  const excludedScopes = Array.from(
+    new Set([
+      ...scoped.excludedScopes,
+      ...(!storageAvailable
+        ? (["operational", "ai_memory", "learning"] as AssociativeConsentScope[])
+        : []),
+    ])
+  );
 
   const userMessage = typeof request?.userMessage === "string" ? request.userMessage.trim() : "";
   const seedNodeIds = Array.isArray(request?.seedNodeIds)
@@ -478,6 +551,9 @@ export function buildAssociativeRetrievalInput(
     minFinalScore,
     preferredKinds,
     timeoutMs,
+    consentEpoch: liveSnapshot?.consentEpoch,
+    staleEpoch,
+    storageAvailable,
   };
 }
 
@@ -528,6 +604,7 @@ export function convertRetrievalResultToBundle(
     hasExplicitSeeds: boolean;
     hasQuery: boolean;
     latencyMs: number;
+    consentEpoch?: number;
   }
 ): AssociativeContextBundle {
   const mergedExcluded = Array.from(
@@ -549,6 +626,7 @@ export function convertRetrievalResultToBundle(
       excludedScopes: mergedExcluded,
       effectiveMaxHops: meta.effectiveMaxHops,
       latencyMs: meta.latencyMs,
+      consentEpoch: meta.consentEpoch,
       rawResult: result,
     });
   }
@@ -568,6 +646,7 @@ export function convertRetrievalResultToBundle(
       excludedScopes: mergedExcluded,
       effectiveMaxHops: meta.effectiveMaxHops,
       latencyMs: meta.latencyMs,
+      consentEpoch: meta.consentEpoch,
       rawResult: result,
     });
   }
@@ -747,8 +826,28 @@ export function convertRetrievalResultToBundle(
     explanations: survivingExplanations,
     edges: survivingEdges,
     latencyMs: meta.latencyMs,
+    ...(meta.consentEpoch !== undefined ? { consentEpoch: meta.consentEpoch } : {}),
     rawResult: result,
   };
+}
+
+/**
+ * Verifica al momento dell'utilizzo effettivo che un `AssociativeContextBundle`
+ * non sia stato invalidato da un cambiamento o revoca di consenso (`consentEpoch`).
+ */
+export function isAssociativeBundleFresh(
+  bundle: AssociativeContextBundle | undefined | null,
+  consentService: ConsentLifecycleService,
+  currentSnapshot?: ConsentLifecycleSnapshot
+): boolean {
+  if (!bundle || !bundle.allowed || bundle.failClosed || bundle.safetyBlocked) {
+    return false;
+  }
+  const snap = currentSnapshot ?? consentService.getSnapshot();
+  if (bundle.consentEpoch !== undefined && bundle.consentEpoch !== snap.consentEpoch) {
+    return false;
+  }
+  return bundle.items.every((item) => snap.allowedScopes.includes(item.scope));
 }
 
 /**
@@ -817,6 +916,24 @@ export function retrieveAssociativeContextSync(
     });
   }
 
+  if (built.staleEpoch) {
+    return createEmptyFailClosedBundle({
+      reason:
+        "Consenso revocato o modificato (consentEpoch obsoleto): bundle bloccato in modalità fail-closed.",
+      blockedBy: "consent",
+      failClosed: true,
+      nowIso,
+      correlationId: request?.correlationId,
+      consentState: built.consentState,
+      allowOperationalInNoConsentMode: built.allowOperationalInNoConsentMode,
+      authorizedScopes: [],
+      excludedScopes: [...ALL_ASSOCIATIVE_SCOPES],
+      effectiveMaxHops: built.effectiveMaxHops,
+      latencyMs: Date.now() - startedAtMs,
+      consentEpoch: built.consentEpoch,
+    });
+  }
+
   if (built.authorizedScopes.length === 0) {
     const decision = evaluateAssociativeAccess({
       operation: "retrieve",
@@ -824,6 +941,7 @@ export function retrieveAssociativeContextSync(
       consentState: built.consentState,
       crisisBlocked: request?.crisisBlocked === true,
       userTextForSafetyCheck: built.retrievalInput.userTextForSafetyCheck,
+      storageAvailable: built.storageAvailable,
       nowIso,
     });
     return createEmptyFailClosedBundle({
@@ -838,6 +956,7 @@ export function retrieveAssociativeContextSync(
       excludedScopes: built.excludedScopes,
       effectiveMaxHops: built.effectiveMaxHops,
       latencyMs: Date.now() - startedAtMs,
+      consentEpoch: built.consentEpoch,
     });
   }
 
@@ -854,6 +973,7 @@ export function retrieveAssociativeContextSync(
       excludedScopes: built.excludedScopes,
       effectiveMaxHops: built.effectiveMaxHops,
       latencyMs: Date.now() - startedAtMs,
+      consentEpoch: built.consentEpoch,
     });
   }
 
@@ -883,6 +1003,32 @@ export function retrieveAssociativeContextSync(
         excludedScopes: built.excludedScopes,
         effectiveMaxHops: built.effectiveMaxHops,
         latencyMs: elapsedMs,
+        consentEpoch: built.consentEpoch,
+      });
+    }
+
+    if (
+      request?.consentService &&
+      built.consentEpoch !== undefined &&
+      !request.consentService.isSnapshotFresh(built.consentEpoch)
+    ) {
+      const latestSnap = request.consentService.getSnapshot({
+        crisisBlocked: request?.crisisBlocked === true,
+      });
+      return createEmptyFailClosedBundle({
+        reason:
+          "Consenso revocato o modificato durante l'esecuzione (consentEpoch invalidato): bundle scartato.",
+        blockedBy: "consent",
+        failClosed: true,
+        nowIso,
+        correlationId: request?.correlationId,
+        consentState: latestSnap.consentState,
+        allowOperationalInNoConsentMode: built.allowOperationalInNoConsentMode,
+        authorizedScopes: [],
+        excludedScopes: [...ALL_ASSOCIATIVE_SCOPES],
+        effectiveMaxHops: built.effectiveMaxHops,
+        latencyMs: elapsedMs,
+        consentEpoch: latestSnap.consentEpoch,
       });
     }
 
@@ -900,6 +1046,7 @@ export function retrieveAssociativeContextSync(
         excludedScopes: built.excludedScopes,
         effectiveMaxHops: built.effectiveMaxHops,
         latencyMs: elapsedMs,
+        consentEpoch: built.consentEpoch,
       });
     }
 
@@ -917,6 +1064,7 @@ export function retrieveAssociativeContextSync(
       hasExplicitSeeds: Boolean(built.retrievalInput.seedNodeIds?.length),
       hasQuery: Boolean(built.retrievalInput.query.trim()),
       latencyMs: elapsedMs,
+      consentEpoch: built.consentEpoch,
     });
   } catch {
     return createEmptyFailClosedBundle({
@@ -931,6 +1079,7 @@ export function retrieveAssociativeContextSync(
       excludedScopes: built.excludedScopes,
       effectiveMaxHops: built.effectiveMaxHops,
       latencyMs: Date.now() - startedAtMs,
+      consentEpoch: built.consentEpoch,
     });
   }
 }

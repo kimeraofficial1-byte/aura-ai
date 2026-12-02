@@ -1,9 +1,12 @@
 import {
   LocalStorageAdapter,
   MemoryStorageAdapter,
+  safeAdapterGetItem,
+  safeAdapterRemoveItem,
+  safeAdapterSetItem,
   type MinimalWebStorage,
 } from "../persistence/storageAdapters";
-import type { StorageAdapter } from "../persistence/types";
+import type { StorageAdapter, StorageWriteResult } from "../persistence/types";
 import { evaluateLearningSafety } from "./learningSafetyGuard";
 import type {
   Confidence,
@@ -143,6 +146,7 @@ function isEntryExpired(entry: EvolvedKnowledgeEntry, nowIso: string): boolean {
  */
 export class KnowledgeEvolutionStore {
   private readonly adapter: StorageAdapter;
+  private lastWriteResult: StorageWriteResult | null = null;
 
   constructor(storage?: MinimalWebStorage | StorageAdapter | null) {
     if (storage && "isAvailable" in storage) {
@@ -155,13 +159,18 @@ export class KnowledgeEvolutionStore {
     }
   }
 
+  getLastWriteResult(): StorageWriteResult | null {
+    return this.lastWriteResult ? { ...this.lastWriteResult } : null;
+  }
+
   private readAllRaw(): { ok: boolean; corrupted: boolean; entries: EvolvedKnowledgeEntry[] } {
-    if (!this.adapter.isAvailable()) {
+    const read = safeAdapterGetItem(this.adapter, KNOWLEDGE_EVOLUTION_STORAGE_KEY);
+    if (!read.ok) {
       return { ok: false, corrupted: false, entries: [] };
     }
+    const raw = read.value;
+    if (!raw) return { ok: true, corrupted: false, entries: [] };
     try {
-      const raw = this.adapter.getItem(KNOWLEDGE_EVOLUTION_STORAGE_KEY);
-      if (!raw) return { ok: true, corrupted: false, entries: [] };
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed) || !parsed.every(isValidEntry)) {
         return { ok: false, corrupted: true, entries: [] };
@@ -173,12 +182,13 @@ export class KnowledgeEvolutionStore {
   }
 
   private writeAllRaw(entries: EvolvedKnowledgeEntry[]): boolean {
-    try {
-      this.adapter.setItem(KNOWLEDGE_EVOLUTION_STORAGE_KEY, JSON.stringify(entries));
-      return true;
-    } catch {
-      return false;
-    }
+    const res = safeAdapterSetItem(
+      this.adapter,
+      KNOWLEDGE_EVOLUTION_STORAGE_KEY,
+      JSON.stringify(entries)
+    );
+    this.lastWriteResult = res;
+    return res.ok;
   }
 
   proposeEntry(
@@ -457,7 +467,18 @@ export class KnowledgeEvolutionStore {
     };
 
     const next = loaded.entries.map((e) => (e.id === id ? updated : e));
-    this.writeAllRaw(next);
+    if (!this.writeAllRaw(next)) {
+      return {
+        allowed: false,
+        reason: "Errore nel salvataggio del rifiuto nello storage locale (fail-closed).",
+        guardDecision: {
+          ...guardDecision,
+          allowed: false,
+          failClosed: true,
+          blockedBy: "storage_unavailable",
+        },
+      };
+    }
 
     return {
       allowed: true,
@@ -611,7 +632,18 @@ export class KnowledgeEvolutionStore {
     };
 
     const next = loaded.entries.map((e) => (e.id === id ? updated : e));
-    this.writeAllRaw(next);
+    if (!this.writeAllRaw(next)) {
+      return {
+        allowed: false,
+        reason: "Errore nel salvataggio della revisione nello storage locale (fail-closed).",
+        guardDecision: {
+          ...guardDecision,
+          allowed: false,
+          failClosed: true,
+          blockedBy: "storage_unavailable",
+        },
+      };
+    }
 
     return {
       allowed: true,
@@ -693,7 +725,18 @@ export class KnowledgeEvolutionStore {
     };
 
     const next = loaded.entries.map((e) => (e.id === id ? restored : e));
-    this.writeAllRaw(next);
+    if (!this.writeAllRaw(next)) {
+      return {
+        allowed: false,
+        reason: "Errore nel salvataggio del ripristino nello storage locale (fail-closed).",
+        guardDecision: {
+          ...guardDecision,
+          allowed: false,
+          failClosed: true,
+          blockedBy: "storage_unavailable",
+        },
+      };
+    }
 
     return {
       allowed: true,
@@ -765,8 +808,18 @@ export class KnowledgeEvolutionStore {
       return entry;
     });
 
-    if (prunedCount > 0) {
-      this.writeAllRaw(updated);
+    if (prunedCount > 0 && !this.writeAllRaw(updated)) {
+      return {
+        allowed: false,
+        reason: "Errore nel salvataggio della manutenzione voci scadute nello storage locale (fail-closed).",
+        data: { prunedCount: 0 },
+        guardDecision: {
+          ...guardDecision,
+          allowed: false,
+          failClosed: true,
+          blockedBy: "storage_unavailable",
+        },
+      };
     }
 
     return {
@@ -842,16 +895,12 @@ export class KnowledgeEvolutionStore {
       };
     }
 
-    try {
-      this.adapter.removeItem(KNOWLEDGE_EVOLUTION_STORAGE_KEY);
-      return {
-        allowed: true,
-        reason:
-          "Base di conoscenza evolutiva cancellata con conferma esplicita (AI Memory e dati operativi intatti).",
-        data: { cleared: true },
-        guardDecision,
-      };
-    } catch {
+    const res = safeAdapterRemoveItem(
+      this.adapter,
+      KNOWLEDGE_EVOLUTION_STORAGE_KEY
+    );
+    this.lastWriteResult = res;
+    if (!res.ok) {
       return {
         allowed: false,
         reason: "Errore nella cancellazione dello storage locale (fail-closed).",
@@ -864,5 +913,12 @@ export class KnowledgeEvolutionStore {
         },
       };
     }
+    return {
+      allowed: true,
+      reason:
+        "Base di conoscenza evolutiva cancellata con conferma esplicita (AI Memory e dati operativi intatti).",
+      data: { cleared: true },
+      guardDecision,
+    };
   }
 }
