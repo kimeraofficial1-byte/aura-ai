@@ -219,6 +219,20 @@ export interface IndexedDbMirrorPort {
   delete(key: string): Promise<IndexedDbMirrorWriteResult>;
 }
 
+export type LocalTombstoneStatus =
+  | "missing"
+  | "valid"
+  | "corrupted"
+  | "unavailable";
+
+export interface LocalTombstoneState {
+  status: LocalTombstoneStatus;
+  tombstone: OperationalDeletionTombstone | null;
+  errorCode?: StorageErrorCode;
+  validationErrorCode?: RecoveryValidationErrorCode;
+  reason?: string;
+}
+
 export interface MirrorRecoveryResult {
   ok: boolean;
   applied: boolean;
@@ -227,6 +241,7 @@ export interface MirrorRecoveryResult {
   sourceWinner?: "local" | "backup" | "mirror" | "tombstone" | "none";
   snapshot?: OperationalDataSnapshot;
   tombstone?: OperationalDeletionTombstone | null;
+  localTombstoneStatus?: LocalTombstoneStatus;
   mirrorResult?: IndexedDbMirrorOperationResult | null;
   localWriteResult?: StorageWriteResult | null;
   validationErrorCode?: RecoveryValidationErrorCode;
@@ -252,6 +267,7 @@ export interface OperationalDeletionResult {
   deletedMirror: boolean;
   tombstonePersistedLocal: boolean;
   tombstonePersistedMirror: boolean;
+  localProtectionPersisted?: boolean;
   status: OperationalDeletionStatus;
   tombstone?: OperationalDeletionTombstone | null;
   localWriteResult?: StorageWriteResult | null;
