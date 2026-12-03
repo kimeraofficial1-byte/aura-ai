@@ -4,12 +4,15 @@ import type { AdaptiveMission } from "../missions/types";
 import { PLANS_STORAGE_KEY } from "../planning/planningEngine";
 import type { PersonalPlan } from "../planning/types";
 import {
+  ALLOWED_OPERATIONAL_IDB_KEY,
+  ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY,
   IndexedDbMirror,
   LocalStorageAdapter,
   MemoryStorageAdapter,
   safeAdapterGetItem,
   safeAdapterRemoveItem,
   safeAdapterSetItem,
+  validateOperationalEnvelopeValue,
   type MinimalWebStorage,
 } from "./storageAdapters";
 import {
@@ -18,9 +21,15 @@ import {
   type ImportPreview,
   type IndexedDbMirrorOptions,
   type IndexedDbMirrorPort,
+  type IndexedDbMirrorReadResult,
+  type IndexedDbMirrorWriteResult,
   type IntegrityReport,
+  type MirrorRecoveryResult,
   type OperationalDataSnapshot,
+  type OperationalDeletionResult,
+  type OperationalDeletionTombstone,
   type OperationalPreferences,
+  type RecoveryValidationErrorCode,
   type StorageAdapter,
   type StorageRecordEnvelope,
   type StorageWriteResult,
@@ -29,6 +38,7 @@ import {
 
 export const OPERATIONAL_STORAGE_KEY = "aura_operational_data_v1";
 export const OPERATIONAL_BACKUP_KEY = "aura_operational_backup_v1";
+export const OPERATIONAL_TOMBSTONE_KEY = ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY;
 
 function createEmptySnapshot(nowIso: string = new Date().toISOString()): OperationalDataSnapshot {
   return {
@@ -383,6 +393,98 @@ function resolveRepositoryIdbMirror(
   };
 }
 
+interface ParsedSnapshotCandidate {
+  state: "missing" | "valid" | "corrupted";
+  snapshot?: OperationalDataSnapshot;
+  revision: number;
+  updatedAt: string;
+  updatedAtMs: number;
+  rawStr?: string;
+  validationErrorCode?: RecoveryValidationErrorCode;
+  reason?: string;
+}
+
+interface ParsedTombstoneCandidate {
+  state: "missing" | "valid" | "corrupted";
+  tombstone?: OperationalDeletionTombstone;
+  validationErrorCode?: RecoveryValidationErrorCode;
+  reason?: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function parseTimestampMs(iso: unknown): number {
+  if (typeof iso !== "string" || iso.trim().length === 0) return Number.NaN;
+  return Date.parse(iso);
+}
+
+function extractEnvelopeRevision(raw: Record<string, unknown>, payload: Record<string, unknown>): number {
+  if (typeof payload.revision === "number" && Number.isInteger(payload.revision) && payload.revision >= 0) {
+    return payload.revision;
+  }
+  if (typeof raw.revision === "number" && Number.isInteger(raw.revision) && raw.revision >= 0) {
+    return raw.revision;
+  }
+  return 0;
+}
+
+function doesSnapshotSupersedeTombstone(
+  snapshotRevision: number,
+  snapshotUpdatedAtMs: number,
+  tombstone: OperationalDeletionTombstone,
+  requireRevisionAdvanceWhenTombstoneLocal: boolean
+): boolean {
+  if (snapshotRevision > tombstone.deletedRevision) {
+    return true;
+  }
+  const tombMs = parseTimestampMs(tombstone.deletedAt);
+  if (snapshotRevision === tombstone.deletedRevision) {
+    return (
+      Number.isFinite(snapshotUpdatedAtMs) &&
+      Number.isFinite(tombMs) &&
+      snapshotUpdatedAtMs > tombMs
+    );
+  }
+  // Se il tombstone locale non è presente (es. localStorage azzerato dal browser) ma l'utente ha scritto
+  // un nuovo snapshot locale con timestamp strettamente successivo alla cancellazione sul mirror, prevale lo snapshot locale.
+  if (!requireRevisionAdvanceWhenTombstoneLocal) {
+    return (
+      snapshotRevision >= 1 &&
+      Number.isFinite(snapshotUpdatedAtMs) &&
+      Number.isFinite(tombMs) &&
+      snapshotUpdatedAtMs > tombMs
+    );
+  }
+  return false;
+}
+
+function selectLatestTombstone(
+  ...candidates: Array<OperationalDeletionTombstone | null | undefined>
+): OperationalDeletionTombstone | null {
+  let best: OperationalDeletionTombstone | null = null;
+  for (const cand of candidates) {
+    if (!cand) continue;
+    if (!best) {
+      best = cand;
+      continue;
+    }
+    if (cand.deletedRevision > best.deletedRevision) {
+      best = cand;
+      continue;
+    }
+    if (cand.deletedRevision === best.deletedRevision) {
+      const candMs = parseTimestampMs(cand.deletedAt);
+      const bestMs = parseTimestampMs(best.deletedAt);
+      if (Number.isFinite(candMs) && (!Number.isFinite(bestMs) || candMs > bestMs)) {
+        best = cand;
+      }
+    }
+  }
+  return best;
+}
+
 /**
  * Repository centralizzato per i DATI OPERATIVI di AURA AI.
  * Funziona localmente anche quando il consenso alla memoria personale AI è disattivato.
@@ -396,6 +498,9 @@ export class DataRepository {
   private readonly technicalLogs: TechnicalLogEntry[] = [];
   private writeLock = false;
   private lastWriteResult: StorageWriteResult | null = null;
+  private mutationCounter = 0;
+  private lastKnownRevision = 0;
+  private sessionDeletionTombstone: OperationalDeletionTombstone | null = null;
 
   constructor(
     storage?: MinimalWebStorage | StorageAdapter | null,
@@ -450,18 +555,430 @@ export class DataRepository {
     return [...this.technicalLogs];
   }
 
+  private buildEnvelopeForSnapshot(
+    snapshot: OperationalDataSnapshot,
+    source: StorageRecordEnvelope<OperationalDataSnapshot>["source"] = "user"
+  ): { envelope: StorageRecordEnvelope<OperationalDataSnapshot>; serialized: string } {
+    const envelope: StorageRecordEnvelope<OperationalDataSnapshot> = {
+      id: OPERATIONAL_STORAGE_KEY,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      createdAt: snapshot.updatedAt,
+      updatedAt: snapshot.updatedAt,
+      revision: snapshot.revision,
+      source,
+      status: "active",
+      domain: "operational",
+      payload: snapshot,
+    };
+    return { envelope, serialized: JSON.stringify(envelope) };
+  }
+
+  private parseTombstoneRaw(rawStr: string | null | undefined): ParsedTombstoneCandidate {
+    if (!rawStr) {
+      return { state: "missing" };
+    }
+    const validation = validateOperationalEnvelopeValue(rawStr, {
+      key: ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY,
+      maxSupportedSchemaVersion: CURRENT_SCHEMA_VERSION,
+    });
+    if (!validation.ok) {
+      return {
+        state: "corrupted",
+        validationErrorCode: validation.validationErrorCode,
+        reason: validation.reason,
+      };
+    }
+    try {
+      const parsed = JSON.parse(validation.serialized) as OperationalDeletionTombstone;
+      return { state: "valid", tombstone: parsed };
+    } catch {
+      return {
+        state: "corrupted",
+        validationErrorCode: "INVALID_JSON",
+        reason: "Tombstone JSON non leggibile.",
+      };
+    }
+  }
+
+  private readLocalTombstone(): OperationalDeletionTombstone | null {
+    const read = safeAdapterGetItem(this.adapter, OPERATIONAL_TOMBSTONE_KEY);
+    if (!read.ok || !read.value) {
+      return null;
+    }
+    const parsed = this.parseTombstoneRaw(read.value);
+    return parsed.state === "valid" && parsed.tombstone ? parsed.tombstone : null;
+  }
+
+  private parseCandidateRaw(
+    rawStr: string | null | undefined,
+    strictEnvelopeMode: boolean
+  ): ParsedSnapshotCandidate {
+    if (!rawStr) {
+      return {
+        state: "missing",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+      };
+    }
+
+    if (strictEnvelopeMode) {
+      const check = validateOperationalEnvelopeValue(rawStr, {
+        key: ALLOWED_OPERATIONAL_IDB_KEY,
+        maxSupportedSchemaVersion: CURRENT_SCHEMA_VERSION,
+      });
+      if (!check.ok) {
+        return {
+          state: "corrupted",
+          revision: 0,
+          updatedAt: "",
+          updatedAtMs: Number.NaN,
+          validationErrorCode: check.validationErrorCode,
+          reason: check.reason,
+        };
+      }
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawStr);
+    } catch {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "INVALID_JSON",
+        reason: "JSON operativo non valido o corrotto.",
+      };
+    }
+
+    if (!isPlainRecord(parsed)) {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "INVALID_ENVELOPE",
+        reason: "Struttura snapshot operativo non valida.",
+      };
+    }
+
+    if (
+      parsed.recordType === "operational_tombstone" ||
+      parsed.id === OPERATIONAL_TOMBSTONE_KEY
+    ) {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "INVALID_TOMBSTONE",
+        reason: "Un tombstone non può essere trattato come snapshot attivo.",
+      };
+    }
+
+    if (parsed.domain !== undefined && parsed.domain !== "operational") {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "REJECTED_DOMAIN",
+        reason: `Dominio non operativo rilevato (${String(parsed.domain)}).`,
+      };
+    }
+
+    if (parsed.status === "corrupted" || (parsed.status !== undefined && parsed.status !== "active")) {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "REJECTED_STATUS",
+        reason: `Stato record operativo non valido (${String(parsed.status)}).`,
+      };
+    }
+
+    const rootSchema = parsed.schemaVersion;
+    if (rootSchema !== undefined) {
+      if (typeof rootSchema !== "number" || !Number.isInteger(rootSchema) || rootSchema < 1) {
+        return {
+          state: "corrupted",
+          revision: 0,
+          updatedAt: "",
+          updatedAtMs: Number.NaN,
+          validationErrorCode: "INVALID_ENVELOPE",
+          reason: "Versione schema envelope non valida.",
+        };
+      }
+      if (rootSchema > CURRENT_SCHEMA_VERSION) {
+        return {
+          state: "corrupted",
+          revision: 0,
+          updatedAt: "",
+          updatedAtMs: Number.NaN,
+          validationErrorCode: "UNSUPPORTED_FUTURE_SCHEMA",
+          reason: `Schema v${rootSchema} successivo alla versione supportata v${CURRENT_SCHEMA_VERSION}.`,
+        };
+      }
+    }
+
+    const payloadCandidate =
+      parsed.payload !== undefined ? parsed.payload : parsed;
+    if (!isPlainRecord(payloadCandidate)) {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "INVALID_PAYLOAD",
+        reason: "Payload operativo mancante o non valido.",
+      };
+    }
+
+    if (payloadCandidate.schemaVersion !== undefined) {
+      if (
+        typeof payloadCandidate.schemaVersion !== "number" ||
+        !Number.isInteger(payloadCandidate.schemaVersion) ||
+        payloadCandidate.schemaVersion < 1
+      ) {
+        return {
+          state: "corrupted",
+          revision: 0,
+          updatedAt: "",
+          updatedAtMs: Number.NaN,
+          validationErrorCode: "INVALID_PAYLOAD",
+          reason: "Versione schema del payload non valida.",
+        };
+      }
+      if (payloadCandidate.schemaVersion > CURRENT_SCHEMA_VERSION) {
+        return {
+          state: "corrupted",
+          revision: 0,
+          updatedAt: "",
+          updatedAtMs: Number.NaN,
+          validationErrorCode: "UNSUPPORTED_FUTURE_SCHEMA",
+          reason: `Schema payload v${payloadCandidate.schemaVersion} successivo a v${CURRENT_SCHEMA_VERSION}.`,
+        };
+      }
+    }
+
+    if (
+      !Array.isArray(payloadCandidate.plans) ||
+      !Array.isArray(payloadCandidate.missions) ||
+      !Array.isArray(payloadCandidate.growthGoals)
+    ) {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "INVALID_PAYLOAD",
+        reason: "Array operativi (plans, missions, growthGoals) mancanti o danneggiati.",
+      };
+    }
+
+    if (
+      payloadCandidate.preferences !== undefined &&
+      !isPlainRecord(payloadCandidate.preferences)
+    ) {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "INVALID_PAYLOAD",
+        reason: "Campo 'preferences' del payload non valido.",
+      };
+    }
+
+    if (
+      strictEnvelopeMode &&
+      typeof parsed.revision === "number" &&
+      typeof payloadCandidate.revision === "number" &&
+      parsed.revision !== payloadCandidate.revision
+    ) {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "INVALID_ENVELOPE",
+        reason: "Incoerenza tra revisione dell'envelope e revisione del payload.",
+      };
+    }
+
+    const { snapshot, report } = this.validator.validateAndSanitize(payloadCandidate);
+    if (report.totalRecords > 0 && report.validRecords === 0) {
+      return {
+        state: "corrupted",
+        revision: 0,
+        updatedAt: "",
+        updatedAtMs: Number.NaN,
+        validationErrorCode: "INVALID_PAYLOAD",
+        reason: "Tutti i record del payload risultano corrotti.",
+      };
+    }
+
+    const revision = extractEnvelopeRevision(parsed, payloadCandidate);
+    const normalizedSnapshot: OperationalDataSnapshot = {
+      ...snapshot,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      revision,
+      legacyMigrationCompleted: true,
+    };
+    const updatedAt = normalizedSnapshot.updatedAt;
+    return {
+      state: "valid",
+      snapshot: normalizedSnapshot,
+      revision,
+      updatedAt,
+      updatedAtMs: parseTimestampMs(updatedAt),
+      rawStr,
+    };
+  }
+
+  private readRawRevision(key: string): number {
+    const read = safeAdapterGetItem(this.adapter, key);
+    if (!read.ok || !read.value) return 0;
+    try {
+      const parsed = JSON.parse(read.value) as Record<string, unknown>;
+      if (!isPlainRecord(parsed)) return 0;
+      const payload = isPlainRecord(parsed.payload) ? parsed.payload : parsed;
+      return extractEnvelopeRevision(parsed, payload);
+    } catch {
+      return 0;
+    }
+  }
+
+  private chooseNewerSnapshotCandidate(
+    primary: ParsedSnapshotCandidate,
+    secondary: ParsedSnapshotCandidate
+  ): { winner: "primary" | "secondary" | "equal"; candidate: ParsedSnapshotCandidate } {
+    if (primary.state !== "valid" && secondary.state === "valid") {
+      return { winner: "secondary", candidate: secondary };
+    }
+    if (primary.state === "valid" && secondary.state !== "valid") {
+      return { winner: "primary", candidate: primary };
+    }
+    if (primary.state !== "valid" && secondary.state !== "valid") {
+      return { winner: "equal", candidate: primary };
+    }
+
+    const pSnap = primary.snapshot!;
+    const sSnap = secondary.snapshot!;
+    const pHasData =
+      primary.revision >= 1 ||
+      pSnap.plans.length > 0 ||
+      pSnap.missions.length > 0 ||
+      pSnap.growthGoals.length > 0;
+    const sHasData =
+      secondary.revision >= 1 ||
+      sSnap.plans.length > 0 ||
+      sSnap.missions.length > 0 ||
+      sSnap.growthGoals.length > 0;
+
+    if (!pHasData && sHasData) {
+      return { winner: "secondary", candidate: secondary };
+    }
+    if (pHasData && !sHasData) {
+      return { winner: "primary", candidate: primary };
+    }
+
+    const pTimeValid = Number.isFinite(primary.updatedAtMs);
+    const sTimeValid = Number.isFinite(secondary.updatedAtMs);
+
+    if (
+      primary.revision === secondary.revision &&
+      primary.updatedAt === secondary.updatedAt &&
+      pSnap.plans.length === sSnap.plans.length &&
+      pSnap.missions.length === sSnap.missions.length &&
+      pSnap.growthGoals.length === sSnap.growthGoals.length
+    ) {
+      return { winner: "equal", candidate: primary };
+    }
+
+    if (secondary.revision > primary.revision) {
+      // Protezione anti-regressione post-wipe: se il dato locale ha un timestamp strettamente più recente
+      // (es. storage locale azzerato + nuovo salvataggio locale con rev ripartita da 1), prevale il dato locale più recente.
+      if (pTimeValid && sTimeValid && primary.updatedAtMs > secondary.updatedAtMs) {
+        return { winner: "primary", candidate: primary };
+      }
+      return { winner: "secondary", candidate: secondary };
+    }
+
+    if (primary.revision > secondary.revision) {
+      if (pTimeValid && sTimeValid && secondary.updatedAtMs > primary.updatedAtMs) {
+        return { winner: "secondary", candidate: secondary };
+      }
+      return { winner: "primary", candidate: primary };
+    }
+
+    if (sTimeValid && (!pTimeValid || secondary.updatedAtMs > primary.updatedAtMs)) {
+      return { winner: "secondary", candidate: secondary };
+    }
+    return { winner: "primary", candidate: primary };
+  }
+
+  private applyRecoveredSnapshotLocally(
+    snapshot: OperationalDataSnapshot,
+    source: StorageRecordEnvelope<OperationalDataSnapshot>["source"] = "engine"
+  ): StorageWriteResult {
+    const normalized: OperationalDataSnapshot = {
+      ...snapshot,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      revision: Math.max(1, snapshot.revision),
+      legacyMigrationCompleted: true,
+      plans: dedupeById(snapshot.plans),
+      missions: dedupeById(snapshot.missions),
+      growthGoals: dedupeById(snapshot.growthGoals),
+    };
+    const { serialized } = this.buildEnvelopeForSnapshot(normalized, source);
+    const primaryWrite = safeAdapterSetItem(this.adapter, OPERATIONAL_STORAGE_KEY, serialized);
+    if (!primaryWrite.ok) {
+      return primaryWrite;
+    }
+    const existingBackup = safeAdapterGetItem(this.adapter, OPERATIONAL_BACKUP_KEY);
+    const backupParsed = this.parseCandidateRaw(existingBackup.value, false);
+    if (backupParsed.state !== "valid" || normalized.revision >= backupParsed.revision) {
+      const backupWrite = safeAdapterSetItem(this.adapter, OPERATIONAL_BACKUP_KEY, serialized);
+      if (!backupWrite.ok) {
+        this.log(
+          "warn",
+          "recovery_backup_write_failed",
+          `${backupWrite.status}:${backupWrite.errorCode ?? "UNKNOWN"}`
+        );
+      }
+    }
+    return primaryWrite;
+  }
+
   private recoverSnapshotFromBackup(): OperationalDataSnapshot | null {
     const backupRead = safeAdapterGetItem(this.adapter, OPERATIONAL_BACKUP_KEY);
     if (!backupRead.ok || !backupRead.value) {
       return null;
     }
+    const parsedBackup = this.parseCandidateRaw(backupRead.value, false);
+    if (parsedBackup.state === "valid" && parsedBackup.snapshot) {
+      this.log("info", "backup_recovered");
+      return parsedBackup.snapshot;
+    }
+    // Compatibilità fallback con snapshot backup legacy senza array completi ma JSON valido non corrotto
     try {
-      const parsedBackup = JSON.parse(backupRead.value);
-      if (!parsedBackup || typeof parsedBackup !== "object") {
+      const raw = JSON.parse(backupRead.value);
+      if (!isPlainRecord(raw)) return null;
+      if (raw.status === "corrupted" || (raw.domain !== undefined && raw.domain !== "operational")) {
+        return null;
+      }
+      if (typeof raw.schemaVersion === "number" && raw.schemaVersion > CURRENT_SCHEMA_VERSION) {
+        return null;
+      }
+      if (raw.recordType === "operational_tombstone" || raw.id === OPERATIONAL_TOMBSTONE_KEY) {
         return null;
       }
       const { snapshot } = this.validator.validateAndSanitize(
-        (parsedBackup as Record<string, unknown>).payload ?? parsedBackup
+        (raw as Record<string, unknown>).payload ?? raw
       );
       this.log("info", "backup_recovered");
       return snapshot;
@@ -471,14 +988,22 @@ export class DataRepository {
   }
 
   loadSnapshot(): OperationalDataSnapshot {
+    const localTombstone = this.readLocalTombstone() ?? this.sessionDeletionTombstone;
     const primaryRead = safeAdapterGetItem(this.adapter, OPERATIONAL_STORAGE_KEY);
     if (!primaryRead.ok) {
       this.log("warn", "storage_read_unavailable", primaryRead.errorCode);
+      if (localTombstone) {
+        return createEmptySnapshot();
+      }
       return this.recoverSnapshotFromBackup() ?? createEmptySnapshot();
     }
 
     const rawStr = primaryRead.value;
     if (!rawStr) {
+      // Regola G & prevenzione resurrezione legacy: con tombstone presente non rieseguire migrazione dalle chiavi legacy.
+      if (localTombstone) {
+        return createEmptySnapshot();
+      }
       const { snapshot, migrated, fromVersion, backupWriteResult } =
         this.migrationManager.migrate(null, this.adapter, this.validator);
       if (backupWriteResult && !backupWriteResult.ok) {
@@ -493,11 +1018,38 @@ export class DataRepository {
 
     try {
       const parsed = JSON.parse(rawStr);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      if (!isPlainRecord(parsed)) {
         throw new Error("Invalid operational snapshot structure");
       }
+      if (
+        parsed.recordType === "operational_tombstone" ||
+        parsed.id === OPERATIONAL_TOMBSTONE_KEY ||
+        parsed.status === "corrupted" ||
+        (parsed.domain !== undefined && parsed.domain !== "operational") ||
+        (typeof parsed.schemaVersion === "number" && parsed.schemaVersion > CURRENT_SCHEMA_VERSION)
+      ) {
+        throw new Error("Rejected invalid or unsupported operational envelope");
+      }
+      const payloadObj = isPlainRecord(parsed.payload) ? parsed.payload : parsed;
+      if (
+        typeof payloadObj.schemaVersion === "number" &&
+        payloadObj.schemaVersion > CURRENT_SCHEMA_VERSION
+      ) {
+        throw new Error("Rejected unsupported future payload schema");
+      }
+
       const { snapshot, migrated, fromVersion, backupWriteResult } =
         this.migrationManager.migrate(parsed, this.adapter, this.validator);
+
+      if (localTombstone) {
+        const snapRev = extractEnvelopeRevision(parsed, payloadObj);
+        const snapMs = parseTimestampMs(snapshot.updatedAt);
+        if (!doesSnapshotSupersedeTombstone(snapRev, snapMs, localTombstone, true)) {
+          return createEmptySnapshot();
+        }
+      }
+
+      this.lastKnownRevision = Math.max(this.lastKnownRevision, snapshot.revision);
       if (backupWriteResult && !backupWriteResult.ok) {
         this.log("warn", "migration_backup_write_failed", backupWriteResult.errorCode);
       }
@@ -508,7 +1060,41 @@ export class DataRepository {
       return snapshot;
     } catch {
       this.log("warn", "corrupted_storage_detected", "Attempting safe backup recovery");
+      if (localTombstone) {
+        return createEmptySnapshot();
+      }
       return this.recoverSnapshotFromBackup() ?? createEmptySnapshot();
+    }
+  }
+
+  private async mirrorWriteWithPostTombstoneCleanup(
+    serializedEnvelope: string,
+    expectedMutationCounter: number
+  ): Promise<void> {
+    if (!this.idbMirrorEnabled) return;
+    try {
+      const putRes = await this.idbMirror.put(OPERATIONAL_STORAGE_KEY, serializedEnvelope);
+      if (!putRes.ok) {
+        this.log(
+          "warn",
+          "mirror_put_failed",
+          `${putRes.status}:${putRes.errorCode ?? "UNKNOWN"}`
+        );
+        return;
+      }
+      if (this.mutationCounter !== expectedMutationCounter) {
+        return;
+      }
+      const tombDeleteRes = await this.idbMirror.delete(ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY);
+      if (!tombDeleteRes.ok && tombDeleteRes.status !== "unsupported") {
+        this.log(
+          "warn",
+          "mirror_tombstone_delete_failed",
+          `${tombDeleteRes.status}:${tombDeleteRes.errorCode ?? "UNKNOWN"}`
+        );
+      }
+    } catch {
+      this.log("warn", "mirror_put_unexpected_error");
     }
   }
 
@@ -528,31 +1114,33 @@ export class DataRepository {
     }
     this.writeLock = true;
     try {
+      const localTombstone = this.readLocalTombstone();
+      const activeTombstone = selectLatestTombstone(
+        localTombstone,
+        this.sessionDeletionTombstone
+      );
+      const existingLocalRev = this.readRawRevision(OPERATIONAL_STORAGE_KEY);
+      const baseRevision = Math.max(
+        snapshot.revision ?? 0,
+        activeTombstone?.deletedRevision ?? 0,
+        this.lastKnownRevision,
+        existingLocalRev,
+        0
+      );
+
       const nowIso = new Date().toISOString();
       const nextSnapshot: OperationalDataSnapshot = {
         ...snapshot,
         schemaVersion: CURRENT_SCHEMA_VERSION,
         updatedAt: nowIso,
-        revision: (snapshot.revision ?? 0) + 1,
+        revision: baseRevision + 1,
         legacyMigrationCompleted: true,
         plans: dedupeById(snapshot.plans),
         missions: dedupeById(snapshot.missions),
         growthGoals: dedupeById(snapshot.growthGoals),
       };
 
-      const envelope: StorageRecordEnvelope<OperationalDataSnapshot> = {
-        id: OPERATIONAL_STORAGE_KEY,
-        schemaVersion: CURRENT_SCHEMA_VERSION,
-        createdAt: nextSnapshot.updatedAt,
-        updatedAt: nowIso,
-        revision: nextSnapshot.revision,
-        source,
-        status: "active",
-        domain: "operational",
-        payload: nextSnapshot,
-      };
-
-      const serialized = JSON.stringify(envelope);
+      const { serialized } = this.buildEnvelopeForSnapshot(nextSnapshot, source);
       const existingRead = safeAdapterGetItem(this.adapter, OPERATIONAL_STORAGE_KEY);
       if (
         existingRead.ok &&
@@ -591,8 +1179,25 @@ export class DataRepository {
         return snapshot;
       }
 
+      // Solo dopo aver persistito con successo il nuovo snapshot: aggiorna contatore e rimuovi il tombstone locale (best-effort).
+      this.mutationCounter += 1;
+      const postMutationCounter = this.mutationCounter;
+      this.lastKnownRevision = Math.max(this.lastKnownRevision, nextSnapshot.revision);
+      this.sessionDeletionTombstone = null;
+
+      if (localTombstone) {
+        const tombRemove = safeAdapterRemoveItem(this.adapter, OPERATIONAL_TOMBSTONE_KEY);
+        if (!tombRemove.ok) {
+          this.log(
+            "warn",
+            "local_tombstone_remove_failed",
+            `${tombRemove.status}:${tombRemove.errorCode ?? "WRITE_ERROR"}`
+          );
+        }
+      }
+
       if (this.idbMirrorEnabled) {
-        void this.idbMirror.put(OPERATIONAL_STORAGE_KEY, serialized);
+        void this.mirrorWriteWithPostTombstoneCleanup(serialized, postMutationCounter);
       }
       this.log("info", "snapshot_saved", `rev=${nextSnapshot.revision}`);
       return nextSnapshot;
@@ -681,32 +1286,1004 @@ export class DataRepository {
     }
   }
 
+  private buildTombstoneRecord(): {
+    tombstone: OperationalDeletionTombstone;
+    serialized: string;
+  } {
+    const existingTombstone = this.readLocalTombstone() ?? this.sessionDeletionTombstone;
+    const deletedRevision = Math.max(
+      this.readRawRevision(OPERATIONAL_STORAGE_KEY),
+      this.readRawRevision(OPERATIONAL_BACKUP_KEY),
+      existingTombstone?.deletedRevision ?? 0,
+      this.lastKnownRevision,
+      0
+    );
+    const nowIso = new Date().toISOString();
+    const tombstone: OperationalDeletionTombstone = {
+      id: OPERATIONAL_TOMBSTONE_KEY,
+      recordType: "operational_tombstone",
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      domain: "operational",
+      status: "archived",
+      deletedAt: nowIso,
+      deletedRevision,
+      source: "user",
+      scope: "operational_only",
+      reason: "user_delete",
+    };
+    return { tombstone, serialized: JSON.stringify(tombstone) };
+  }
+
+  private executeLocalTombstoneAndDelete(): {
+    ok: boolean;
+    deletedLocal: boolean;
+    tombstonePersistedLocal: boolean;
+    tombstone: OperationalDeletionTombstone;
+    serializedTombstone: string;
+    localWriteResult: StorageWriteResult;
+    errors: string[];
+  } {
+    const errors: string[] = [];
+    const hadPreviousTombstone = this.readLocalTombstone() !== null;
+    const { tombstone, serialized: serializedTombstone } = this.buildTombstoneRecord();
+
+    let tombWriteResult = safeAdapterSetItem(
+      this.adapter,
+      OPERATIONAL_TOMBSTONE_KEY,
+      serializedTombstone
+    );
+    let quotaDeferredTombstone = false;
+
+    if (!tombWriteResult.ok) {
+      if (tombWriteResult.errorCode === "QUOTA_EXCEEDED") {
+        // Se la quota locale è piena, rimuove prima i payload operativi per liberare spazio per il tombstone.
+        quotaDeferredTombstone = true;
+      } else {
+        this.lastWriteResult = tombWriteResult;
+        errors.push(
+          `Impossibile salvare il tombstone locale (${tombWriteResult.errorCode ?? tombWriteResult.status}).`
+        );
+        this.log(
+          "error",
+          "operational_tombstone_write_failed",
+          `${tombWriteResult.status}:${tombWriteResult.errorCode ?? "WRITE_ERROR"}`
+        );
+        return {
+          ok: false,
+          deletedLocal: false,
+          tombstonePersistedLocal: false,
+          tombstone,
+          serializedTombstone,
+          localWriteResult: tombWriteResult,
+          errors,
+        };
+      }
+    }
+
+    const removeResults = [
+      safeAdapterRemoveItem(this.adapter, OPERATIONAL_STORAGE_KEY),
+      safeAdapterRemoveItem(this.adapter, OPERATIONAL_BACKUP_KEY),
+      safeAdapterRemoveItem(this.adapter, PLANS_STORAGE_KEY),
+    ];
+    const failedRemove = removeResults.find((r) => !r.ok);
+    if (failedRemove) {
+      this.lastWriteResult = failedRemove;
+      if (!hadPreviousTombstone && tombWriteResult.ok) {
+        safeAdapterRemoveItem(this.adapter, OPERATIONAL_TOMBSTONE_KEY);
+      }
+      errors.push(
+        `Impossibile rimuovere i dati operativi locali (${failedRemove.errorCode ?? failedRemove.status}).`
+      );
+      this.log(
+        "error",
+        "operational_data_delete_failed",
+        `${failedRemove.status}:${failedRemove.errorCode ?? "WRITE_ERROR"}`
+      );
+      return {
+        ok: false,
+        deletedLocal: false,
+        tombstonePersistedLocal: false,
+        tombstone,
+        serializedTombstone,
+        localWriteResult: failedRemove,
+        errors,
+      };
+    }
+
+    if (quotaDeferredTombstone) {
+      tombWriteResult = safeAdapterSetItem(
+        this.adapter,
+        OPERATIONAL_TOMBSTONE_KEY,
+        serializedTombstone
+      );
+      if (!tombWriteResult.ok) {
+        errors.push(
+          `Dati locali eliminati, ma scrittura tombstone locale fallita (${tombWriteResult.errorCode ?? tombWriteResult.status}).`
+        );
+        this.log(
+          "warn",
+          "operational_tombstone_post_delete_write_failed",
+          `${tombWriteResult.status}:${tombWriteResult.errorCode ?? "WRITE_ERROR"}`
+        );
+      }
+    }
+
+    this.mutationCounter += 1;
+    this.lastKnownRevision = Math.max(this.lastKnownRevision, tombstone.deletedRevision);
+    this.sessionDeletionTombstone = tombstone;
+    this.lastWriteResult = tombWriteResult.ok
+      ? { ok: true, status: "succeeded" }
+      : tombWriteResult;
+
+    return {
+      ok: tombWriteResult.ok,
+      deletedLocal: true,
+      tombstonePersistedLocal: tombWriteResult.ok,
+      tombstone,
+      serializedTombstone,
+      localWriteResult: this.lastWriteResult,
+      errors,
+    };
+  }
+
+  private async executeMirrorTombstoneAndDelete(
+    serializedTombstone: string,
+    expectedMutationCounter: number
+  ): Promise<{
+    tombstoneRes: IndexedDbMirrorWriteResult | null;
+    deleteRes: IndexedDbMirrorWriteResult | null;
+    tombstonePersistedMirror: boolean;
+    deletedMirror: boolean;
+    errors: string[];
+  }> {
+    const errors: string[] = [];
+    if (!this.idbMirrorEnabled) {
+      return {
+        tombstoneRes: null,
+        deleteRes: null,
+        tombstonePersistedMirror: false,
+        deletedMirror: false,
+        errors,
+      };
+    }
+
+    try {
+      // 1. Scrive prima il tombstone IndexedDB nella coda FIFO condivisa.
+      const tombstoneRes = await this.idbMirror.put(
+        ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY,
+        serializedTombstone
+      );
+      if (tombstoneRes.status === "unsupported") {
+        return {
+          tombstoneRes,
+          deleteRes: null,
+          tombstonePersistedMirror: false,
+          deletedMirror: false,
+          errors,
+        };
+      }
+      if (!tombstoneRes.ok) {
+        errors.push(
+          `Scrittura tombstone IndexedDB fallita (${tombstoneRes.errorCode ?? tombstoneRes.status}).`
+        );
+        this.log(
+          "warn",
+          "mirror_tombstone_write_failed",
+          `${tombstoneRes.status}:${tombstoneRes.errorCode ?? "UNKNOWN"}`
+        );
+        return {
+          tombstoneRes,
+          deleteRes: null,
+          tombstonePersistedMirror: false,
+          deletedMirror: false,
+          errors,
+        };
+      }
+
+      // 2. Rimuove il record operativo IndexedDB SOLO dopo aver stabilito la protezione del tombstone
+      //    e solo se nessuna nuova mutazione utente è sopraggiunta nel frattempo.
+      if (this.mutationCounter !== expectedMutationCounter) {
+        return {
+          tombstoneRes,
+          deleteRes: null,
+          tombstonePersistedMirror: true,
+          deletedMirror: false,
+          errors,
+        };
+      }
+
+      const deleteRes = await this.idbMirror.delete(OPERATIONAL_STORAGE_KEY);
+      if (!deleteRes.ok) {
+        errors.push(
+          `Rimozione dato operativo IndexedDB fallita (${deleteRes.errorCode ?? deleteRes.status}).`
+        );
+        this.log(
+          "warn",
+          "mirror_delete_failed",
+          `${deleteRes.status}:${deleteRes.errorCode ?? "UNKNOWN"}`
+        );
+        return {
+          tombstoneRes,
+          deleteRes,
+          tombstonePersistedMirror: true,
+          deletedMirror: false,
+          errors,
+        };
+      }
+
+      return {
+        tombstoneRes,
+        deleteRes,
+        tombstonePersistedMirror: true,
+        deletedMirror: true,
+        errors,
+      };
+    } catch {
+      errors.push("Errore inatteso durante cancellazione su mirror IndexedDB.");
+      this.log("warn", "mirror_delete_unexpected_error");
+      return {
+        tombstoneRes: null,
+        deleteRes: null,
+        tombstonePersistedMirror: false,
+        deletedMirror: false,
+        errors,
+      };
+    }
+  }
+
   deleteOperationalData(confirmed: boolean): boolean {
     if (!confirmed) {
       this.log("warn", "delete_blocked_missing_confirmation");
       return false;
     }
-    const results = [
-      safeAdapterRemoveItem(this.adapter, OPERATIONAL_STORAGE_KEY),
-      safeAdapterRemoveItem(this.adapter, OPERATIONAL_BACKUP_KEY),
-      safeAdapterRemoveItem(this.adapter, PLANS_STORAGE_KEY),
-    ];
-    const failed = results.find((r) => !r.ok);
-    if (failed) {
-      this.lastWriteResult = failed;
-      this.log(
-        "error",
-        "operational_data_delete_failed",
-        `${failed.status}:${failed.errorCode ?? "WRITE_ERROR"}`
-      );
+    const localPhase = this.executeLocalTombstoneAndDelete();
+    if (!localPhase.deletedLocal) {
       return false;
     }
-    this.lastWriteResult = { ok: true, status: "succeeded" };
     if (this.idbMirrorEnabled) {
-      void this.idbMirror.delete(OPERATIONAL_STORAGE_KEY);
+      const expectedCounter = this.mutationCounter;
+      void this.executeMirrorTombstoneAndDelete(
+        localPhase.serializedTombstone,
+        expectedCounter
+      );
     }
     this.log("info", "operational_data_deleted");
     return true;
+  }
+
+  async deleteOperationalDataAsync(confirmed = true): Promise<OperationalDeletionResult> {
+    if (!confirmed) {
+      this.log("warn", "delete_blocked_missing_confirmation");
+      return {
+        ok: false,
+        deletedLocal: false,
+        deletedMirror: false,
+        tombstonePersistedLocal: false,
+        tombstonePersistedMirror: false,
+        status: "blocked",
+        errors: ["Conferma esplicita richiesta per eliminare i dati operativi."],
+        message: "Cancellazione bloccata: conferma esplicita mancante.",
+      };
+    }
+
+    const localPhase = this.executeLocalTombstoneAndDelete();
+    if (!localPhase.deletedLocal) {
+      return {
+        ok: false,
+        deletedLocal: false,
+        deletedMirror: false,
+        tombstonePersistedLocal: false,
+        tombstonePersistedMirror: false,
+        status: "failed",
+        tombstone: localPhase.tombstone,
+        localWriteResult: localPhase.localWriteResult,
+        errors: localPhase.errors,
+        message: "Cancellazione dei dati operativi locali non riuscita.",
+      };
+    }
+
+    const expectedCounter = this.mutationCounter;
+    const mirrorPhase = await this.executeMirrorTombstoneAndDelete(
+      localPhase.serializedTombstone,
+      expectedCounter
+    );
+
+    const allErrors = [...localPhase.errors, ...mirrorPhase.errors];
+    const mirrorUsedAndFailed =
+      this.idbMirrorEnabled &&
+      mirrorPhase.tombstoneRes?.status !== "unsupported" &&
+      (!mirrorPhase.tombstonePersistedMirror || !mirrorPhase.deletedMirror);
+
+    const completed = localPhase.tombstonePersistedLocal && !mirrorUsedAndFailed && allErrors.length === 0;
+    const status: OperationalDeletionResult["status"] = completed
+      ? "completed"
+      : "partial_failure";
+
+    if (completed) {
+      this.log("info", "operational_data_deleted_async");
+    } else {
+      this.log("warn", "operational_data_delete_partial_failure", allErrors.join("; "));
+    }
+
+    return {
+      ok: completed,
+      deletedLocal: true,
+      deletedMirror: mirrorPhase.deletedMirror,
+      tombstonePersistedLocal: localPhase.tombstonePersistedLocal,
+      tombstonePersistedMirror: mirrorPhase.tombstonePersistedMirror,
+      status,
+      tombstone: localPhase.tombstone,
+      localWriteResult: localPhase.localWriteResult,
+      mirrorTombstoneResult: mirrorPhase.tombstoneRes,
+      mirrorDeleteResult: mirrorPhase.deleteRes,
+      errors: allErrors,
+      message: completed
+        ? "Dati operativi eliminati con protezione tombstone completata."
+        : "Dati locali eliminati con protezione tombstone parziale o mirror non completamente aggiornato.",
+    };
+  }
+
+  private hasConcurrentLocalChange(
+    baselineCounter: number,
+    baselinePrimaryRead: { ok: boolean; value: string | null },
+    baselineTombstoneRead: { ok: boolean; value: string | null }
+  ): boolean {
+    if (this.mutationCounter !== baselineCounter) {
+      return true;
+    }
+    const postPrimaryRead = safeAdapterGetItem(this.adapter, OPERATIONAL_STORAGE_KEY);
+    const postTombstoneRead = safeAdapterGetItem(this.adapter, OPERATIONAL_TOMBSTONE_KEY);
+    return (
+      postPrimaryRead.ok !== baselinePrimaryRead.ok ||
+      postPrimaryRead.value !== baselinePrimaryRead.value ||
+      postTombstoneRead.ok !== baselineTombstoneRead.ok ||
+      postTombstoneRead.value !== baselineTombstoneRead.value
+    );
+  }
+
+  async recoverFromMirrorAsync(): Promise<MirrorRecoveryResult> {
+    try {
+      const baselineCounter = this.mutationCounter;
+      const baselinePrimaryRead = safeAdapterGetItem(this.adapter, OPERATIONAL_STORAGE_KEY);
+      const baselineBackupRead = safeAdapterGetItem(this.adapter, OPERATIONAL_BACKUP_KEY);
+      const baselineTombstoneRead = safeAdapterGetItem(this.adapter, OPERATIONAL_TOMBSTONE_KEY);
+
+      const localPrimary = baselinePrimaryRead.ok
+        ? this.parseCandidateRaw(baselinePrimaryRead.value, false)
+        : ({
+            state: "missing",
+            revision: 0,
+            updatedAt: "",
+            updatedAtMs: Number.NaN,
+          } satisfies ParsedSnapshotCandidate);
+      const localBackup = baselineBackupRead.ok
+        ? this.parseCandidateRaw(baselineBackupRead.value, false)
+        : ({
+            state: "missing",
+            revision: 0,
+            updatedAt: "",
+            updatedAtMs: Number.NaN,
+          } satisfies ParsedSnapshotCandidate);
+      const localTombstoneParsed = baselineTombstoneRead.ok
+        ? this.parseTombstoneRaw(baselineTombstoneRead.value)
+        : ({ state: "missing" } satisfies ParsedTombstoneCandidate);
+      const localTombstone =
+        localTombstoneParsed.state === "valid" ? localTombstoneParsed.tombstone ?? null : null;
+
+      if (!this.idbMirrorEnabled || !this.idbMirror.isSupported()) {
+        const disabledResult: IndexedDbMirrorReadResult = {
+          ok: false,
+          operation: "get",
+          key: ALLOWED_OPERATIONAL_IDB_KEY,
+          status: "unsupported",
+          found: false,
+          value: null,
+          errorCode: "UNSUPPORTED",
+          message: "IndexedDB non disponibile o disabilitato.",
+        };
+
+        const activeLocalTombstone = selectLatestTombstone(
+          localTombstone,
+          this.sessionDeletionTombstone
+        );
+        if (
+          activeLocalTombstone &&
+          (localPrimary.state !== "valid" ||
+            !doesSnapshotSupersedeTombstone(
+              localPrimary.revision,
+              localPrimary.updatedAtMs,
+              activeLocalTombstone,
+              true
+            ))
+        ) {
+          return {
+            ok: true,
+            applied: false,
+            status: "blocked_by_tombstone",
+            recordKind: "deletion_tombstone",
+            sourceWinner: "tombstone",
+            tombstone: activeLocalTombstone,
+            snapshot: createEmptySnapshot(),
+            mirrorResult: disabledResult,
+            message: "Recovery bloccato dal tombstone operativo locale.",
+          };
+        }
+
+        if (localPrimary.state === "corrupted" && localBackup.state === "valid" && localBackup.snapshot) {
+          const writeRes = this.applyRecoveredSnapshotLocally(localBackup.snapshot, "engine");
+          if (!writeRes.ok) {
+            return {
+              ok: false,
+              applied: false,
+              status: "storage_write_failed",
+              sourceWinner: "backup",
+              snapshot: localBackup.snapshot,
+              mirrorResult: disabledResult,
+              localWriteResult: writeRes,
+              message: "Impossibile ripristinare il backup nello storage locale.",
+            };
+          }
+          this.mutationCounter += 1;
+          this.lastKnownRevision = Math.max(this.lastKnownRevision, localBackup.snapshot.revision);
+          return {
+            ok: true,
+            applied: true,
+            status: "recovered_from_backup",
+            recordKind: "active_snapshot",
+            sourceWinner: "backup",
+            snapshot: localBackup.snapshot,
+            mirrorResult: disabledResult,
+            localWriteResult: writeRes,
+            message: "Dati operativi ripristinati dal backup locale.",
+          };
+        }
+
+        return {
+          ok: false,
+          applied: false,
+          status: "mirror_unavailable",
+          sourceWinner: localPrimary.state === "valid" ? "local" : "none",
+          snapshot:
+            localPrimary.state === "valid" && localPrimary.snapshot
+              ? localPrimary.snapshot
+              : createEmptySnapshot(),
+          mirrorResult: disabledResult,
+          message: "Mirror IndexedDB non disponibile o disabilitato.",
+        };
+      }
+
+      // Letture asincrone su IndexedDB senza trattenere writeLock per non bloccare le API sincrone.
+      const mirrorTombstoneRead = await this.idbMirror.get(ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY);
+      const mirrorDataRead = await this.idbMirror.get(ALLOWED_OPERATIONAL_IDB_KEY);
+
+      // Rilettura post-await & protezione race condition.
+      if (
+        this.hasConcurrentLocalChange(
+          baselineCounter,
+          baselinePrimaryRead,
+          baselineTombstoneRead
+        )
+      ) {
+        this.log("warn", "recovery_aborted_concurrent_mutation");
+        return {
+          ok: false,
+          applied: false,
+          status: "concurrent_mutation_conflict",
+          sourceWinner: "local",
+          snapshot: this.loadSnapshot(),
+          mirrorResult: mirrorDataRead,
+          concurrentMutationDetected: true,
+          message:
+            "Mutazione locale concorrente rilevata durante il recovery asincrono; risultato del mirror scartato.",
+        };
+      }
+
+      const mirrorTombstoneParsed =
+        mirrorTombstoneRead.status === "succeeded" && mirrorTombstoneRead.found
+          ? this.parseTombstoneRaw(mirrorTombstoneRead.value)
+          : ({ state: "missing" } satisfies ParsedTombstoneCandidate);
+      const mirrorTombstone =
+        mirrorTombstoneParsed.state === "valid" ? mirrorTombstoneParsed.tombstone ?? null : null;
+
+      const mirrorUnavailable =
+        mirrorDataRead.status === "unsupported" || mirrorDataRead.status === "failed";
+      const mirrorRejectedOrCorrupted =
+        mirrorDataRead.status === "rejected" ||
+        (mirrorDataRead.status === "succeeded" &&
+          mirrorDataRead.found &&
+          this.parseCandidateRaw(mirrorDataRead.value, true).state === "corrupted");
+
+      const mirrorData: ParsedSnapshotCandidate =
+        mirrorDataRead.status === "succeeded" && mirrorDataRead.found
+          ? this.parseCandidateRaw(mirrorDataRead.value, true)
+          : ({
+              state: mirrorDataRead.status === "rejected" ? "corrupted" : "missing",
+              revision: 0,
+              updatedAt: "",
+              updatedAtMs: Number.NaN,
+              validationErrorCode: mirrorDataRead.validationErrorCode,
+              reason: mirrorDataRead.message,
+            } satisfies ParsedSnapshotCandidate);
+
+      const effectiveTombstone = selectLatestTombstone(
+        localTombstone,
+        this.sessionDeletionTombstone,
+        mirrorTombstone
+      );
+
+      // Regola G: gestione tombstone e superamento controllato su nuova scrittura utente.
+      if (effectiveTombstone) {
+        const hasLocalTombstone = localTombstone !== null || this.sessionDeletionTombstone !== null;
+        const localSupersedes =
+          localPrimary.state === "valid" &&
+          doesSnapshotSupersedeTombstone(
+            localPrimary.revision,
+            localPrimary.updatedAtMs,
+            effectiveTombstone,
+            hasLocalTombstone
+          );
+        const mirrorSupersedes =
+          mirrorData.state === "valid" &&
+          doesSnapshotSupersedeTombstone(
+            mirrorData.revision,
+            mirrorData.updatedAtMs,
+            effectiveTombstone,
+            true
+          );
+
+        if (localSupersedes && (!mirrorSupersedes || this.chooseNewerSnapshotCandidate(localPrimary, mirrorData).winner !== "secondary")) {
+          return {
+            ok: true,
+            applied: false,
+            status: "kept_local",
+            recordKind: "active_snapshot",
+            sourceWinner: "local",
+            snapshot: localPrimary.snapshot,
+            tombstone: effectiveTombstone,
+            mirrorResult: mirrorDataRead,
+            message: "Nuovo snapshot locale riconosciuto come successivo al tombstone.",
+          };
+        }
+
+        if (mirrorSupersedes) {
+          const writeRes = this.applyRecoveredSnapshotLocally(mirrorData.snapshot!, "engine");
+          if (!writeRes.ok) {
+            return {
+              ok: false,
+              applied: false,
+              status: "storage_write_failed",
+              recordKind: "active_snapshot",
+              sourceWinner: "mirror",
+              snapshot: mirrorData.snapshot,
+              tombstone: effectiveTombstone,
+              mirrorResult: mirrorDataRead,
+              localWriteResult: writeRes,
+              message: "Impossibile applicare lo snapshot recuperato nello storage locale.",
+            };
+          }
+          this.mutationCounter += 1;
+          this.lastKnownRevision = Math.max(this.lastKnownRevision, mirrorData.snapshot!.revision);
+          return {
+            ok: true,
+            applied: true,
+            status: "recovered_from_mirror",
+            recordKind: "active_snapshot",
+            sourceWinner: "mirror",
+            snapshot: mirrorData.snapshot,
+            tombstone: effectiveTombstone,
+            mirrorResult: mirrorDataRead,
+            localWriteResult: writeRes,
+            message: "Snapshot successivo al tombstone ripristinato dal mirror IndexedDB.",
+          };
+        }
+
+        // Tombstone prevale: nessuna resurrezione da mirror o da backup.
+        if (!localTombstone && baselinePrimaryRead.ok && this.adapter.isAvailable()) {
+          safeAdapterSetItem(
+            this.adapter,
+            OPERATIONAL_TOMBSTONE_KEY,
+            JSON.stringify(effectiveTombstone)
+          );
+        }
+        return {
+          ok: true,
+          applied: false,
+          status: "blocked_by_tombstone",
+          recordKind: "deletion_tombstone",
+          sourceWinner: "tombstone",
+          tombstone: effectiveTombstone,
+          snapshot: createEmptySnapshot(),
+          mirrorResult: mirrorDataRead,
+          message: "Tombstone attivo: ripristino di dati operativi precedenti bloccato.",
+        };
+      }
+
+      // Regola D: IndexedDB corrotto, non valido o schema futuro.
+      if (mirrorRejectedOrCorrupted || mirrorData.state === "corrupted") {
+        const validationCode =
+          mirrorData.validationErrorCode ?? mirrorDataRead.validationErrorCode ?? "INVALID_ENVELOPE";
+        this.log("warn", "recovery_mirror_rejected", `${validationCode}`);
+
+        if (localPrimary.state === "valid" && localPrimary.snapshot) {
+          return {
+            ok: false,
+            applied: false,
+            status: "validation_error",
+            recordKind: "active_snapshot",
+            sourceWinner: "local",
+            snapshot: localPrimary.snapshot,
+            mirrorResult: mirrorDataRead,
+            validationErrorCode: validationCode,
+            message:
+              mirrorData.reason ??
+              mirrorDataRead.message ??
+              "Contenuto IndexedDB rifiutato; conservato lo snapshot locale valido.",
+          };
+        }
+
+        if (localPrimary.state === "corrupted" && localBackup.state === "valid" && localBackup.snapshot) {
+          const backupWrite = this.applyRecoveredSnapshotLocally(localBackup.snapshot, "engine");
+          if (!backupWrite.ok) {
+            return {
+              ok: false,
+              applied: false,
+              status: "storage_write_failed",
+              sourceWinner: "backup",
+              snapshot: localBackup.snapshot,
+              mirrorResult: mirrorDataRead,
+              localWriteResult: backupWrite,
+              validationErrorCode: validationCode,
+              message: "Mirror corrotto e scrittura del backup locale fallita.",
+            };
+          }
+          this.mutationCounter += 1;
+          this.lastKnownRevision = Math.max(this.lastKnownRevision, localBackup.snapshot.revision);
+          return {
+            ok: true,
+            applied: true,
+            status: "recovered_from_backup",
+            recordKind: "active_snapshot",
+            sourceWinner: "backup",
+            snapshot: localBackup.snapshot,
+            mirrorResult: mirrorDataRead,
+            localWriteResult: backupWrite,
+            validationErrorCode: validationCode,
+            message: "Mirror non valido; ripristinato il backup locale integro.",
+          };
+        }
+
+        // Regola F: entrambe le copie corrotte -> stato sicuro vuoto e errore strutturato.
+        return {
+          ok: false,
+          applied: false,
+          status: "validation_error",
+          recordKind: null,
+          sourceWinner: "none",
+          snapshot: createEmptySnapshot(),
+          mirrorResult: mirrorDataRead,
+          validationErrorCode: validationCode,
+          message:
+            mirrorData.reason ??
+            mirrorDataRead.message ??
+            "Contenuto mirror e locale non validi o corrotti.",
+        };
+      }
+
+      // Mirror indisponibile a runtime (es. SecurityError / BLOCKED_TIMEOUT / AbortError).
+      if (mirrorUnavailable) {
+        if (localPrimary.state === "corrupted" && localBackup.state === "valid" && localBackup.snapshot) {
+          const writeRes = this.applyRecoveredSnapshotLocally(localBackup.snapshot, "engine");
+          if (!writeRes.ok) {
+            return {
+              ok: false,
+              applied: false,
+              status: "storage_write_failed",
+              sourceWinner: "backup",
+              snapshot: localBackup.snapshot,
+              mirrorResult: mirrorDataRead,
+              localWriteResult: writeRes,
+              message: "Mirror non disponibile e scrittura del backup locale fallita.",
+            };
+          }
+          this.mutationCounter += 1;
+          this.lastKnownRevision = Math.max(this.lastKnownRevision, localBackup.snapshot.revision);
+          return {
+            ok: true,
+            applied: true,
+            status: "recovered_from_backup",
+            recordKind: "active_snapshot",
+            sourceWinner: "backup",
+            snapshot: localBackup.snapshot,
+            mirrorResult: mirrorDataRead,
+            localWriteResult: writeRes,
+            message: "Mirror non disponibile; ripristinato il backup locale valido.",
+          };
+        }
+
+        return {
+          ok: false,
+          applied: false,
+          status: "mirror_unavailable",
+          sourceWinner: localPrimary.state === "valid" ? "local" : "none",
+          snapshot:
+            localPrimary.state === "valid" && localPrimary.snapshot
+              ? localPrimary.snapshot
+              : createEmptySnapshot(),
+          mirrorResult: mirrorDataRead,
+          message: mirrorDataRead.message ?? "Mirror IndexedDB non disponibile.",
+        };
+      }
+
+      // Regola C: LocalStorage primario corrotto -> confronto backup vs mirror.
+      if (localPrimary.state === "corrupted") {
+        const decision = this.chooseNewerSnapshotCandidate(localBackup, mirrorData);
+        if (localBackup.state === "valid" && mirrorData.state !== "valid") {
+          const writeRes = this.applyRecoveredSnapshotLocally(localBackup.snapshot!, "engine");
+          if (!writeRes.ok) {
+            return {
+              ok: false,
+              applied: false,
+              status: "storage_write_failed",
+              sourceWinner: "backup",
+              snapshot: localBackup.snapshot,
+              mirrorResult: mirrorDataRead,
+              localWriteResult: writeRes,
+              message: "Impossibile scrivere il backup recuperato nello storage locale.",
+            };
+          }
+          this.mutationCounter += 1;
+          this.lastKnownRevision = Math.max(this.lastKnownRevision, localBackup.snapshot!.revision);
+          return {
+            ok: true,
+            applied: true,
+            status: "recovered_from_backup",
+            recordKind: "active_snapshot",
+            sourceWinner: "backup",
+            snapshot: localBackup.snapshot,
+            mirrorResult: mirrorDataRead,
+            localWriteResult: writeRes,
+            message: "Storage primario corrotto; ripristinato dal backup locale.",
+          };
+        }
+
+        if (mirrorData.state === "valid" && (localBackup.state !== "valid" || decision.winner === "secondary")) {
+          const writeRes = this.applyRecoveredSnapshotLocally(mirrorData.snapshot!, "engine");
+          if (!writeRes.ok) {
+            return {
+              ok: false,
+              applied: false,
+              status: "storage_write_failed",
+              sourceWinner: "mirror",
+              snapshot: mirrorData.snapshot,
+              mirrorResult: mirrorDataRead,
+              localWriteResult: writeRes,
+              message: "Impossibile applicare il ripristino da IndexedDB nello storage locale.",
+            };
+          }
+          this.mutationCounter += 1;
+          this.lastKnownRevision = Math.max(this.lastKnownRevision, mirrorData.snapshot!.revision);
+          return {
+            ok: true,
+            applied: true,
+            status: "recovered_from_mirror",
+            recordKind: "active_snapshot",
+            sourceWinner: "mirror",
+            snapshot: mirrorData.snapshot,
+            mirrorResult: mirrorDataRead,
+            localWriteResult: writeRes,
+            message: "Storage primario corrotto; ripristinato da IndexedDB.",
+          };
+        }
+
+        if (localBackup.state === "valid") {
+          const writeRes = this.applyRecoveredSnapshotLocally(localBackup.snapshot!, "engine");
+          if (!writeRes.ok) {
+            return {
+              ok: false,
+              applied: false,
+              status: "storage_write_failed",
+              sourceWinner: "backup",
+              snapshot: localBackup.snapshot,
+              mirrorResult: mirrorDataRead,
+              localWriteResult: writeRes,
+              message: "Impossibile scrivere il backup locale nello storage primario.",
+            };
+          }
+          this.mutationCounter += 1;
+          this.lastKnownRevision = Math.max(this.lastKnownRevision, localBackup.snapshot!.revision);
+          return {
+            ok: true,
+            applied: true,
+            status: "recovered_from_backup",
+            recordKind: "active_snapshot",
+            sourceWinner: "backup",
+            snapshot: localBackup.snapshot,
+            mirrorResult: mirrorDataRead,
+            localWriteResult: writeRes,
+            message: "Storage primario corrotto; ripristinato dal backup locale più recente.",
+          };
+        }
+
+        return {
+          ok: false,
+          applied: false,
+          status: "validation_error",
+          recordKind: null,
+          sourceWinner: "none",
+          snapshot: createEmptySnapshot(),
+          mirrorResult: mirrorDataRead,
+          validationErrorCode: localPrimary.validationErrorCode ?? "INVALID_ENVELOPE",
+          message: "Storage primario corrotto e nessuna copia di backup o mirror valida.",
+        };
+      }
+
+      // Regola B & E: LocalStorage primario assente.
+      if (localPrimary.state === "missing") {
+        if (mirrorData.state === "valid" && mirrorData.snapshot) {
+          const chosen =
+            localBackup.state === "valid"
+              ? this.chooseNewerSnapshotCandidate(localBackup, mirrorData)
+              : { winner: "secondary" as const, candidate: mirrorData };
+
+          const targetSnap = chosen.candidate.snapshot!;
+          const writeRes = this.applyRecoveredSnapshotLocally(targetSnap, "engine");
+          if (!writeRes.ok) {
+            return {
+              ok: false,
+              applied: false,
+              status: "storage_write_failed",
+              recordKind: "active_snapshot",
+              sourceWinner: chosen.winner === "primary" ? "backup" : "mirror",
+              snapshot: targetSnap,
+              mirrorResult: mirrorDataRead,
+              localWriteResult: writeRes,
+              message: "Impossibile scrivere i dati recuperati nello storage locale.",
+            };
+          }
+          this.mutationCounter += 1;
+          this.lastKnownRevision = Math.max(this.lastKnownRevision, targetSnap.revision);
+          return {
+            ok: true,
+            applied: true,
+            status: chosen.winner === "primary" ? "recovered_from_backup" : "recovered_from_mirror",
+            recordKind: "active_snapshot",
+            sourceWinner: chosen.winner === "primary" ? "backup" : "mirror",
+            snapshot: targetSnap,
+            mirrorResult: mirrorDataRead,
+            localWriteResult: writeRes,
+            message:
+              chosen.winner === "primary"
+                ? "Dati operativi ripristinati dal backup locale."
+                : "Dati operativi recuperati dal mirror IndexedDB.",
+          };
+        }
+
+        if (localBackup.state === "valid" && localBackup.snapshot) {
+          const writeRes = this.applyRecoveredSnapshotLocally(localBackup.snapshot, "engine");
+          if (!writeRes.ok) {
+            return {
+              ok: false,
+              applied: false,
+              status: "storage_write_failed",
+              sourceWinner: "backup",
+              snapshot: localBackup.snapshot,
+              mirrorResult: mirrorDataRead,
+              localWriteResult: writeRes,
+              message: "Impossibile ripristinare il backup nello storage locale.",
+            };
+          }
+          this.mutationCounter += 1;
+          this.lastKnownRevision = Math.max(this.lastKnownRevision, localBackup.snapshot.revision);
+          return {
+            ok: true,
+            applied: true,
+            status: "recovered_from_backup",
+            recordKind: "active_snapshot",
+            sourceWinner: "backup",
+            snapshot: localBackup.snapshot,
+            mirrorResult: mirrorDataRead,
+            localWriteResult: writeRes,
+            message: "Dati operativi ripristinati dal backup locale.",
+          };
+        }
+
+        // Regola E: entrambe le copie assenti.
+        return {
+          ok: true,
+          applied: false,
+          status: "no_action_needed",
+          recordKind: null,
+          sourceWinner: "none",
+          snapshot: createEmptySnapshot(),
+          mirrorResult: mirrorDataRead,
+          message: "Nessun dato operativo presente in locale o in IndexedDB.",
+        };
+      }
+
+      // Regola A: LocalStorage primario valido.
+      if (mirrorData.state !== "valid" || !mirrorData.snapshot) {
+        return {
+          ok: true,
+          applied: false,
+          status: "kept_local",
+          recordKind: "active_snapshot",
+          sourceWinner: "local",
+          snapshot: localPrimary.snapshot,
+          mirrorResult: mirrorDataRead,
+          message: "Snapshot locale valido mantenuto; mirror IndexedDB assente.",
+        };
+      }
+
+      const reconciliation = this.chooseNewerSnapshotCandidate(localPrimary, mirrorData);
+      if (reconciliation.winner === "equal") {
+        return {
+          ok: true,
+          applied: false,
+          status: "already_in_sync",
+          recordKind: "active_snapshot",
+          sourceWinner: "local",
+          snapshot: localPrimary.snapshot,
+          mirrorResult: mirrorDataRead,
+          message: "Snapshot locale e mirror IndexedDB già allineati.",
+        };
+      }
+
+      if (reconciliation.winner === "primary") {
+        return {
+          ok: true,
+          applied: false,
+          status: "kept_local",
+          recordKind: "active_snapshot",
+          sourceWinner: "local",
+          snapshot: localPrimary.snapshot,
+          mirrorResult: mirrorDataRead,
+          message: "Mantenuto lo snapshot locale più recente.",
+        };
+      }
+
+      // Mirror più recente e coerente -> applica in locale.
+      const writeRes = this.applyRecoveredSnapshotLocally(mirrorData.snapshot, "engine");
+      if (!writeRes.ok) {
+        return {
+          ok: false,
+          applied: false,
+          status: "storage_write_failed",
+          recordKind: "active_snapshot",
+          sourceWinner: "mirror",
+          snapshot: mirrorData.snapshot,
+          mirrorResult: mirrorDataRead,
+          localWriteResult: writeRes,
+          message: "Impossibile aggiornare lo storage locale con lo snapshot più recente del mirror.",
+        };
+      }
+      this.mutationCounter += 1;
+      this.lastKnownRevision = Math.max(this.lastKnownRevision, mirrorData.snapshot.revision);
+      return {
+        ok: true,
+        applied: true,
+        status: "recovered_from_mirror",
+        recordKind: "active_snapshot",
+        sourceWinner: "mirror",
+        snapshot: mirrorData.snapshot,
+        mirrorResult: mirrorDataRead,
+        localWriteResult: writeRes,
+        message: "Storage locale aggiornato dallo snapshot più recente in IndexedDB.",
+      };
+    } catch (unexpected) {
+      this.log("error", "recovery_unexpected_error");
+      return {
+        ok: false,
+        applied: false,
+        status: "validation_error",
+        recordKind: null,
+        sourceWinner: "none",
+        snapshot: createEmptySnapshot(),
+        message:
+          unexpected instanceof Error
+            ? unexpected.message
+            : "Errore imprevisto durante il recovery asincrono.",
+      };
+    }
   }
 }
 

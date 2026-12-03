@@ -240,3 +240,24 @@ export interface DataRepositoryOptions {
   isolated?: boolean;
 }
 
+export type OperationalDeletionStatus =
+  | "completed"
+  | "partial_failure"
+  | "blocked"
+  | "failed";
+
+export interface OperationalDeletionResult {
+  ok: boolean;
+  deletedLocal: boolean;
+  deletedMirror: boolean;
+  tombstonePersistedLocal: boolean;
+  tombstonePersistedMirror: boolean;
+  status: OperationalDeletionStatus;
+  tombstone?: OperationalDeletionTombstone | null;
+  localWriteResult?: StorageWriteResult | null;
+  mirrorTombstoneResult?: IndexedDbMirrorWriteResult | null;
+  mirrorDeleteResult?: IndexedDbMirrorWriteResult | null;
+  errors: string[];
+  message?: string;
+}
+
