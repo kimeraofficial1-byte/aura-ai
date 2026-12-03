@@ -233,6 +233,26 @@ export interface LocalTombstoneState {
   reason?: string;
 }
 
+export type DeletionGuardStatus =
+  | "inactive"
+  | "active_persisted_guard"
+  | "active_runtime_guard"
+  | "corrupted_guard"
+  | "unavailable_guard";
+
+export interface OperationalDeletionGuardRecord {
+  id: string;
+  recordType: "operational_deletion_guard";
+  schemaVersion: number;
+  domain: "operational";
+  status: "archived";
+  deletedAt: string;
+  deletedRevision: number;
+  partialDeletion: boolean;
+  legacyMigrationBlocked: true;
+  reason: "tombstone_persist_failed" | "partial_deletion";
+}
+
 export interface MirrorRecoveryResult {
   ok: boolean;
   applied: boolean;
@@ -242,6 +262,8 @@ export interface MirrorRecoveryResult {
   snapshot?: OperationalDataSnapshot;
   tombstone?: OperationalDeletionTombstone | null;
   localTombstoneStatus?: LocalTombstoneStatus;
+  deletionGuardStatus?: DeletionGuardStatus;
+  legacyMigrationBlocked?: boolean;
   mirrorResult?: IndexedDbMirrorOperationResult | null;
   localWriteResult?: StorageWriteResult | null;
   validationErrorCode?: RecoveryValidationErrorCode;
@@ -268,6 +290,8 @@ export interface OperationalDeletionResult {
   tombstonePersistedLocal: boolean;
   tombstonePersistedMirror: boolean;
   localProtectionPersisted?: boolean;
+  deletionGuardActive?: boolean;
+  deletionGuardPersistedLocal?: boolean;
   status: OperationalDeletionStatus;
   tombstone?: OperationalDeletionTombstone | null;
   localWriteResult?: StorageWriteResult | null;
