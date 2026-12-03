@@ -257,6 +257,31 @@ export type MirrorTombstoneStatus =
   | "unavailable"
   | "failed";
 
+export type BootProtectionGateStatus =
+  | "safe_to_load"
+  | "blocked_by_tombstone"
+  | "blocked_by_guard"
+  | "protection_unknown"
+  | "protection_unavailable"
+  | "protection_corrupted"
+  | "legacy_migration_pending";
+
+export interface BootProtectionGateReport {
+  status: BootProtectionGateStatus;
+  safeToLoad: boolean;
+  legacyMigrationAllowed: boolean;
+  backupRecoveryAllowed: boolean;
+  legacyMigrationPending: boolean;
+  indexedDbVerificationRequired: boolean;
+  indexedDbVerified: boolean;
+  blocked: boolean;
+  protectionLevel: DeletionProtectionLevel;
+  localTombstoneStatus: LocalTombstoneStatus;
+  deletionGuardStatus: DeletionGuardStatus;
+  mirrorTombstoneStatus: MirrorTombstoneStatus;
+  reason: string;
+}
+
 export interface DeletionProtectionAssessment {
   level: DeletionProtectionLevel;
   durableGuarantee: boolean;
@@ -272,6 +297,7 @@ export interface DeletionProtectionAssessment {
   localTombstoneStatus: LocalTombstoneStatus;
   deletionGuardStatus: DeletionGuardStatus;
   mirrorTombstoneStatus?: MirrorTombstoneStatus;
+  bootGateStatus?: BootProtectionGateStatus;
   reason?: string;
 }
 
@@ -302,6 +328,8 @@ export interface MirrorRecoveryResult {
   durableGuarantee?: boolean;
   requiresExplicitUserDecision?: boolean;
   protectionAssessment?: DeletionProtectionAssessment;
+  bootGateStatus?: BootProtectionGateStatus;
+  bootGateReport?: BootProtectionGateReport;
   legacyMigrationBlocked?: boolean;
   mirrorResult?: IndexedDbMirrorOperationResult | null;
   localWriteResult?: StorageWriteResult | null;

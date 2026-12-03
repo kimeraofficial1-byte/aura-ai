@@ -22,6 +22,7 @@ import {
 } from "./storageAdapters";
 import {
   CURRENT_SCHEMA_VERSION,
+  type BootProtectionGateStatus,
   type IndexedDbMirrorPort,
   type StorageAdapter,
 } from "./types";
@@ -2135,16 +2136,24 @@ interface RestartSubprocessPayload {
 
 interface RestartSubprocessOutput {
   syncAssessmentLevel: string;
+  initialBootGateStatus: BootProtectionGateStatus;
+  preLoadPlansCount: number | null;
+  preLoadMissionsCount: number | null;
+  preLoadGoalsCount: number | null;
+  hasOperationalPrimaryAfterPreLoad: boolean | null;
   asyncAssessmentLevel: string;
   asyncDurableGuarantee: boolean;
   asyncPostRestartProtected: boolean;
   asyncRequiresExplicitUserDecision: boolean;
   recoveryStatus: string;
+  recoveryBootGateStatus?: BootProtectionGateStatus;
+  postRecoveryBootGateStatus: BootProtectionGateStatus;
   recoveryProtectionLevel?: string;
   recoveryDurableGuarantee?: boolean;
   plansCount: number;
   missionsCount: number;
   goalsCount: number;
+  finalBootGateStatus: BootProtectionGateStatus;
   hasOperationalPrimaryKey: boolean;
   hasLocalTombstoneKey: boolean;
   hasLocalGuardKey: boolean;
@@ -2218,27 +2227,40 @@ function runFreshNodeProcessRestart(payload: RestartSubprocessPayload): RestartS
 
     const repo = new DataRepository(adapter, { idbMirror: customMirror });
     const syncAssess = repo.getDeletionProtectionAssessment();
-    const asyncAssess = await repo.assessDeletionProtectionAsync();
+    const initialBootGateStatus = repo.getBootProtectionGateStatus();
 
     let preLoadSnap = null;
+    let hasOperationalPrimaryAfterPreLoad = null;
     if (payload.runLoadFirst) {
       preLoadSnap = repo.loadSnapshot();
+      hasOperationalPrimaryAfterPreLoad = backing.has(OPERATIONAL_STORAGE_KEY);
     }
+    const asyncAssess = await repo.assessDeletionProtectionAsync();
     const rec = await repo.recoverFromMirrorAsync();
+    const postRecoveryBootGateStatus = repo.getBootProtectionGateStatus();
     const finalSnap = payload.runRecoveryFirst || !preLoadSnap ? repo.loadSnapshot() : repo.loadSnapshot();
+    const finalBootGateStatus = repo.getBootProtectionGateStatus();
 
     const out = {
       syncAssessmentLevel: syncAssess.level,
+      initialBootGateStatus,
+      preLoadPlansCount: preLoadSnap ? preLoadSnap.plans.length : null,
+      preLoadMissionsCount: preLoadSnap ? preLoadSnap.missions.length : null,
+      preLoadGoalsCount: preLoadSnap ? preLoadSnap.growthGoals.length : null,
+      hasOperationalPrimaryAfterPreLoad,
       asyncAssessmentLevel: asyncAssess.level,
       asyncDurableGuarantee: asyncAssess.durableGuarantee,
       asyncPostRestartProtected: asyncAssess.postRestartProtected,
       asyncRequiresExplicitUserDecision: asyncAssess.requiresExplicitUserDecision,
       recoveryStatus: rec.status,
+      recoveryBootGateStatus: rec.bootGateStatus,
+      postRecoveryBootGateStatus,
       recoveryProtectionLevel: rec.protectionLevel,
       recoveryDurableGuarantee: rec.durableGuarantee,
       plansCount: finalSnap.plans.length,
       missionsCount: finalSnap.missions.length,
       goalsCount: finalSnap.growthGoals.length,
+      finalBootGateStatus,
       hasOperationalPrimaryKey: backing.has(OPERATIONAL_STORAGE_KEY),
       hasLocalTombstoneKey: backing.has(OPERATIONAL_TOMBSTONE_KEY),
       hasLocalGuardKey: backing.has(OPERATIONAL_DELETION_GUARD_KEY),
@@ -2849,7 +2871,7 @@ test("C3-C2b-H.10. loadSnapshot() con chiavi legacy fallisce fail-closed se pers
   assert.equal(backing.has(OPERATIONAL_STORAGE_KEY), false);
 });
 
-test("C3-C2b-H.11. Sequenza boot inversa (loadSnapshot prima di recoverFromMirrorAsync) con solo tombstone IDB annulla auto-migrazione spuria", async () => {
+test("C3-C2b-H.11. Sequenza boot inversa (loadSnapshot prima di recoverFromMirrorAsync) con solo tombstone IDB blocca a priori senza migrare legacy (C3-C2b-I)", async () => {
   const mock = createMockIdbFactory();
   const dbName = "c3c2bh_test_11";
   const legacyMissions = JSON.stringify([
@@ -2870,21 +2892,26 @@ test("C3-C2b-H.11. Sequenza boot inversa (loadSnapshot prima di recoverFromMirro
     idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
   });
 
-  // 1. Prima che IndexedDB finisca la lettura asincrona, la UI chiama loadSnapshot() sincrono
+  // 1. Prima che IndexedDB finisca la verifica asincrona, il gate blocca fail-closed loadSnapshot():
+  //    nessuna auto-migrazione legacy né scrittura su OPERATIONAL_STORAGE_KEY/BACKUP_KEY.
+  assert.equal(repo.getBootProtectionGateStatus(), "protection_unknown");
   const bootSyncSnap = repo.loadSnapshot();
-  assert.equal(bootSyncSnap.missions.length, 1);
-  assert.ok(backingMap.has(OPERATIONAL_STORAGE_KEY));
+  assert.equal(bootSyncSnap.missions.length, 0);
+  assert.equal(backingMap.has(OPERATIONAL_STORAGE_KEY), false);
+  assert.equal(backingMap.has(OPERATIONAL_BACKUP_KEY), false);
 
-  // 2. recoverFromMirrorAsync() rileva che lo snapshot locale era solo auto-migrazione (source="migration")
-  //    e lo annulla davanti al tombstone IndexedDB, riparando il tombstone locale!
+  // 2. recoverFromMirrorAsync() rileva il tombstone in IndexedDB, mantiene blocked_by_tombstone
+  //    e ripara il tombstone locale senza toccare AI Memory.
   const rec = await repo.recoverFromMirrorAsync();
   assert.equal(rec.ok, true);
   assert.equal(rec.applied, false);
   assert.equal(rec.status, "blocked_by_tombstone");
+  assert.equal(rec.bootGateStatus, "blocked_by_tombstone");
   assert.equal(rec.protectionLevel, "dual_persistent");
   assert.equal(backingMap.has(OPERATIONAL_STORAGE_KEY), false);
   assert.equal(backingMap.has(OPERATIONAL_BACKUP_KEY), false);
   assert.ok(backingMap.has(OPERATIONAL_TOMBSTONE_KEY));
+  assert.equal(repo.getBootProtectionGateStatus(), "blocked_by_tombstone");
   assert.deepEqual(repo.loadSnapshot().missions, []);
   assert.equal(backingMap.get(MEMORY_STORAGE_KEYS.missions), legacyMissions);
 });
@@ -3038,5 +3065,760 @@ test("C3-C2b-H.14. Snapshot operativo vuoto NON fabbrica tombstone ma mantiene c
   assert.equal(backingMap.get(MEMORY_STORAGE_KEYS.consent), aiConsent);
   assert.equal(backingMap.get(MEMORY_STORAGE_KEYS.shortTerm), aiShortTerm);
 });
+
+test("C3-C2b-I.1. Boot sincrono prima di recoverFromMirrorAsync() con chiavi legacy/pre-v2 non migra né restituisce dati e lascia storage intatto (protection_unknown)", () => {
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bi_test_1";
+
+  const legacyPlans = JSON.stringify([
+    { id: "i1-p", title: "Piano Legacy I1", declaredGoal: "Goal I1", tasks: [] },
+  ]);
+  const legacyMissions = JSON.stringify([
+    { id: "i1-m", title: "Missione Legacy I1", status: "active" },
+  ]);
+  const legacyGoals = JSON.stringify([
+    { id: "i1-g", title: "Obiettivo Legacy I1", status: "active" },
+  ]);
+
+  const { storage, backingMap } = createMemoryWebStorage({
+    [PLANS_STORAGE_KEY]: legacyPlans,
+    [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+    [MEMORY_STORAGE_KEYS.growthGoals]: legacyGoals,
+  });
+
+  const repo = new DataRepository(storage, {
+    idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
+  });
+
+  const report = repo.getBootProtectionGateReport();
+  assert.equal(report.status, "protection_unknown");
+  assert.equal(report.blocked, true);
+  assert.equal(report.legacyMigrationAllowed, false);
+  assert.equal(report.backupRecoveryAllowed, false);
+  assert.equal(report.legacyMigrationPending, true);
+  assert.equal(report.indexedDbVerificationRequired, true);
+  assert.equal(report.indexedDbVerified, false);
+
+  // Nessuna API sincrona può restituire dati legacy o persistere OPERATIONAL_STORAGE_KEY/BACKUP_KEY prima della verifica IDB
+  const snap = repo.loadSnapshot();
+  assert.deepEqual(snap.plans, []);
+  assert.deepEqual(snap.missions, []);
+  assert.deepEqual(snap.growthGoals, []);
+  assert.deepEqual(repo.getPlans(), []);
+  assert.deepEqual(repo.getMissions(), []);
+  assert.deepEqual(repo.getGrowthGoals(), []);
+  assert.equal(backingMap.has(OPERATIONAL_STORAGE_KEY), false);
+  assert.equal(backingMap.has(OPERATIONAL_BACKUP_KEY), false);
+  assert.equal(mock.getOpenCount(), 0);
+
+  // Anche un payload pre-v2 in OPERATIONAL_STORAGE_KEY senza legacyMigrationCompleted viene bloccato fino alla verifica IDB
+  const { storage: v1Storage } = createMemoryWebStorage({
+    [OPERATIONAL_STORAGE_KEY]: JSON.stringify({
+      schemaVersion: 1,
+      updatedAt: "2025-10-01T10:00:00.000Z",
+      plans: [{ id: "v1-p", title: "Legacy V1", declaredGoal: "G", tasks: [] }],
+      missions: [{ id: "v1-m", title: "Legacy V1 M", status: "active" }],
+      growthGoals: [],
+    }),
+  });
+  const repoV1 = new DataRepository(v1Storage, {
+    idbMirror: new IndexedDbMirror({ dbName: `${dbName}_v1`, idbFactory: mock.factory }),
+  });
+  assert.equal(repoV1.getBootProtectionGateStatus(), "protection_unknown");
+  assert.deepEqual(repoV1.loadSnapshot().plans, []);
+  assert.deepEqual(repoV1.loadSnapshot().missions, []);
+});
+
+test("C3-C2b-I.2. Tombstone presente SOLO in IndexedDB + chiavi legacy: boot sincrono bloccato, recovery verifica tombstone e blocca per sempre senza toccare AI Memory", async () => {
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bi_test_2";
+  mock.stores.set(
+    dbName,
+    new Map([
+      [
+        ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY,
+        makeTombstoneString({ deletedRevision: 3, deletedAt: "2026-12-01T00:00:00.000Z" }),
+      ],
+    ])
+  );
+
+  const aiShortTerm = JSON.stringify([{ role: "user", text: "memoria AI intatta I2" }]);
+  const legacyMissions = JSON.stringify([
+    { id: "i2-m1", title: "Missione Legacy Condivisa I2", status: "active" },
+  ]);
+  const legacyGoals = JSON.stringify([
+    { id: "i2-g1", title: "Obiettivo Legacy Condiviso I2", status: "active" },
+  ]);
+
+  const { storage, backingMap } = createMemoryWebStorage({
+    [PLANS_STORAGE_KEY]: JSON.stringify([{ id: "i2-p", title: "Legacy P", declaredGoal: "G", tasks: [] }]),
+    [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+    [MEMORY_STORAGE_KEYS.growthGoals]: legacyGoals,
+    [MEMORY_STORAGE_KEYS.shortTerm]: aiShortTerm,
+  });
+
+  const repo = new DataRepository(storage, {
+    idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
+  });
+
+  // Prima di recoverFromMirrorAsync()
+  assert.equal(repo.getBootProtectionGateStatus(), "protection_unknown");
+  assert.deepEqual(repo.loadSnapshot().plans, []);
+  assert.deepEqual(repo.loadSnapshot().missions, []);
+  assert.deepEqual(repo.loadSnapshot().growthGoals, []);
+  assert.equal(backingMap.has(OPERATIONAL_STORAGE_KEY), false);
+
+  // Dopo recoverFromMirrorAsync()
+  const rec = await repo.recoverFromMirrorAsync();
+  assert.equal(rec.status, "blocked_by_tombstone");
+  assert.equal(rec.bootGateStatus, "blocked_by_tombstone");
+  assert.equal(rec.legacyMigrationBlocked, true);
+  assert.equal(repo.getBootProtectionGateStatus(), "blocked_by_tombstone");
+  assert.ok(backingMap.has(OPERATIONAL_TOMBSTONE_KEY));
+  assert.equal(backingMap.has(OPERATIONAL_STORAGE_KEY), false);
+
+  // Letture successive bloccate
+  assert.deepEqual(repo.loadSnapshot().plans, []);
+  assert.deepEqual(repo.loadSnapshot().missions, []);
+  assert.deepEqual(repo.loadSnapshot().growthGoals, []);
+  assert.equal(backingMap.get(MEMORY_STORAGE_KEYS.missions), legacyMissions);
+  assert.equal(backingMap.get(MEMORY_STORAGE_KEYS.growthGoals), legacyGoals);
+  assert.equal(backingMap.get(MEMORY_STORAGE_KEYS.shortTerm), aiShortTerm);
+});
+
+test("C3-C2b-I.3. IndexedDB verificato pulito + chiavi legacy: boot sincrono iniziale bloccato, poi sbloccato (legacy_migration_pending -> safe_to_load) in modo controllato e idempotente", async () => {
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bi_test_3";
+  const legacyPlans = JSON.stringify([
+    { id: "i3-p", title: "Piano Legacy Legittimo", declaredGoal: "Goal I3", tasks: [] },
+  ]);
+  const legacyMissions = JSON.stringify([
+    { id: "i3-m", title: "Missione Legacy Legittima", status: "active" },
+  ]);
+  const { storage, backingMap } = createMemoryWebStorage({
+    [PLANS_STORAGE_KEY]: legacyPlans,
+    [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+  });
+
+  const repo = new DataRepository(storage, {
+    idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
+  });
+
+  // 1. Stato iniziale unverified -> loadSnapshot() NON migra
+  assert.equal(repo.getBootProtectionGateStatus(), "protection_unknown");
+  assert.deepEqual(repo.loadSnapshot().plans, []);
+  assert.equal(backingMap.has(OPERATIONAL_STORAGE_KEY), false);
+
+  // 2. verifyBootProtectionAsync() / recoverFromMirrorAsync() conferma assenza tombstone IDB
+  const gateAfterVerify = await repo.verifyBootProtectionAsync();
+  assert.equal(gateAfterVerify.status, "legacy_migration_pending");
+  assert.equal(gateAfterVerify.safeToLoad, true);
+  assert.equal(gateAfterVerify.legacyMigrationAllowed, true);
+  assert.equal(gateAfterVerify.indexedDbVerified, true);
+
+  // 3. Ora loadSnapshot() migra legittimamente UNA sola volta e transisce a safe_to_load
+  const migratedSnap = repo.loadSnapshot();
+  assert.equal(migratedSnap.plans.length, 1);
+  assert.equal(migratedSnap.missions.length, 1);
+  assert.equal(migratedSnap.plans[0].title, "Piano Legacy Legittimo");
+  assert.ok(backingMap.has(OPERATIONAL_STORAGE_KEY));
+  assert.equal(repo.getBootProtectionGateStatus(), "safe_to_load");
+
+  // 4. Caricamento successivo idempotente senza duplicati
+  const secondLoad = repo.loadSnapshot();
+  assert.equal(secondLoad.plans.length, 1);
+  assert.equal(secondLoad.missions.length, 1);
+});
+
+test("C3-C2b-I.4. OPERATIONAL_STORAGE_KEY assente/corrotto + OPERATIONAL_BACKUP_KEY obsoleto + source:'migration' spurio: blocco assoluto con tombstone IDB", async () => {
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bi_test_4";
+  mock.stores.set(
+    dbName,
+    new Map([
+      [
+        ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY,
+        makeTombstoneString({ deletedRevision: 4, deletedAt: "2026-12-02T12:00:00.000Z" }),
+      ],
+    ])
+  );
+
+  // Caso A: OPERATIONAL_STORAGE_KEY corrotto + backup obsoleto
+  const staleBackup = makeEnvelopeString({
+    revision: 2,
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    planTitle: "Backup Pre-Delete I4",
+  });
+  const { storage: sA, backingMap: mapA } = createMemoryWebStorage({
+    [OPERATIONAL_STORAGE_KEY]: "{corrupted-primary",
+    [OPERATIONAL_BACKUP_KEY]: staleBackup,
+  });
+  const repoA = new DataRepository(sA, {
+    idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
+  });
+
+  // Prima del recovery: gate bloccato, backup non recuperato
+  assert.equal(repoA.getBootProtectionGateStatus(), "protection_unknown");
+  assert.deepEqual(repoA.loadSnapshot().plans, []);
+
+  // Durante recovery: tombstone IDB prevale sul backup
+  const recA = await repoA.recoverFromMirrorAsync();
+  assert.equal(recA.status, "blocked_by_tombstone");
+  assert.equal(recA.bootGateStatus, "blocked_by_tombstone");
+  assert.deepEqual(recA.snapshot?.plans, []);
+  assert.deepEqual(repoA.loadSnapshot().plans, []);
+  assert.ok(mapA.has(OPERATIONAL_TOMBSTONE_KEY));
+
+  // Caso B: envelope locale spurio con source="migration" non può essere restituito al boot e viene annullato al recovery
+  const spuriousMigrationEnv = JSON.stringify({
+    id: OPERATIONAL_STORAGE_KEY,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    createdAt: "2026-12-02T12:30:00.000Z",
+    updatedAt: "2026-12-02T12:30:00.000Z",
+    revision: 99,
+    source: "migration",
+    status: "active",
+    domain: "operational",
+    payload: {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      updatedAt: "2026-12-02T12:30:00.000Z",
+      revision: 99,
+      legacyMigrationCompleted: true,
+      plans: [{ id: "spur-p", title: "Spurious Migration", declaredGoal: "G", tasks: [] }],
+      missions: [],
+      growthGoals: [],
+      preferences: {},
+    },
+  });
+  const { storage: sB, backingMap: mapB } = createMemoryWebStorage({
+    [OPERATIONAL_STORAGE_KEY]: spuriousMigrationEnv,
+    [OPERATIONAL_BACKUP_KEY]: staleBackup,
+  });
+  const repoB = new DataRepository(sB, {
+    idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
+  });
+  assert.deepEqual(repoB.loadSnapshot().plans, []);
+  const recB = await repoB.recoverFromMirrorAsync();
+  assert.equal(recB.status, "blocked_by_tombstone");
+  assert.equal(mapB.has(OPERATIONAL_STORAGE_KEY), false);
+  assert.equal(mapB.has(OPERATIONAL_BACKUP_KEY), false);
+  assert.deepEqual(repoB.loadSnapshot().plans, []);
+});
+
+test("C3-C2b-I.5. IndexedDB indisponibile (SecurityError, getter bloccato, BLOCKED_TIMEOUT, AbortError): nessuna migrazione legacy, nessun recovery da backup, stato protection_unavailable", async () => {
+  const legacyMissions = JSON.stringify([
+    { id: "i5-m1", title: "Missione Legacy I5", status: "active" },
+  ]);
+  const staleBackup = makeEnvelopeString({ revision: 3, planTitle: "Backup Stale I5" });
+
+  // Caso A: SecurityError su indexedDB.open
+  const secMock = createMockIdbFactory({
+    syncOpenError: makeDomLikeError("SecurityError", "IDB origin denied", 18),
+  });
+  const { storage: sA, backingMap: mapA } = createMemoryWebStorage({
+    [OPERATIONAL_STORAGE_KEY]: "{broken-primary",
+    [OPERATIONAL_BACKUP_KEY]: staleBackup,
+    [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+  });
+  const repoA = new DataRepository(sA, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bi_test_5a", idbFactory: secMock.factory }),
+  });
+  assert.equal(repoA.getBootProtectionGateStatus(), "protection_unknown");
+  assert.deepEqual(repoA.loadSnapshot().plans, []);
+  assert.deepEqual(repoA.loadSnapshot().missions, []);
+
+  const recA = await repoA.recoverFromMirrorAsync();
+  assert.equal(recA.ok, false);
+  assert.equal(recA.applied, false);
+  assert.equal(recA.status, "mirror_unavailable");
+  assert.equal(recA.legacyMigrationBlocked, true);
+  assert.equal(recA.bootGateStatus, "protection_unavailable");
+  assert.equal(repoA.getBootProtectionGateStatus(), "protection_unavailable");
+  assert.deepEqual(repoA.loadSnapshot().plans, []);
+  assert.deepEqual(repoA.loadSnapshot().missions, []);
+  assert.equal(mapA.get(OPERATIONAL_STORAGE_KEY), "{broken-primary");
+
+  // Caso B: getter globalThis.indexedDB che lancia SecurityError senza idbMirror esplicito
+  const originalDesc = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    get() {
+      throw makeDomLikeError("SecurityError", "global indexedDB blocked", 18);
+    },
+  });
+  try {
+    const { storage: sB, backingMap: mapB } = createMemoryWebStorage({
+      [OPERATIONAL_BACKUP_KEY]: staleBackup,
+      [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+    });
+    const repoB = new DataRepository(sB);
+    assert.equal(repoB.getBootProtectionGateStatus(), "protection_unavailable");
+    assert.deepEqual(repoB.loadSnapshot().missions, []);
+    const recB = await repoB.recoverFromMirrorAsync();
+    assert.equal(recB.status, "mirror_unavailable");
+    assert.equal(recB.bootGateStatus, "protection_unavailable");
+    assert.equal(recB.legacyMigrationBlocked, true);
+    assert.equal(mapB.has(OPERATIONAL_STORAGE_KEY), false);
+    assert.deepEqual(repoB.loadSnapshot().missions, []);
+  } finally {
+    if (originalDesc) {
+      Object.defineProperty(globalThis, "indexedDB", originalDesc);
+    } else {
+      delete (globalThis as Record<string, unknown>).indexedDB;
+    }
+  }
+
+  // Caso C: Custom port con BLOCKED_TIMEOUT e AbortError
+  for (const errCode of ["BLOCKED_TIMEOUT", "ABORT_ERROR"] as const) {
+    const { storage: sC, backingMap: mapC } = createMemoryWebStorage({
+      [OPERATIONAL_BACKUP_KEY]: staleBackup,
+      [PLANS_STORAGE_KEY]: JSON.stringify([{ id: "p5c", title: "Leg", declaredGoal: "G", tasks: [] }]),
+      [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+    });
+    const failingPort: IndexedDbMirrorPort = {
+      getDbName: () => `failing_port_${errCode}`,
+      getLastResult: () => null,
+      isSupported: () => true,
+      get: async (key) => ({
+        ok: false,
+        operation: "get",
+        key,
+        status: "failed",
+        found: false,
+        value: null,
+        errorCode: errCode,
+        message: `IDB ${errCode}`,
+      }),
+      put: async (key) => ({
+        ok: false,
+        operation: "put",
+        key,
+        status: "failed",
+        errorCode: errCode,
+      }),
+      delete: async (key) => ({
+        ok: false,
+        operation: "delete",
+        key,
+        status: "failed",
+        errorCode: errCode,
+      }),
+    };
+    const repoC = new DataRepository(sC, { idbMirror: failingPort });
+    assert.deepEqual(repoC.loadSnapshot().plans, []);
+    const recC = await repoC.recoverFromMirrorAsync();
+    assert.equal(recC.status, "mirror_unavailable");
+    assert.equal(recC.bootGateStatus, "protection_unavailable");
+    assert.equal(recC.legacyMigrationBlocked, true);
+    assert.equal(mapC.has(OPERATIONAL_STORAGE_KEY), false);
+    assert.deepEqual(repoC.loadSnapshot().plans, []);
+    assert.deepEqual(repoC.loadSnapshot().missions, []);
+  }
+});
+
+test("C3-C2b-I.6. Tombstone corrotto, guardia corrotta, guardia attiva e marker non leggibili applicano stati espliciti fail-closed", async () => {
+  const mock = createMockIdbFactory();
+  const staleBackup = makeEnvelopeString({ revision: 5, planTitle: "Backup Stale I6" });
+  const legacyPlans = JSON.stringify([
+    { id: "i6-p", title: "Legacy I6", declaredGoal: "G6", tasks: [] },
+  ]);
+
+  // 1. Tombstone locale corrotto -> protection_corrupted (non rimosso)
+  const { storage: sTombCorrupt, backingMap: mapTombCorrupt } = createMemoryWebStorage({
+    [OPERATIONAL_TOMBSTONE_KEY]: "{bad-tombstone-json",
+    [OPERATIONAL_BACKUP_KEY]: staleBackup,
+    [PLANS_STORAGE_KEY]: legacyPlans,
+  });
+  const repoTombCorrupt = new DataRepository(sTombCorrupt, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bi_6a", idbFactory: mock.factory }),
+  });
+  assert.equal(repoTombCorrupt.getBootProtectionGateStatus(), "protection_corrupted");
+  assert.deepEqual(repoTombCorrupt.loadSnapshot().plans, []);
+  const recTombCorrupt = await repoTombCorrupt.recoverFromMirrorAsync();
+  assert.equal(recTombCorrupt.status, "blocked_by_tombstone");
+  assert.equal(recTombCorrupt.bootGateStatus, "protection_corrupted");
+  assert.equal(mapTombCorrupt.get(OPERATIONAL_TOMBSTONE_KEY), "{bad-tombstone-json");
+
+  // 2. Guardia locale corrotta -> protection_corrupted (non rimossa)
+  const { storage: sGuardCorrupt, backingMap: mapGuardCorrupt } = createMemoryWebStorage({
+    [OPERATIONAL_DELETION_GUARD_KEY]: "{bad-guard-json",
+    [OPERATIONAL_BACKUP_KEY]: staleBackup,
+    [PLANS_STORAGE_KEY]: legacyPlans,
+  });
+  const repoGuardCorrupt = new DataRepository(sGuardCorrupt, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bi_6b", idbFactory: mock.factory }),
+  });
+  assert.equal(repoGuardCorrupt.getBootProtectionGateStatus(), "protection_corrupted");
+  assert.deepEqual(repoGuardCorrupt.loadSnapshot().plans, []);
+  const recGuardCorrupt = await repoGuardCorrupt.recoverFromMirrorAsync();
+  assert.equal(recGuardCorrupt.status, "blocked_by_tombstone");
+  assert.equal(recGuardCorrupt.bootGateStatus, "protection_corrupted");
+  assert.equal(mapGuardCorrupt.get(OPERATIONAL_DELETION_GUARD_KEY), "{bad-guard-json");
+
+  // 3. Guardia persistente valida attiva -> blocked_by_guard
+  const validGuard = JSON.stringify({
+    id: OPERATIONAL_DELETION_GUARD_KEY,
+    recordType: "operational_deletion_guard",
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    domain: "operational",
+    status: "archived",
+    deletedAt: "2026-12-02T09:00:00.000Z",
+    deletedRevision: 3,
+    partialDeletion: false,
+    legacyMigrationBlocked: true,
+    reason: "tombstone_persist_failed",
+  });
+  const { storage: sGuardActive } = createMemoryWebStorage({
+    [OPERATIONAL_DELETION_GUARD_KEY]: validGuard,
+    [OPERATIONAL_BACKUP_KEY]: staleBackup,
+    [PLANS_STORAGE_KEY]: legacyPlans,
+  });
+  const repoGuardActive = new DataRepository(sGuardActive, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bi_6c", idbFactory: mock.factory }),
+  });
+  assert.equal(repoGuardActive.getBootProtectionGateStatus(), "blocked_by_guard");
+  assert.deepEqual(repoGuardActive.loadSnapshot().plans, []);
+  const recGuardActive = await repoGuardActive.recoverFromMirrorAsync();
+  assert.equal(recGuardActive.status, "blocked_by_tombstone");
+  assert.equal(recGuardActive.bootGateStatus, "blocked_by_guard");
+
+  // 4. Guardia locale non leggibile (SecurityError) -> protection_unavailable
+  const secBacking = new Map<string, string>([
+    [OPERATIONAL_BACKUP_KEY, staleBackup],
+    [PLANS_STORAGE_KEY, legacyPlans],
+  ]);
+  const secGuardAdapter: StorageAdapter = {
+    name: "I6SecGuardAdapter",
+    isAvailable: () => true,
+    getItem: (k) => {
+      if (k === OPERATIONAL_DELETION_GUARD_KEY) {
+        throw makeDomLikeError("SecurityError", "Guard read denied", 18);
+      }
+      return secBacking.get(k) ?? null;
+    },
+    setItem: (k, v) => {
+      secBacking.set(k, v);
+    },
+    removeItem: (k) => {
+      secBacking.delete(k);
+    },
+    keys: () => Array.from(secBacking.keys()),
+  };
+  const repoSecGuard = new DataRepository(secGuardAdapter, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bi_6d", idbFactory: mock.factory }),
+  });
+  assert.equal(repoSecGuard.getBootProtectionGateStatus(), "protection_unavailable");
+  assert.deepEqual(repoSecGuard.loadSnapshot().plans, []);
+  const recSecGuard = await repoSecGuard.recoverFromMirrorAsync();
+  assert.equal(recSecGuard.status, "blocked_by_tombstone");
+  assert.equal(recSecGuard.bootGateStatus, "protection_unavailable");
+  assert.deepEqual(repoSecGuard.loadSnapshot().plans, []);
+});
+
+test("C3-C2b-I.7. Riavvio reale in processo Node separato (WeakMap azzerata): pre-load bloccato su protection_unknown con IDB tombstone o IDB pulito poi migrato post-verifica", () => {
+  const legacyMissions = JSON.stringify([
+    { id: "i7-m1", title: "Missione Condivisa I7", status: "active" },
+  ]);
+  const legacyPlans = JSON.stringify([
+    { id: "i7-p1", title: "Piano Legacy I7", declaredGoal: "Goal I7", tasks: [] },
+  ]);
+  const staleBackup = makeEnvelopeString({ revision: 2, planTitle: "Backup Stale I7" });
+
+  // Parte A: Tombstone presente solo in IDB + legacy + backup -> loadSnapshot() pre-verifica DEVE restituire 0 e non scrivere NULLA
+  const outBlocked = runFreshNodeProcessRestart({
+    backingEntries: [
+      [OPERATIONAL_BACKUP_KEY, staleBackup],
+      [PLANS_STORAGE_KEY, legacyPlans],
+      [MEMORY_STORAGE_KEYS.missions, legacyMissions],
+    ],
+    idbEntries: [
+      [
+        ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY,
+        makeTombstoneString({ deletedRevision: 3, deletedAt: "2026-12-02T11:00:00.000Z" }),
+      ],
+      [
+        ALLOWED_OPERATIONAL_IDB_KEY,
+        makeEnvelopeString({ revision: 3, updatedAt: "2026-12-02T10:00:00.000Z", planTitle: "Stale IDB" }),
+      ],
+    ],
+    disableIdb: false,
+    runLoadFirst: true,
+  });
+
+  assert.equal(outBlocked.initialBootGateStatus, "protection_unknown");
+  assert.equal(outBlocked.preLoadPlansCount, 0);
+  assert.equal(outBlocked.preLoadMissionsCount, 0);
+  assert.equal(outBlocked.hasOperationalPrimaryAfterPreLoad, false);
+  assert.equal(outBlocked.recoveryStatus, "blocked_by_tombstone");
+  assert.equal(outBlocked.recoveryBootGateStatus, "blocked_by_tombstone");
+  assert.equal(outBlocked.finalBootGateStatus, "blocked_by_tombstone");
+  assert.equal(outBlocked.plansCount, 0);
+  assert.equal(outBlocked.missionsCount, 0);
+  assert.equal(outBlocked.hasOperationalPrimaryKey, false);
+  assert.equal(outBlocked.hasLocalTombstoneKey, true);
+
+  // Parte B: IDB pulito + legacy -> pre-load bloccato su protection_unknown, dopo recoverFromMirrorAsync() sbloccato (legacy_migration_pending -> safe_to_load)
+  const outClean = runFreshNodeProcessRestart({
+    backingEntries: [
+      [PLANS_STORAGE_KEY, legacyPlans],
+      [MEMORY_STORAGE_KEYS.missions, legacyMissions],
+    ],
+    idbEntries: [],
+    disableIdb: false,
+    runLoadFirst: true,
+  });
+
+  assert.equal(outClean.initialBootGateStatus, "protection_unknown");
+  assert.equal(outClean.preLoadPlansCount, 0);
+  assert.equal(outClean.preLoadMissionsCount, 0);
+  assert.equal(outClean.hasOperationalPrimaryAfterPreLoad, false);
+  assert.equal(outClean.recoveryStatus, "no_action_needed");
+  assert.equal(outClean.postRecoveryBootGateStatus, "legacy_migration_pending");
+  assert.equal(outClean.plansCount, 1);
+  assert.equal(outClean.missionsCount, 1);
+  assert.equal(outClean.finalBootGateStatus, "safe_to_load");
+  assert.equal(outClean.hasOperationalPrimaryKey, true);
+});
+
+test("C3-C2b-I.8. Protezione race condition boot vs delete / boot vs user save durante await recoverFromMirrorAsync()", async () => {
+  // Caso A: loadSnapshot() chiamato MENTRE recoverFromMirrorAsync() è in attesa di IndexedDB -> nessuna mutazione né corruzione del recovery
+  let resolveTombstoneGet: ((res: Awaited<ReturnType<IndexedDbMirrorPort["get"]>>) => void) | null = null;
+  const legacyMissions = JSON.stringify([
+    { id: "i8-m1", title: "Missione I8", status: "active" },
+  ]);
+  const { storage: sA, backingMap: mapA } = createMemoryWebStorage({
+    [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+  });
+  const delayedTombstonePort: IndexedDbMirrorPort = {
+    getDbName: () => "i8_race_a",
+    getLastResult: () => null,
+    isSupported: () => true,
+    get: (key) => {
+      if (key === ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY) {
+        return new Promise((resolve) => {
+          resolveTombstoneGet = resolve;
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        operation: "get",
+        key,
+        status: "not_found",
+        found: false,
+        value: null,
+      });
+    },
+    put: async (key) => ({ ok: true, operation: "put", key, status: "succeeded" }),
+    delete: async (key) => ({ ok: true, operation: "delete", key, status: "succeeded" }),
+  };
+
+  const repoA = new DataRepository(sA, { idbMirror: delayedTombstonePort });
+  const recoveryPromiseA = repoA.recoverFromMirrorAsync();
+  // Chiamata sincrona durante l'await IDB:
+  const midSnap = repoA.loadSnapshot();
+  assert.deepEqual(midSnap.missions, []);
+  assert.equal(mapA.has(OPERATIONAL_STORAGE_KEY), false);
+
+  resolveTombstoneGet!({
+    ok: true,
+    operation: "get",
+    key: ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY,
+    status: "succeeded",
+    found: true,
+    value: makeTombstoneString({ deletedRevision: 2 }),
+  });
+  const recA = await recoveryPromiseA;
+  assert.equal(recA.status, "blocked_by_tombstone");
+  assert.equal(recA.bootGateStatus, "blocked_by_tombstone");
+  assert.equal(mapA.has(OPERATIONAL_STORAGE_KEY), false);
+  assert.deepEqual(repoA.loadSnapshot().missions, []);
+
+  // Caso B: deleteOperationalData(true) eseguito MENTRE recoverFromMirrorAsync() sta leggendo uno snapshot mirror precedente
+  let resolveSlowMirrorB: (() => void) | null = null;
+  const oldSnapshotStr = makeEnvelopeString({ revision: 3, planTitle: "Vecchio Snapshot Mirror" });
+  const slowMirrorB: IndexedDbMirrorPort = {
+    getDbName: () => "i8_race_b",
+    getLastResult: () => null,
+    isSupported: () => true,
+    get: async (key) => {
+      if (key === ALLOWED_OPERATIONAL_IDB_KEY) {
+        await new Promise<void>((resolve) => {
+          resolveSlowMirrorB = resolve;
+        });
+        return {
+          ok: true,
+          operation: "get",
+          key,
+          status: "succeeded",
+          found: true,
+          value: oldSnapshotStr,
+        };
+      }
+      return {
+        ok: true,
+        operation: "get",
+        key,
+        status: "not_found",
+        found: false,
+        value: null,
+      };
+    },
+    put: async (key) => ({ ok: true, operation: "put", key, status: "succeeded" }),
+    delete: async (key) => ({ ok: true, operation: "delete", key, status: "succeeded" }),
+  };
+
+  const { storage: sB, backingMap: mapB } = createMemoryWebStorage({
+    [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+  });
+  const repoB = new DataRepository(sB, { idbMirror: slowMirrorB });
+  const recPromiseB = repoB.recoverFromMirrorAsync();
+  await new Promise((r) => setTimeout(r, 10));
+
+  // L'utente esegue cancellazione mentre il recovery asincrono è ancora pendente
+  assert.equal(repoB.deleteOperationalData(true), true);
+  assert.equal(repoB.getBootProtectionGateStatus(), "blocked_by_tombstone");
+
+  resolveSlowMirrorB!();
+  const recB = await recPromiseB;
+  assert.equal(recB.status, "concurrent_mutation_conflict");
+  assert.equal(recB.concurrentMutationDetected, true);
+  assert.equal(recB.applied, false);
+  assert.equal(recB.bootGateStatus, "blocked_by_tombstone");
+  assert.equal(mapB.has(OPERATIONAL_STORAGE_KEY), false);
+  assert.deepEqual(repoB.loadSnapshot().plans, []);
+  assert.deepEqual(repoB.loadSnapshot().missions, []);
+
+  // Caso C: savePlans volontario eseguito MENTRE recoverFromMirrorAsync() è pendente
+  let resolveSlowMirrorC: (() => void) | null = null;
+  const slowMirrorC: IndexedDbMirrorPort = {
+    ...slowMirrorB,
+    getDbName: () => "i8_race_c",
+    get: async (key) => {
+      if (key === ALLOWED_OPERATIONAL_IDB_KEY) {
+        await new Promise<void>((resolve) => {
+          resolveSlowMirrorC = resolve;
+        });
+        return {
+          ok: true,
+          operation: "get",
+          key,
+          status: "succeeded",
+          found: true,
+          value: oldSnapshotStr,
+        };
+      }
+      return {
+        ok: true,
+        operation: "get",
+        key,
+        status: "not_found",
+        found: false,
+        value: null,
+      };
+    },
+  };
+  const { storage: sC } = createMemoryWebStorage();
+  const repoC = new DataRepository(sC, { idbMirror: slowMirrorC });
+  const recPromiseC = repoC.recoverFromMirrorAsync();
+  await new Promise((r) => setTimeout(r, 10));
+  repoC.savePlans([createPlan({ declaredGoal: "Nuovo Piano Utente C", horizon: "daily", consentEnabled: false })]);
+  resolveSlowMirrorC!();
+  const recC = await recPromiseC;
+  assert.equal(recC.status, "concurrent_mutation_conflict");
+  assert.equal(repoC.getPlans()[0]?.declaredGoal, "Nuovo Piano Utente C");
+});
+
+test("C3-C2b-I.9. Isolamento completo della Memoria Personale AI in tutti i 7 stati del BootProtectionGate senza effetti collaterali", async () => {
+  const aiEntries: Record<string, string> = {
+    [MEMORY_STORAGE_KEYS.consent]: JSON.stringify({ enabled: true, updatedAt: "2026-12-01" }),
+    [MEMORY_STORAGE_KEYS.shortTerm]: JSON.stringify([{ role: "user", text: "memoria AI protetta I9" }]),
+    [MEMORY_STORAGE_KEYS.longTerm]: JSON.stringify({ coreValues: ["chiarezza", "continuità"] }),
+    [MEMORY_STORAGE_KEYS.checkIns]: JSON.stringify([{ id: "i9-c", mood: "steady" }]),
+    [MEMORY_STORAGE_KEYS.emotionalTrends]: JSON.stringify([{ date: "2026-12-03", energy: 8 }]),
+    [MEMORY_STORAGE_KEYS.missions]: JSON.stringify([{ id: "i9-m", title: "Missione Condivisa I9", status: "active" }]),
+    [MEMORY_STORAGE_KEYS.growthGoals]: JSON.stringify([{ id: "i9-g", title: "Goal Condiviso I9", status: "active" }]),
+    aura_learning_consent_v1: JSON.stringify({ enabled: true }),
+    aura_knowledge_evolution_v1: JSON.stringify({ milestones: ["v1"] }),
+  };
+
+  const assertAiUntouched = (map: Map<string, string>, label: string) => {
+    for (const [k, v] of Object.entries(aiEntries)) {
+      assert.equal(map.get(k), v, `${label}: chiave AI alterata o eliminata (${k})`);
+    }
+  };
+
+  // 1 & 6 & 7: protection_unknown -> verifyBootProtectionAsync -> legacy_migration_pending -> safe_to_load
+  const mockClean = createMockIdbFactory();
+  const { storage: sClean, backingMap: mapClean } = createMemoryWebStorage(aiEntries);
+  const repoClean = new DataRepository(sClean, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bi_9_clean", idbFactory: mockClean.factory }),
+  });
+  assert.equal(repoClean.getBootProtectionGateStatus(), "protection_unknown");
+  repoClean.loadSnapshot();
+  assertAiUntouched(mapClean, "protection_unknown");
+
+  const verifiedReport = await repoClean.verifyBootProtectionAsync();
+  assert.equal(verifiedReport.status, "legacy_migration_pending");
+  assertAiUntouched(mapClean, "legacy_migration_pending");
+
+  repoClean.loadSnapshot();
+  assert.equal(repoClean.getBootProtectionGateStatus(), "safe_to_load");
+  assertAiUntouched(mapClean, "safe_to_load");
+
+  // 2: blocked_by_tombstone
+  const { storage: sTomb, backingMap: mapTomb } = createMemoryWebStorage({
+    ...aiEntries,
+    [OPERATIONAL_TOMBSTONE_KEY]: makeTombstoneString({ deletedRevision: 1 }),
+  });
+  const repoTomb = new DataRepository(sTomb, { isolated: true });
+  assert.equal(repoTomb.getBootProtectionGateStatus(), "blocked_by_tombstone");
+  repoTomb.loadSnapshot();
+  assertAiUntouched(mapTomb, "blocked_by_tombstone");
+
+  // 3: blocked_by_guard
+  const { storage: sGuard, backingMap: mapGuard } = createMemoryWebStorage({
+    ...aiEntries,
+    [OPERATIONAL_DELETION_GUARD_KEY]: JSON.stringify({
+      id: OPERATIONAL_DELETION_GUARD_KEY,
+      recordType: "operational_deletion_guard",
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      domain: "operational",
+      status: "archived",
+      deletedAt: "2026-12-01T00:00:00.000Z",
+      deletedRevision: 1,
+      partialDeletion: false,
+      legacyMigrationBlocked: true,
+      reason: "tombstone_persist_failed",
+    }),
+  });
+  const repoGuard = new DataRepository(sGuard, { isolated: true });
+  assert.equal(repoGuard.getBootProtectionGateStatus(), "blocked_by_guard");
+  repoGuard.loadSnapshot();
+  assertAiUntouched(mapGuard, "blocked_by_guard");
+
+  // 4: protection_corrupted
+  const { storage: sCorrupt, backingMap: mapCorrupt } = createMemoryWebStorage({
+    ...aiEntries,
+    [OPERATIONAL_TOMBSTONE_KEY]: "{bad",
+  });
+  const repoCorrupt = new DataRepository(sCorrupt, { isolated: true });
+  assert.equal(repoCorrupt.getBootProtectionGateStatus(), "protection_corrupted");
+  repoCorrupt.loadSnapshot();
+  assertAiUntouched(mapCorrupt, "protection_corrupted");
+
+  // 5: protection_unavailable
+  const failMock = createMockIdbFactory({
+    syncOpenError: makeDomLikeError("SecurityError", "Denied", 18),
+  });
+  const { storage: sUnavail, backingMap: mapUnavail } = createMemoryWebStorage(aiEntries);
+  const repoUnavail = new DataRepository(sUnavail, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bi_9_unavail", idbFactory: failMock.factory }),
+  });
+  await repoUnavail.recoverFromMirrorAsync();
+  assert.equal(repoUnavail.getBootProtectionGateStatus(), "protection_unavailable");
+  repoUnavail.loadSnapshot();
+  assertAiUntouched(mapUnavail, "protection_unavailable");
+});
+
 
 
