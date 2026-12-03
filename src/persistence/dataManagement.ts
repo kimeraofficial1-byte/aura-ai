@@ -19,6 +19,7 @@ import {
   CURRENT_SCHEMA_VERSION,
   type DataRepositoryOptions,
   type DeletionGuardStatus,
+  type DeletionProtectionAssessment,
   type ImportPreview,
   type IndexedDbMirrorOptions,
   type IndexedDbMirrorPort,
@@ -27,11 +28,13 @@ import {
   type IntegrityReport,
   type LocalTombstoneState,
   type MirrorRecoveryResult,
+  type MirrorTombstoneStatus,
   type OperationalDataSnapshot,
   type OperationalDeletionGuardRecord,
   type OperationalDeletionResult,
   type OperationalDeletionTombstone,
   type OperationalPreferences,
+  type RecordSource,
   type RecoveryValidationErrorCode,
   type StorageAdapter,
   type StorageErrorCode,
@@ -425,6 +428,7 @@ interface ParsedSnapshotCandidate {
   revision: number;
   updatedAt: string;
   updatedAtMs: number;
+  source?: RecordSource;
   rawStr?: string;
   validationErrorCode?: RecoveryValidationErrorCode;
   reason?: string;
@@ -916,6 +920,270 @@ export class DataRepository {
     return this.readDeletionGuardState().status;
   }
 
+  private verifyLocalTombstonePersisted(expected: OperationalDeletionTombstone): boolean {
+    const read = safeAdapterGetItem(this.adapter, OPERATIONAL_TOMBSTONE_KEY);
+    const state = this.parseTombstoneReadResult(read);
+    return (
+      state.status === "valid" &&
+      state.tombstone !== null &&
+      state.tombstone.deletedAt === expected.deletedAt &&
+      state.tombstone.deletedRevision === expected.deletedRevision
+    );
+  }
+
+  private verifyLocalGuardPersisted(expected: OperationalDeletionGuardRecord): boolean {
+    const read = safeAdapterGetItem(this.adapter, OPERATIONAL_DELETION_GUARD_KEY);
+    const state = this.parseDeletionGuardReadResult(read);
+    return (
+      state.status === "active_persisted_guard" &&
+      state.guard !== null &&
+      state.guard.deletedAt === expected.deletedAt &&
+      state.guard.deletedRevision === expected.deletedRevision
+    );
+  }
+
+  private computeDeletionProtectionAssessment(params: {
+    localTombstoneState: LocalTombstoneState;
+    deletionGuardState: LocalDeletionGuardState;
+    mirrorTombstoneStatus?: MirrorTombstoneStatus;
+    deletionAttemptFailedWithoutBlock?: boolean;
+  }): DeletionProtectionAssessment {
+    const { localTombstoneState, deletionGuardState } = params;
+    const mirrorTombstoneStatus: MirrorTombstoneStatus =
+      params.mirrorTombstoneStatus ??
+      (!this.idbMirrorEnabled || !this.idbMirror.isSupported() ? "unavailable" : "unknown");
+
+    const localTombstonePersisted = localTombstoneState.status === "valid";
+    const localGuardPersisted = deletionGuardState.status === "active_persisted_guard";
+    const localPersistentVerified = localTombstonePersisted || localGuardPersisted;
+    const indexedDbPersistentVerified = mirrorTombstoneStatus === "valid";
+    const hasRuntimeBlock =
+      this.sessionDeletionTombstone !== null ||
+      deletionGuardState.status === "active_runtime_guard";
+
+    const corrupted =
+      localTombstoneState.status === "corrupted" ||
+      deletionGuardState.status === "corrupted_guard" ||
+      mirrorTombstoneStatus === "corrupted";
+
+    const localUnavailable =
+      localTombstoneState.status === "unavailable" ||
+      deletionGuardState.status === "unavailable_guard";
+
+    if (corrupted) {
+      return {
+        level: "protection_corrupted",
+        durableGuarantee: false,
+        postRestartProtected: false,
+        runtimeBlocked: true,
+        protectionUnavailable: localUnavailable,
+        corrupted: true,
+        localPersistentVerified,
+        localTombstonePersisted,
+        localGuardPersisted,
+        indexedDbPersistentVerified,
+        requiresExplicitUserDecision: true,
+        localTombstoneStatus: localTombstoneState.status,
+        deletionGuardStatus: deletionGuardState.status,
+        mirrorTombstoneStatus,
+        reason:
+          "Protezione di cancellazione corrotta o non valida: comportamento fail-closed attivo.",
+      };
+    }
+
+    if (localUnavailable) {
+      return {
+        level: "protection_unavailable",
+        durableGuarantee: false,
+        postRestartProtected: false,
+        runtimeBlocked: true,
+        protectionUnavailable: true,
+        corrupted: false,
+        localPersistentVerified: false,
+        localTombstonePersisted: false,
+        localGuardPersisted: false,
+        indexedDbPersistentVerified,
+        requiresExplicitUserDecision: true,
+        localTombstoneStatus: localTombstoneState.status,
+        deletionGuardStatus: deletionGuardState.status,
+        mirrorTombstoneStatus,
+        reason:
+          "Storage locale non accessibile per verificare la protezione di cancellazione: blocco fail-closed attivo.",
+      };
+    }
+
+    if (localPersistentVerified && indexedDbPersistentVerified) {
+      return {
+        level: "dual_persistent",
+        durableGuarantee: true,
+        postRestartProtected: true,
+        runtimeBlocked: true,
+        protectionUnavailable: false,
+        corrupted: false,
+        localPersistentVerified: true,
+        localTombstonePersisted,
+        localGuardPersisted,
+        indexedDbPersistentVerified: true,
+        requiresExplicitUserDecision: false,
+        localTombstoneStatus: localTombstoneState.status,
+        deletionGuardStatus: deletionGuardState.status,
+        mirrorTombstoneStatus,
+        reason: "Protezione persistente verificata su storage locale e mirror IndexedDB.",
+      };
+    }
+
+    if (localPersistentVerified) {
+      return {
+        level: "local_persistent",
+        durableGuarantee: true,
+        postRestartProtected: true,
+        runtimeBlocked: true,
+        protectionUnavailable: false,
+        corrupted: false,
+        localPersistentVerified: true,
+        localTombstonePersisted,
+        localGuardPersisted,
+        indexedDbPersistentVerified: false,
+        requiresExplicitUserDecision: false,
+        localTombstoneStatus: localTombstoneState.status,
+        deletionGuardStatus: deletionGuardState.status,
+        mirrorTombstoneStatus,
+        reason: "Protezione persistente verificata sullo storage locale.",
+      };
+    }
+
+    if (indexedDbPersistentVerified) {
+      return {
+        level: "indexeddb_persistent",
+        durableGuarantee: true,
+        postRestartProtected: true,
+        runtimeBlocked: true,
+        protectionUnavailable: false,
+        corrupted: false,
+        localPersistentVerified: false,
+        localTombstonePersisted: false,
+        localGuardPersisted: false,
+        indexedDbPersistentVerified: true,
+        requiresExplicitUserDecision: false,
+        localTombstoneStatus: localTombstoneState.status,
+        deletionGuardStatus: deletionGuardState.status,
+        mirrorTombstoneStatus,
+        reason: "Protezione persistente verificata sul mirror IndexedDB.",
+      };
+    }
+
+    if (hasRuntimeBlock) {
+      return {
+        level: "runtime_only",
+        durableGuarantee: false,
+        postRestartProtected: false,
+        runtimeBlocked: true,
+        protectionUnavailable: true,
+        corrupted: false,
+        localPersistentVerified: false,
+        localTombstonePersisted: false,
+        localGuardPersisted: false,
+        indexedDbPersistentVerified: false,
+        requiresExplicitUserDecision: true,
+        localTombstoneStatus: localTombstoneState.status,
+        deletionGuardStatus: deletionGuardState.status,
+        mirrorTombstoneStatus,
+        reason:
+          "Nessun supporto durevole disponibile: protezione attiva solo nella sessione runtime corrente e persa al riavvio completo del processo.",
+      };
+    }
+
+    if (
+      mirrorTombstoneStatus === "failed" ||
+      params.deletionAttemptFailedWithoutBlock ||
+      !this.adapter.isAvailable()
+    ) {
+      return {
+        level: "protection_unavailable",
+        durableGuarantee: false,
+        postRestartProtected: false,
+        runtimeBlocked: false,
+        protectionUnavailable: true,
+        corrupted: false,
+        localPersistentVerified: false,
+        localTombstonePersisted: false,
+        localGuardPersisted: false,
+        indexedDbPersistentVerified: false,
+        requiresExplicitUserDecision: true,
+        localTombstoneStatus: localTombstoneState.status,
+        deletionGuardStatus: deletionGuardState.status,
+        mirrorTombstoneStatus,
+        reason: "Supporto durevole per verificare o persistere la protezione non disponibile.",
+      };
+    }
+
+    return {
+      level: "none",
+      durableGuarantee: false,
+      postRestartProtected: false,
+      runtimeBlocked: false,
+      protectionUnavailable: false,
+      corrupted: false,
+      localPersistentVerified: false,
+      localTombstonePersisted: false,
+      localGuardPersisted: false,
+      indexedDbPersistentVerified: false,
+      requiresExplicitUserDecision: false,
+      localTombstoneStatus: localTombstoneState.status,
+      deletionGuardStatus: deletionGuardState.status,
+      mirrorTombstoneStatus,
+      reason: "Nessuna protezione di cancellazione attiva.",
+    };
+  }
+
+  getDeletionProtectionAssessment(): DeletionProtectionAssessment {
+    const localTombstoneState = this.readLocalTombstoneState();
+    const deletionGuardState = this.readDeletionGuardState();
+    return this.computeDeletionProtectionAssessment({
+      localTombstoneState,
+      deletionGuardState,
+      mirrorTombstoneStatus:
+        !this.idbMirrorEnabled || !this.idbMirror.isSupported() ? "unavailable" : "unknown",
+    });
+  }
+
+  async assessDeletionProtectionAsync(): Promise<DeletionProtectionAssessment> {
+    const localTombstoneState = this.readLocalTombstoneState();
+    const deletionGuardState = this.readDeletionGuardState();
+    let mirrorTombstoneStatus: MirrorTombstoneStatus = "unavailable";
+
+    if (this.idbMirrorEnabled && this.idbMirror.isSupported()) {
+      try {
+        const read = await this.idbMirror.get(ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY);
+        if (read.status === "unsupported") {
+          mirrorTombstoneStatus = "unavailable";
+        } else if (read.status === "failed") {
+          mirrorTombstoneStatus = "failed";
+        } else if (read.status === "rejected") {
+          mirrorTombstoneStatus = "corrupted";
+        } else if (!read.found || read.status === "not_found") {
+          mirrorTombstoneStatus = "missing";
+        } else {
+          const parsed = this.parseTombstoneRaw(read.value);
+          mirrorTombstoneStatus =
+            parsed.state === "valid"
+              ? "valid"
+              : parsed.state === "corrupted"
+              ? "corrupted"
+              : "missing";
+        }
+      } catch {
+        mirrorTombstoneStatus = "failed";
+      }
+    }
+
+    return this.computeDeletionProtectionAssessment({
+      localTombstoneState,
+      deletionGuardState,
+      mirrorTombstoneStatus,
+    });
+  }
+
   private parseCandidateRaw(
     rawStr: string | null | undefined,
     strictEnvelopeMode: boolean
@@ -1131,6 +1399,13 @@ export class DataRepository {
     }
 
     const revision = extractEnvelopeRevision(parsed, payloadCandidate);
+    const parsedSource: RecordSource | undefined =
+      parsed.source === "user" ||
+      parsed.source === "migration" ||
+      parsed.source === "import" ||
+      parsed.source === "engine"
+        ? parsed.source
+        : undefined;
     const normalizedSnapshot: OperationalDataSnapshot = {
       ...snapshot,
       schemaVersion: CURRENT_SCHEMA_VERSION,
@@ -1144,6 +1419,7 @@ export class DataRepository {
       revision,
       updatedAt,
       updatedAtMs: parseTimestampMs(updatedAt),
+      source: parsedSource,
       rawStr,
     };
   }
@@ -1367,8 +1643,16 @@ export class DataRepository {
         this.log("warn", "migration_backup_write_failed", backupWriteResult.errorCode);
       }
       if (migrated) {
-        this.log("info", "migration_completed", `from v${fromVersion} to v${CURRENT_SCHEMA_VERSION}`);
         this.persistSnapshot(snapshot, "migration");
+        if (this.lastWriteResult && !this.lastWriteResult.ok) {
+          this.log(
+            "warn",
+            "migration_persist_failed_fail_closed",
+            `${this.lastWriteResult.status}:${this.lastWriteResult.errorCode ?? "WRITE_ERROR"}`
+          );
+          return createEmptySnapshot();
+        }
+        this.log("info", "migration_completed", `from v${fromVersion} to v${CURRENT_SCHEMA_VERSION}`);
       }
       return snapshot;
     }
@@ -1433,10 +1717,30 @@ export class DataRepository {
 
   private async mirrorWriteWithPostTombstoneCleanup(
     serializedEnvelope: string,
-    expectedMutationCounter: number
+    expectedMutationCounter: number,
+    allowTombstoneCleanup: boolean
   ): Promise<void> {
     if (!this.idbMirrorEnabled) return;
     try {
+      if (!allowTombstoneCleanup) {
+        const tombRead = await this.idbMirror.get(ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY);
+        if (
+          tombRead.status === "failed" ||
+          tombRead.status === "rejected" ||
+          (tombRead.status === "succeeded" && tombRead.found)
+        ) {
+          this.log(
+            "warn",
+            "non_voluntary_mirror_write_blocked_by_idb_tombstone",
+            tombRead.status
+          );
+          return;
+        }
+        if (this.mutationCounter !== expectedMutationCounter) {
+          return;
+        }
+      }
+
       const putRes = await this.idbMirror.put(OPERATIONAL_STORAGE_KEY, serializedEnvelope);
       if (!putRes.ok) {
         this.log(
@@ -1446,7 +1750,7 @@ export class DataRepository {
         );
         return;
       }
-      if (this.mutationCounter !== expectedMutationCounter) {
+      if (!allowTombstoneCleanup || this.mutationCounter !== expectedMutationCounter) {
         return;
       }
       const tombDeleteRes = await this.idbMirror.delete(ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY);
@@ -1671,7 +1975,11 @@ export class DataRepository {
       }
 
       if (this.idbMirrorEnabled) {
-        void this.mirrorWriteWithPostTombstoneCleanup(serialized, postMutationCounter);
+        void this.mirrorWriteWithPostTombstoneCleanup(
+          serialized,
+          postMutationCounter,
+          isVoluntaryUserWrite
+        );
       }
       this.log("info", "snapshot_saved", `rev=${nextSnapshot.revision}`);
       return nextSnapshot;
@@ -1829,12 +2137,14 @@ export class DataRepository {
         OPERATIONAL_DELETION_GUARD_KEY,
         JSON.stringify(guard)
       );
-      persistedMarker = guardWrite.ok;
-      if (!guardWrite.ok) {
+      persistedMarker = guardWrite.ok && this.verifyLocalGuardPersisted(guard);
+      if (!persistedMarker) {
         this.log(
           "warn",
           "operational_deletion_guard_persist_failed",
-          `${guardWrite.status}:${guardWrite.errorCode ?? "WRITE_ERROR"}`
+          guardWrite.ok
+            ? "unverifiable:READBACK_MISMATCH"
+            : `${guardWrite.status}:${guardWrite.errorCode ?? "WRITE_ERROR"}`
         );
       }
     }
@@ -1875,6 +2185,14 @@ export class DataRepository {
       OPERATIONAL_TOMBSTONE_KEY,
       serializedTombstone
     );
+    if (tombWriteResult.ok && !this.verifyLocalTombstonePersisted(tombstone)) {
+      tombWriteResult = {
+        ok: false,
+        status: "unverifiable",
+        errorCode: "WRITE_ERROR",
+        message: "Verifica readback del tombstone operativo locale fallita.",
+      };
+    }
     let quotaDeferredTombstone = false;
 
     if (!tombWriteResult.ok) {
@@ -1935,8 +2253,17 @@ export class DataRepository {
             OPERATIONAL_TOMBSTONE_KEY,
             serializedTombstone
           );
+          if (tombWriteResult.ok && !this.verifyLocalTombstonePersisted(tombstone)) {
+            tombWriteResult = {
+              ok: false,
+              status: "unverifiable",
+              errorCode: "WRITE_ERROR",
+              message: "Verifica readback del tombstone operativo locale fallita.",
+            };
+          }
         }
-        tombstoneStillPersisted = tombWriteResult.ok;
+        tombstoneStillPersisted =
+          tombWriteResult.ok && this.verifyLocalTombstonePersisted(tombstone);
         this.mutationCounter += 1;
         this.lastKnownRevision = Math.max(this.lastKnownRevision, tombstone.deletedRevision);
         this.sessionDeletionTombstone = tombstone;
@@ -1981,6 +2308,14 @@ export class DataRepository {
         OPERATIONAL_TOMBSTONE_KEY,
         serializedTombstone
       );
+      if (tombWriteResult.ok && !this.verifyLocalTombstonePersisted(tombstone)) {
+        tombWriteResult = {
+          ok: false,
+          status: "unverifiable",
+          errorCode: "WRITE_ERROR",
+          message: "Verifica readback del tombstone operativo locale fallita.",
+        };
+      }
       if (!tombWriteResult.ok) {
         errors.push(
           `Dati locali eliminati, ma scrittura tombstone locale fallita (${tombWriteResult.errorCode ?? tombWriteResult.status}).`
@@ -1993,6 +2328,18 @@ export class DataRepository {
       }
     }
 
+    const verifiedLocalTombstone =
+      tombWriteResult.ok && this.verifyLocalTombstonePersisted(tombstone);
+    if (!verifiedLocalTombstone && tombWriteResult.ok) {
+      tombWriteResult = {
+        ok: false,
+        status: "unverifiable",
+        errorCode: "WRITE_ERROR",
+        message: "Verifica readback del tombstone operativo locale fallita.",
+      };
+      errors.push("Dati locali eliminati, ma verifica readback del tombstone locale fallita.");
+    }
+
     this.mutationCounter += 1;
     this.lastKnownRevision = Math.max(this.lastKnownRevision, tombstone.deletedRevision);
     this.sessionDeletionTombstone = tombstone;
@@ -2001,7 +2348,7 @@ export class DataRepository {
       deletionGuardActive: false,
       deletionGuardPersistedLocal: false,
     };
-    if (tombWriteResult.ok) {
+    if (verifiedLocalTombstone) {
       this.clearRuntimeDeletionGuard();
       safeAdapterRemoveItem(this.adapter, OPERATIONAL_DELETION_GUARD_KEY);
     } else {
@@ -2013,15 +2360,15 @@ export class DataRepository {
       );
     }
 
-    this.lastWriteResult = tombWriteResult.ok
+    this.lastWriteResult = verifiedLocalTombstone
       ? { ok: true, status: "succeeded" }
       : tombWriteResult;
 
     return {
-      ok: tombWriteResult.ok,
+      ok: verifiedLocalTombstone,
       deletedLocal: true,
       partialDeletion: false,
-      tombstonePersistedLocal: tombWriteResult.ok,
+      tombstonePersistedLocal: verifiedLocalTombstone,
       deletionGuardActive: guardStatus.deletionGuardActive,
       deletionGuardPersistedLocal: guardStatus.deletionGuardPersistedLocal,
       tombstone,
@@ -2174,9 +2521,25 @@ export class DataRepository {
     return true;
   }
 
+  private resolveMirrorTombstoneStatusFromWrite(
+    tombstoneRes: IndexedDbMirrorWriteResult | null
+  ): MirrorTombstoneStatus {
+    if (!this.idbMirrorEnabled || !tombstoneRes || tombstoneRes.status === "unsupported") {
+      return "unavailable";
+    }
+    if (tombstoneRes.ok) {
+      return "valid";
+    }
+    if (tombstoneRes.status === "rejected") {
+      return "corrupted";
+    }
+    return "failed";
+  }
+
   async deleteOperationalDataAsync(confirmed = true): Promise<OperationalDeletionResult> {
     if (!confirmed) {
       this.log("warn", "delete_blocked_missing_confirmation");
+      const currentAssessment = this.getDeletionProtectionAssessment();
       return {
         ok: false,
         deletedLocal: false,
@@ -2186,6 +2549,11 @@ export class DataRepository {
         localProtectionPersisted: false,
         deletionGuardActive: false,
         deletionGuardPersistedLocal: false,
+        protectionLevel: currentAssessment.level,
+        durableGuarantee: currentAssessment.durableGuarantee,
+        postRestartProtected: currentAssessment.postRestartProtected,
+        requiresExplicitUserDecision: currentAssessment.requiresExplicitUserDecision,
+        protectionAssessment: currentAssessment,
         status: "blocked",
         errors: ["Conferma esplicita richiesta per eliminare i dati operativi."],
         message: "Cancellazione bloccata: conferma esplicita mancante.",
@@ -2200,6 +2568,13 @@ export class DataRepository {
           localPhase.serializedTombstone,
           expectedCounter
         );
+        const partialAssessment = this.computeDeletionProtectionAssessment({
+          localTombstoneState: this.readLocalTombstoneState(),
+          deletionGuardState: this.readDeletionGuardState(),
+          mirrorTombstoneStatus: this.resolveMirrorTombstoneStatusFromWrite(
+            mirrorPhasePartial.tombstoneRes
+          ),
+        });
         return {
           ok: false,
           deletedLocal: false,
@@ -2209,6 +2584,11 @@ export class DataRepository {
           localProtectionPersisted: localPhase.tombstonePersistedLocal,
           deletionGuardActive: localPhase.deletionGuardActive,
           deletionGuardPersistedLocal: localPhase.deletionGuardPersistedLocal,
+          protectionLevel: partialAssessment.level,
+          durableGuarantee: partialAssessment.durableGuarantee,
+          postRestartProtected: partialAssessment.postRestartProtected,
+          requiresExplicitUserDecision: partialAssessment.requiresExplicitUserDecision,
+          protectionAssessment: partialAssessment,
           status: "partial_failure",
           tombstone: localPhase.tombstone,
           localWriteResult: localPhase.localWriteResult,
@@ -2216,19 +2596,34 @@ export class DataRepository {
           mirrorDeleteResult: mirrorPhasePartial.deleteRes,
           errors: [...localPhase.errors, ...mirrorPhasePartial.errors],
           message:
-            "Cancellazione locale eseguita solo parzialmente; attivata protezione anti-resurrezione.",
+            partialAssessment.durableGuarantee
+              ? "Cancellazione locale eseguita solo parzialmente; attivata protezione persistente anti-resurrezione."
+              : "Cancellazione locale eseguita solo parzialmente; protezione attiva solo per la sessione corrente senza garanzia dopo il riavvio.",
         };
       }
+
+      const failedAssessment = this.computeDeletionProtectionAssessment({
+        localTombstoneState: this.readLocalTombstoneState(),
+        deletionGuardState: this.readDeletionGuardState(),
+        mirrorTombstoneStatus:
+          !this.idbMirrorEnabled || !this.idbMirror.isSupported() ? "unavailable" : "unknown",
+        deletionAttemptFailedWithoutBlock: !localPhase.partialDeletion,
+      });
 
       return {
         ok: false,
         deletedLocal: false,
         deletedMirror: false,
-        tombstonePersistedLocal: false,
+        tombstonePersistedLocal: localPhase.tombstonePersistedLocal,
         tombstonePersistedMirror: false,
-        localProtectionPersisted: false,
+        localProtectionPersisted: localPhase.tombstonePersistedLocal,
         deletionGuardActive: localPhase.deletionGuardActive,
         deletionGuardPersistedLocal: localPhase.deletionGuardPersistedLocal,
+        protectionLevel: failedAssessment.level,
+        durableGuarantee: failedAssessment.durableGuarantee,
+        postRestartProtected: failedAssessment.postRestartProtected,
+        requiresExplicitUserDecision: failedAssessment.requiresExplicitUserDecision,
+        protectionAssessment: failedAssessment,
         status: "failed",
         tombstone: localPhase.tombstone,
         localWriteResult: localPhase.localWriteResult,
@@ -2257,6 +2652,12 @@ export class DataRepository {
       ? "completed"
       : "partial_failure";
 
+    const assessment = this.computeDeletionProtectionAssessment({
+      localTombstoneState: this.readLocalTombstoneState(),
+      deletionGuardState: this.readDeletionGuardState(),
+      mirrorTombstoneStatus: this.resolveMirrorTombstoneStatusFromWrite(mirrorPhase.tombstoneRes),
+    });
+
     if (completed) {
       this.log("info", "operational_data_deleted_async");
     } else {
@@ -2264,12 +2665,15 @@ export class DataRepository {
     }
 
     let message = "Dati operativi eliminati con protezione tombstone completata.";
-    if (!localPhase.tombstonePersistedLocal && mirrorFailed) {
+    if (!assessment.durableGuarantee) {
+      message =
+        "Dati operativi locali eliminati, ma nessun supporto durevole è disponibile: protezione attiva solo in memoria runtime e persa al riavvio completo.";
+    } else if (!localPhase.tombstonePersistedLocal && mirrorFailed) {
       message =
         "Dati locali eliminati, ma protezione tombstone fallita sia in locale che su IndexedDB.";
     } else if (!localPhase.tombstonePersistedLocal) {
       message =
-        "Dati locali eliminati, ma il tombstone locale non è stato persistito; protezione persistente locale assente.";
+        "Dati locali eliminati, ma il tombstone locale non è stato persistito; protezione locale persistente assente.";
     } else if (mirrorFailed) {
       message =
         "Dati locali e tombstone locale protetti, ma aggiornamento tombstone/cancellazione su IndexedDB parzialmente fallito.";
@@ -2284,6 +2688,11 @@ export class DataRepository {
       localProtectionPersisted: localPhase.tombstonePersistedLocal,
       deletionGuardActive: localPhase.deletionGuardActive,
       deletionGuardPersistedLocal: localPhase.deletionGuardPersistedLocal,
+      protectionLevel: assessment.level,
+      durableGuarantee: assessment.durableGuarantee,
+      postRestartProtected: assessment.postRestartProtected,
+      requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+      protectionAssessment: assessment,
       status,
       tombstone: localPhase.tombstone,
       localWriteResult: localPhase.localWriteResult,
@@ -2371,6 +2780,11 @@ export class DataRepository {
             "recovery_blocked_by_opaque_local_tombstone",
             localTombstoneState.status
           );
+          const assessment = this.computeDeletionProtectionAssessment({
+            localTombstoneState,
+            deletionGuardState,
+            mirrorTombstoneStatus: "unavailable",
+          });
           return {
             ok: false,
             applied: false,
@@ -2380,6 +2794,10 @@ export class DataRepository {
             tombstone: null,
             localTombstoneStatus: localTombstoneState.status,
             deletionGuardStatus: deletionGuardState.status,
+            protectionLevel: assessment.level,
+            durableGuarantee: assessment.durableGuarantee,
+            requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+            protectionAssessment: assessment,
             legacyMigrationBlocked: true,
             validationErrorCode: localTombstoneState.validationErrorCode,
             snapshot: createEmptySnapshot(),
@@ -2400,6 +2818,11 @@ export class DataRepository {
             "recovery_blocked_by_opaque_deletion_guard",
             deletionGuardState.status
           );
+          const assessment = this.computeDeletionProtectionAssessment({
+            localTombstoneState,
+            deletionGuardState,
+            mirrorTombstoneStatus: "unavailable",
+          });
           return {
             ok: false,
             applied: false,
@@ -2409,6 +2832,10 @@ export class DataRepository {
             tombstone: null,
             localTombstoneStatus: localTombstoneState.status,
             deletionGuardStatus: deletionGuardState.status,
+            protectionLevel: assessment.level,
+            durableGuarantee: assessment.durableGuarantee,
+            requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+            protectionAssessment: assessment,
             legacyMigrationBlocked: true,
             validationErrorCode: deletionGuardState.validationErrorCode,
             snapshot: createEmptySnapshot(),
@@ -2427,6 +2854,7 @@ export class DataRepository {
         const blockedByLocalTombstone =
           activeLocalTombstone !== null &&
           (localPrimary.state !== "valid" ||
+            localPrimary.source === "migration" ||
             !doesSnapshotSupersedeTombstone(
               localPrimary.revision,
               localPrimary.updatedAtMs,
@@ -2436,6 +2864,7 @@ export class DataRepository {
         const blockedByActiveGuard =
           activeGuard !== null &&
           (localPrimary.state !== "valid" ||
+            localPrimary.source === "migration" ||
             !doesSnapshotSupersedeGuard(
               localPrimary.revision,
               localPrimary.updatedAtMs,
@@ -2443,6 +2872,17 @@ export class DataRepository {
             ));
 
         if (blockedByLocalTombstone || blockedByActiveGuard) {
+          if (localPrimary.state === "valid" && localPrimary.source === "migration" && baselinePrimaryRead.ok) {
+            safeAdapterRemoveItem(this.adapter, OPERATIONAL_STORAGE_KEY);
+            safeAdapterRemoveItem(this.adapter, OPERATIONAL_BACKUP_KEY);
+            this.mutationCounter += 1;
+            this.log("warn", "spurious_migration_reverted_by_tombstone");
+          }
+          const assessment = this.computeDeletionProtectionAssessment({
+            localTombstoneState,
+            deletionGuardState,
+            mirrorTombstoneStatus: "unavailable",
+          });
           return {
             ok: true,
             applied: false,
@@ -2452,6 +2892,10 @@ export class DataRepository {
             tombstone: activeLocalTombstone,
             localTombstoneStatus: localTombstoneState.status,
             deletionGuardStatus: deletionGuardState.status,
+            protectionLevel: assessment.level,
+            durableGuarantee: assessment.durableGuarantee,
+            requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+            protectionAssessment: assessment,
             legacyMigrationBlocked: true,
             snapshot: createEmptySnapshot(),
             mirrorResult: disabledResult,
@@ -2542,6 +2986,29 @@ export class DataRepository {
       const mirrorUnavailable =
         mirrorDataRead.status === "unsupported" || mirrorDataRead.status === "failed";
 
+      const mirrorTombstoneParsed =
+        mirrorTombstoneRead.status === "succeeded" && mirrorTombstoneRead.found
+          ? this.parseTombstoneRaw(mirrorTombstoneRead.value)
+          : mirrorTombstoneRead.status === "rejected"
+          ? ({
+              state: "corrupted",
+              validationErrorCode:
+                mirrorTombstoneRead.validationErrorCode ?? "INVALID_TOMBSTONE",
+              reason: mirrorTombstoneRead.message,
+            } satisfies ParsedTombstoneCandidate)
+          : ({ state: "missing" } satisfies ParsedTombstoneCandidate);
+
+      const mirrorTombstoneStatus: MirrorTombstoneStatus =
+        mirrorTombstoneRead.status === "unsupported"
+          ? "unavailable"
+          : mirrorTombstoneRead.status === "failed"
+          ? "failed"
+          : mirrorTombstoneParsed.state === "corrupted"
+          ? "corrupted"
+          : mirrorTombstoneParsed.state === "valid"
+          ? "valid"
+          : "missing";
+
       // Fail-closed: tombstone o guardia locale corrotti/non leggibili bloccano qualsiasi recupero da mirror o backup
       // senza mai cancellarli né interpretarli come assenti.
       if (localTombstoneState.status === "corrupted") {
@@ -2550,6 +3017,11 @@ export class DataRepository {
           "recovery_blocked_by_corrupted_local_tombstone",
           localTombstoneState.validationErrorCode ?? "INVALID_TOMBSTONE"
         );
+        const assessment = this.computeDeletionProtectionAssessment({
+          localTombstoneState,
+          deletionGuardState,
+          mirrorTombstoneStatus,
+        });
         return {
           ok: false,
           applied: false,
@@ -2559,6 +3031,10 @@ export class DataRepository {
           tombstone: null,
           localTombstoneStatus: "corrupted",
           deletionGuardStatus: deletionGuardState.status,
+          protectionLevel: assessment.level,
+          durableGuarantee: assessment.durableGuarantee,
+          requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+          protectionAssessment: assessment,
           legacyMigrationBlocked: true,
           validationErrorCode: localTombstoneState.validationErrorCode,
           snapshot: createEmptySnapshot(),
@@ -2569,6 +3045,11 @@ export class DataRepository {
       }
 
       if (localTombstoneState.status === "unavailable") {
+        const assessment = this.computeDeletionProtectionAssessment({
+          localTombstoneState,
+          deletionGuardState,
+          mirrorTombstoneStatus,
+        });
         // Se anche il mirror è non disponibile (es. SecurityError su entrambi gli storage) e non esiste backup applicabile,
         // segnala mirror_unavailable preservando comunque protezione fail-closed (nessun recupero da backup).
         if (mirrorUnavailable && !baselineBackupRead.ok) {
@@ -2580,6 +3061,10 @@ export class DataRepository {
             tombstone: null,
             localTombstoneStatus: "unavailable",
             deletionGuardStatus: deletionGuardState.status,
+            protectionLevel: assessment.level,
+            durableGuarantee: assessment.durableGuarantee,
+            requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+            protectionAssessment: assessment,
             legacyMigrationBlocked: true,
             snapshot: createEmptySnapshot(),
             mirrorResult: mirrorDataRead,
@@ -2600,6 +3085,10 @@ export class DataRepository {
           tombstone: null,
           localTombstoneStatus: "unavailable",
           deletionGuardStatus: deletionGuardState.status,
+          protectionLevel: assessment.level,
+          durableGuarantee: assessment.durableGuarantee,
+          requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+          protectionAssessment: assessment,
           legacyMigrationBlocked: true,
           snapshot: createEmptySnapshot(),
           mirrorResult: mirrorDataRead,
@@ -2617,6 +3106,11 @@ export class DataRepository {
           "recovery_blocked_by_opaque_deletion_guard",
           deletionGuardState.status
         );
+        const assessment = this.computeDeletionProtectionAssessment({
+          localTombstoneState,
+          deletionGuardState,
+          mirrorTombstoneStatus,
+        });
         return {
           ok: false,
           applied: false,
@@ -2626,6 +3120,10 @@ export class DataRepository {
           tombstone: null,
           localTombstoneStatus: localTombstoneState.status,
           deletionGuardStatus: deletionGuardState.status,
+          protectionLevel: assessment.level,
+          durableGuarantee: assessment.durableGuarantee,
+          requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+          protectionAssessment: assessment,
           legacyMigrationBlocked: true,
           validationErrorCode: deletionGuardState.validationErrorCode,
           snapshot: createEmptySnapshot(),
@@ -2637,25 +3135,17 @@ export class DataRepository {
         };
       }
 
-      // Se anche il tombstone in IndexedDB risulta corrotto/rifiutato, blocca il recovery fail-closed.
-      const mirrorTombstoneParsed =
-        mirrorTombstoneRead.status === "succeeded" && mirrorTombstoneRead.found
-          ? this.parseTombstoneRaw(mirrorTombstoneRead.value)
-          : mirrorTombstoneRead.status === "rejected"
-          ? ({
-              state: "corrupted",
-              validationErrorCode:
-                mirrorTombstoneRead.validationErrorCode ?? "INVALID_TOMBSTONE",
-              reason: mirrorTombstoneRead.message,
-            } satisfies ParsedTombstoneCandidate)
-          : ({ state: "missing" } satisfies ParsedTombstoneCandidate);
-
       if (mirrorTombstoneParsed.state === "corrupted") {
         this.log(
           "warn",
           "recovery_blocked_by_corrupted_mirror_tombstone",
           mirrorTombstoneParsed.validationErrorCode ?? "INVALID_TOMBSTONE"
         );
+        const assessment = this.computeDeletionProtectionAssessment({
+          localTombstoneState,
+          deletionGuardState,
+          mirrorTombstoneStatus: "corrupted",
+        });
         return {
           ok: false,
           applied: false,
@@ -2665,6 +3155,10 @@ export class DataRepository {
           tombstone: null,
           localTombstoneStatus: localTombstoneState.status,
           deletionGuardStatus: deletionGuardState.status,
+          protectionLevel: assessment.level,
+          durableGuarantee: assessment.durableGuarantee,
+          requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+          protectionAssessment: assessment,
           legacyMigrationBlocked: true,
           validationErrorCode: mirrorTombstoneParsed.validationErrorCode,
           snapshot: createEmptySnapshot(),
@@ -2682,6 +3176,7 @@ export class DataRepository {
         const localBlockedByTombOrGuard =
           (activeLocalTombstone !== null &&
             (localPrimary.state !== "valid" ||
+              localPrimary.source === "migration" ||
               !doesSnapshotSupersedeTombstone(
                 localPrimary.revision,
                 localPrimary.updatedAtMs,
@@ -2690,13 +3185,26 @@ export class DataRepository {
               ))) ||
           (activeGuard !== null &&
             (localPrimary.state !== "valid" ||
+              localPrimary.source === "migration" ||
               !doesSnapshotSupersedeGuard(
                 localPrimary.revision,
                 localPrimary.updatedAtMs,
                 activeGuard
               )));
 
+        const assessment = this.computeDeletionProtectionAssessment({
+          localTombstoneState,
+          deletionGuardState,
+          mirrorTombstoneStatus: "failed",
+        });
+
         if (localBlockedByTombOrGuard) {
+          if (localPrimary.state === "valid" && localPrimary.source === "migration" && baselinePrimaryRead.ok) {
+            safeAdapterRemoveItem(this.adapter, OPERATIONAL_STORAGE_KEY);
+            safeAdapterRemoveItem(this.adapter, OPERATIONAL_BACKUP_KEY);
+            this.mutationCounter += 1;
+            this.log("warn", "spurious_migration_reverted_by_tombstone");
+          }
           return {
             ok: true,
             applied: false,
@@ -2706,6 +3214,10 @@ export class DataRepository {
             tombstone: activeLocalTombstone,
             localTombstoneStatus: localTombstoneState.status,
             deletionGuardStatus: deletionGuardState.status,
+            protectionLevel: assessment.level,
+            durableGuarantee: assessment.durableGuarantee,
+            requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+            protectionAssessment: assessment,
             legacyMigrationBlocked: true,
             snapshot: createEmptySnapshot(),
             mirrorResult: mirrorTombstoneRead,
@@ -2726,6 +3238,10 @@ export class DataRepository {
           sourceWinner: localPrimary.state === "valid" ? "local" : "none",
           localTombstoneStatus: localTombstoneState.status,
           deletionGuardStatus: deletionGuardState.status,
+          protectionLevel: assessment.level,
+          durableGuarantee: assessment.durableGuarantee,
+          requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+          protectionAssessment: assessment,
           snapshot:
             localPrimary.state === "valid" && localPrimary.snapshot
               ? localPrimary.snapshot
@@ -2764,15 +3280,17 @@ export class DataRepository {
         mirrorTombstone
       );
 
-      // Regola G & C3-C2b-G: gestione tombstone, guardia parziale/persistita e superamento controllato su nuova scrittura utente.
+      // Regola G & C3-C2b-G & C3-C2b-H: gestione tombstone, guardia parziale/persistita e superamento controllato su nuova scrittura utente.
       if (effectiveTombstone || activeGuard) {
         const hasLocalTombstone =
           localTombstone !== null ||
           this.sessionDeletionTombstone !== null ||
           activeGuard !== null;
+        const localIsAutoMigrationOnly = localPrimary.source === "migration";
         const localSupersedesTombstone =
           !effectiveTombstone ||
           (localPrimary.state === "valid" &&
+            !localIsAutoMigrationOnly &&
             doesSnapshotSupersedeTombstone(
               localPrimary.revision,
               localPrimary.updatedAtMs,
@@ -2782,6 +3300,7 @@ export class DataRepository {
         const localSupersedesGuard =
           !activeGuard ||
           (localPrimary.state === "valid" &&
+            !localIsAutoMigrationOnly &&
             doesSnapshotSupersedeGuard(
               localPrimary.revision,
               localPrimary.updatedAtMs,
@@ -2789,6 +3308,7 @@ export class DataRepository {
             ));
         const localSupersedes =
           localPrimary.state === "valid" &&
+          !localIsAutoMigrationOnly &&
           localSupersedesTombstone &&
           localSupersedesGuard;
 
@@ -2870,14 +3390,37 @@ export class DataRepository {
           };
         }
 
-        // Tombstone o guardia di cancellazione prevalgono: nessuna resurrezione da mirror, backup o legacy.
-        if (effectiveTombstone && !localTombstone && baselinePrimaryRead.ok && this.adapter.isAvailable()) {
-          safeAdapterSetItem(
-            this.adapter,
-            OPERATIONAL_TOMBSTONE_KEY,
-            JSON.stringify(effectiveTombstone)
-          );
+        // Se prima di recoverFromMirrorAsync era partita una migrazione automatica locale mentre esisteva un tombstone IDB,
+        // annulla la migrazione spuria prima di applicare o riparare la protezione.
+        if (localPrimary.state === "valid" && localIsAutoMigrationOnly && baselinePrimaryRead.ok) {
+          safeAdapterRemoveItem(this.adapter, OPERATIONAL_STORAGE_KEY);
+          safeAdapterRemoveItem(this.adapter, OPERATIONAL_BACKUP_KEY);
+          this.mutationCounter += 1;
+          this.log("warn", "spurious_migration_reverted_by_tombstone");
         }
+
+        // Tombstone o guardia di cancellazione prevalgono: nessuna resurrezione da mirror, backup o legacy.
+        if (effectiveTombstone) {
+          this.sessionDeletionTombstone = effectiveTombstone;
+          if (!localTombstone && baselinePrimaryRead.ok && this.adapter.isAvailable()) {
+            const repairWrite = safeAdapterSetItem(
+              this.adapter,
+              OPERATIONAL_TOMBSTONE_KEY,
+              JSON.stringify(effectiveTombstone)
+            );
+            const repaired = repairWrite.ok && this.verifyLocalTombstonePersisted(effectiveTombstone);
+            if (!repaired) {
+              this.activateDeletionGuard(effectiveTombstone, "tombstone_persist_failed", false, true);
+            }
+          }
+        }
+        const postRepairLocalTombstoneState = this.readLocalTombstoneState();
+        const postRepairGuardState = this.readDeletionGuardState();
+        const assessment = this.computeDeletionProtectionAssessment({
+          localTombstoneState: postRepairLocalTombstoneState,
+          deletionGuardState: postRepairGuardState,
+          mirrorTombstoneStatus,
+        });
         return {
           ok: true,
           applied: false,
@@ -2885,8 +3428,12 @@ export class DataRepository {
           recordKind: "deletion_tombstone",
           sourceWinner: "tombstone",
           tombstone: effectiveTombstone,
-          localTombstoneStatus: localTombstoneState.status,
-          deletionGuardStatus: deletionGuardState.status,
+          localTombstoneStatus: postRepairLocalTombstoneState.status,
+          deletionGuardStatus: postRepairGuardState.status,
+          protectionLevel: assessment.level,
+          durableGuarantee: assessment.durableGuarantee,
+          requiresExplicitUserDecision: assessment.requiresExplicitUserDecision,
+          protectionAssessment: assessment,
           legacyMigrationBlocked: true,
           snapshot: createEmptySnapshot(),
           mirrorResult: mirrorDataRead,

@@ -240,6 +240,41 @@ export type DeletionGuardStatus =
   | "corrupted_guard"
   | "unavailable_guard";
 
+export type DeletionProtectionLevel =
+  | "none"
+  | "runtime_only"
+  | "local_persistent"
+  | "indexeddb_persistent"
+  | "dual_persistent"
+  | "protection_unavailable"
+  | "protection_corrupted";
+
+export type MirrorTombstoneStatus =
+  | "unknown"
+  | "missing"
+  | "valid"
+  | "corrupted"
+  | "unavailable"
+  | "failed";
+
+export interface DeletionProtectionAssessment {
+  level: DeletionProtectionLevel;
+  durableGuarantee: boolean;
+  postRestartProtected: boolean;
+  runtimeBlocked: boolean;
+  protectionUnavailable: boolean;
+  corrupted: boolean;
+  localPersistentVerified: boolean;
+  localTombstonePersisted: boolean;
+  localGuardPersisted: boolean;
+  indexedDbPersistentVerified: boolean;
+  requiresExplicitUserDecision: boolean;
+  localTombstoneStatus: LocalTombstoneStatus;
+  deletionGuardStatus: DeletionGuardStatus;
+  mirrorTombstoneStatus?: MirrorTombstoneStatus;
+  reason?: string;
+}
+
 export interface OperationalDeletionGuardRecord {
   id: string;
   recordType: "operational_deletion_guard";
@@ -263,6 +298,10 @@ export interface MirrorRecoveryResult {
   tombstone?: OperationalDeletionTombstone | null;
   localTombstoneStatus?: LocalTombstoneStatus;
   deletionGuardStatus?: DeletionGuardStatus;
+  protectionLevel?: DeletionProtectionLevel;
+  durableGuarantee?: boolean;
+  requiresExplicitUserDecision?: boolean;
+  protectionAssessment?: DeletionProtectionAssessment;
   legacyMigrationBlocked?: boolean;
   mirrorResult?: IndexedDbMirrorOperationResult | null;
   localWriteResult?: StorageWriteResult | null;
@@ -292,6 +331,11 @@ export interface OperationalDeletionResult {
   localProtectionPersisted?: boolean;
   deletionGuardActive?: boolean;
   deletionGuardPersistedLocal?: boolean;
+  protectionLevel?: DeletionProtectionLevel;
+  durableGuarantee?: boolean;
+  postRestartProtected?: boolean;
+  requiresExplicitUserDecision?: boolean;
+  protectionAssessment?: DeletionProtectionAssessment;
   status: OperationalDeletionStatus;
   tombstone?: OperationalDeletionTombstone | null;
   localWriteResult?: StorageWriteResult | null;

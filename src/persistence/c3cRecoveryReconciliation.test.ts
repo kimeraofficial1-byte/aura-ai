@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { MEMORY_STORAGE_KEYS } from "../memory/storage";
 import { createPlan, PLANS_STORAGE_KEY } from "../planning/planningEngine";
@@ -2122,4 +2123,920 @@ test("C3-C2b-G.9. Guardia di cancellazione corrotta o non leggibile blocca fail-
   assert.deepEqual(savedVol.missions, []);
   assert.equal(corruptGuardMap.has(OPERATIONAL_DELETION_GUARD_KEY), false);
 });
+
+interface RestartSubprocessPayload {
+  backingEntries: Array<[string, string]>;
+  idbEntries?: Array<[string, string]>;
+  disableIdb?: boolean;
+  blockLocalTombstoneAndGuardWrite?: boolean;
+  runRecoveryFirst?: boolean;
+  runLoadFirst?: boolean;
+}
+
+interface RestartSubprocessOutput {
+  syncAssessmentLevel: string;
+  asyncAssessmentLevel: string;
+  asyncDurableGuarantee: boolean;
+  asyncPostRestartProtected: boolean;
+  asyncRequiresExplicitUserDecision: boolean;
+  recoveryStatus: string;
+  recoveryProtectionLevel?: string;
+  recoveryDurableGuarantee?: boolean;
+  plansCount: number;
+  missionsCount: number;
+  goalsCount: number;
+  hasOperationalPrimaryKey: boolean;
+  hasLocalTombstoneKey: boolean;
+  hasLocalGuardKey: boolean;
+}
+
+function runFreshNodeProcessRestart(payload: RestartSubprocessPayload): RestartSubprocessOutput {
+  const script = `
+    import { DataRepository, OPERATIONAL_STORAGE_KEY, OPERATIONAL_TOMBSTONE_KEY, OPERATIONAL_DELETION_GUARD_KEY } from "./src/persistence/dataManagement.ts";
+    import { ALLOWED_OPERATIONAL_IDB_KEY, ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY } from "./src/persistence/storageAdapters.ts";
+
+    const payload = JSON.parse(process.env.AURA_RESTART_PAYLOAD || "{}");
+    const backing = new Map(payload.backingEntries || []);
+    const idbStore = new Map(payload.idbEntries || []);
+
+    const adapter = {
+      name: "SubprocessRestartStorage",
+      isAvailable: () => true,
+      getItem: (k) => backing.get(k) ?? null,
+      setItem: (k, v) => {
+        if (
+          payload.blockLocalTombstoneAndGuardWrite &&
+          (k === OPERATIONAL_TOMBSTONE_KEY || k === OPERATIONAL_DELETION_GUARD_KEY)
+        ) {
+          const err = new Error("Storage quota full");
+          err.name = "QuotaExceededError";
+          throw err;
+        }
+        backing.set(k, v);
+      },
+      removeItem: (k) => {
+        backing.delete(k);
+      },
+      keys: () => Array.from(backing.keys()),
+    };
+
+    const customMirror = payload.disableIdb
+      ? null
+      : {
+          getDbName: () => "subprocess_idb_mirror",
+          getLastResult: () => null,
+          isSupported: () => true,
+          get: async (key) => {
+            if (idbStore.has(key)) {
+              return {
+                ok: true,
+                operation: "get",
+                key,
+                status: "succeeded",
+                found: true,
+                value: idbStore.get(key) ?? null,
+              };
+            }
+            return {
+              ok: true,
+              operation: "get",
+              key,
+              status: "not_found",
+              found: false,
+              value: null,
+            };
+          },
+          put: async (key, value) => {
+            idbStore.set(key, value);
+            return { ok: true, operation: "put", key, status: "succeeded" };
+          },
+          delete: async (key) => {
+            idbStore.delete(key);
+            return { ok: true, operation: "delete", key, status: "succeeded" };
+          },
+        };
+
+    const repo = new DataRepository(adapter, { idbMirror: customMirror });
+    const syncAssess = repo.getDeletionProtectionAssessment();
+    const asyncAssess = await repo.assessDeletionProtectionAsync();
+
+    let preLoadSnap = null;
+    if (payload.runLoadFirst) {
+      preLoadSnap = repo.loadSnapshot();
+    }
+    const rec = await repo.recoverFromMirrorAsync();
+    const finalSnap = payload.runRecoveryFirst || !preLoadSnap ? repo.loadSnapshot() : repo.loadSnapshot();
+
+    const out = {
+      syncAssessmentLevel: syncAssess.level,
+      asyncAssessmentLevel: asyncAssess.level,
+      asyncDurableGuarantee: asyncAssess.durableGuarantee,
+      asyncPostRestartProtected: asyncAssess.postRestartProtected,
+      asyncRequiresExplicitUserDecision: asyncAssess.requiresExplicitUserDecision,
+      recoveryStatus: rec.status,
+      recoveryProtectionLevel: rec.protectionLevel,
+      recoveryDurableGuarantee: rec.durableGuarantee,
+      plansCount: finalSnap.plans.length,
+      missionsCount: finalSnap.missions.length,
+      goalsCount: finalSnap.growthGoals.length,
+      hasOperationalPrimaryKey: backing.has(OPERATIONAL_STORAGE_KEY),
+      hasLocalTombstoneKey: backing.has(OPERATIONAL_TOMBSTONE_KEY),
+      hasLocalGuardKey: backing.has(OPERATIONAL_DELETION_GUARD_KEY),
+    };
+    process.stdout.write(JSON.stringify(out));
+  `;
+
+  const res = spawnSync(
+    process.execPath,
+    ["--import", "tsx", "--input-type=module", "-e", script],
+    {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        AURA_RESTART_PAYLOAD: JSON.stringify(payload),
+      },
+    }
+  );
+  assert.equal(
+    res.status,
+    0,
+    `Subprocess restart check failed (status=${res.status}): stderr=${res.stderr}`
+  );
+  return JSON.parse(res.stdout.trim()) as RestartSubprocessOutput;
+}
+
+test("C3-C2b-H.1. State machine della protezione distingue none, runtime_only, local_persistent, indexeddb_persistent, dual_persistent, protection_unavailable e protection_corrupted", async () => {
+  // 1. none (stato iniziale pulito)
+  const { storage: cleanStorage } = createMemoryWebStorage();
+  const repoClean = new DataRepository(cleanStorage, { isolated: true });
+  const aNone = await repoClean.assessDeletionProtectionAsync();
+  assert.equal(aNone.level, "none");
+  assert.equal(aNone.durableGuarantee, false);
+  assert.equal(aNone.postRestartProtected, false);
+  assert.equal(aNone.requiresExplicitUserDecision, false);
+
+  // 2. dual_persistent (tombstone locale + tombstone IndexedDB)
+  const mockDual = createMockIdbFactory();
+  const { storage: dualStorage } = createMemoryWebStorage();
+  const repoDual = new DataRepository(dualStorage, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bh_state_dual", idbFactory: mockDual.factory }),
+  });
+  repoDual.savePlans([createPlan({ declaredGoal: "Dual", horizon: "daily", consentEnabled: false })]);
+  const delDual = await repoDual.deleteOperationalDataAsync(true);
+  assert.equal(delDual.protectionLevel, "dual_persistent");
+  assert.equal(delDual.durableGuarantee, true);
+  assert.equal(delDual.postRestartProtected, true);
+  assert.equal(delDual.requiresExplicitUserDecision, false);
+  assert.equal((await repoDual.assessDeletionProtectionAsync()).level, "dual_persistent");
+
+  // 3. local_persistent (tombstone locale ok, IDB disabilitato)
+  const { storage: localStorageOnly } = createMemoryWebStorage();
+  const repoLocalOnly = new DataRepository(localStorageOnly, { idbMirror: null });
+  const delLocalOnly = await repoLocalOnly.deleteOperationalDataAsync(true);
+  assert.equal(delLocalOnly.protectionLevel, "local_persistent");
+  assert.equal(delLocalOnly.durableGuarantee, true);
+  assert.equal(delLocalOnly.postRestartProtected, true);
+  assert.equal(repoLocalOnly.getDeletionProtectionAssessment().level, "local_persistent");
+
+  // 4. indexeddb_persistent (tombstone IDB valido, storage locale privo di marker)
+  const mockIdbOnly = createMockIdbFactory();
+  mockIdbOnly.stores.set(
+    "c3c2bh_state_idbonly",
+    new Map([
+      [ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY, makeTombstoneString({ deletedRevision: 3 })],
+    ])
+  );
+  const { storage: emptyLocal } = createMemoryWebStorage();
+  const repoIdbOnly = new DataRepository(emptyLocal, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bh_state_idbonly", idbFactory: mockIdbOnly.factory }),
+  });
+  const aIdbOnly = await repoIdbOnly.assessDeletionProtectionAsync();
+  assert.equal(aIdbOnly.level, "indexeddb_persistent");
+  assert.equal(aIdbOnly.durableGuarantee, true);
+  assert.equal(aIdbOnly.postRestartProtected, true);
+  assert.equal(aIdbOnly.indexedDbPersistentVerified, true);
+  assert.equal(aIdbOnly.localPersistentVerified, false);
+
+  // 5. runtime_only (tutti i supporti durevoli falliscono dopo delete)
+  const rtBacking = new Map<string, string>();
+  const rtAdapter: StorageAdapter = {
+    name: "QuotaRuntimeOnlyAdapter",
+    isAvailable: () => true,
+    getItem: (k) => rtBacking.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_TOMBSTONE_KEY || k === OPERATIONAL_DELETION_GUARD_KEY) {
+        throw makeDomLikeError("QuotaExceededError", "No durable local quota", 22);
+      }
+      rtBacking.set(k, v);
+    },
+    removeItem: (k) => {
+      rtBacking.delete(k);
+    },
+    keys: () => Array.from(rtBacking.keys()),
+  };
+  const repoRt = new DataRepository(rtAdapter, { idbMirror: null });
+  const delRt = await repoRt.deleteOperationalDataAsync(true);
+  assert.equal(delRt.protectionLevel, "runtime_only");
+  assert.equal(delRt.durableGuarantee, false);
+  assert.equal(delRt.postRestartProtected, false);
+  assert.equal(delRt.requiresExplicitUserDecision, true);
+  assert.equal(delRt.protectionAssessment?.protectionUnavailable, true);
+
+  // 6. protection_corrupted
+  const { storage: corruptStorage } = createMemoryWebStorage({
+    [OPERATIONAL_TOMBSTONE_KEY]: "{broken-json",
+  });
+  const repoCorrupt = new DataRepository(corruptStorage, { isolated: true });
+  const aCorrupt = repoCorrupt.getDeletionProtectionAssessment();
+  assert.equal(aCorrupt.level, "protection_corrupted");
+  assert.equal(aCorrupt.corrupted, true);
+  assert.equal(aCorrupt.durableGuarantee, false);
+  assert.equal(aCorrupt.requiresExplicitUserDecision, true);
+
+  // 7. protection_unavailable (SecurityError su lettura protezione locale)
+  const unavailAdapter: StorageAdapter = {
+    name: "UnavailProtectionAdapter",
+    isAvailable: () => false,
+    getItem: () => {
+      throw makeDomLikeError("SecurityError", "Blocked", 18);
+    },
+    setItem: () => {
+      throw makeDomLikeError("SecurityError", "Blocked", 18);
+    },
+    removeItem: () => {
+      throw makeDomLikeError("SecurityError", "Blocked", 18);
+    },
+    keys: () => [],
+  };
+  const repoUnavail = new DataRepository(unavailAdapter, { idbMirror: null });
+  const aUnavail = repoUnavail.getDeletionProtectionAssessment();
+  assert.equal(aUnavail.level, "protection_unavailable");
+  assert.equal(aUnavail.protectionUnavailable, true);
+  assert.equal(aUnavail.durableGuarantee, false);
+  assert.equal(aUnavail.requiresExplicitUserDecision, true);
+});
+
+test("C3-C2b-H.2. Cancellazione senza alcun supporto durevole dichiara runtime_only, non mente su persistenza post-riavvio e blocca la sessione corrente", async () => {
+  const failingIdb = createMockIdbFactory({
+    txError: (_idx, op) =>
+      op === "put" ? makeDomLikeError("QuotaExceededError", "IDB quota exceeded", 22) : null,
+  });
+  const legacyMissions = JSON.stringify([
+    { id: "h2-m1", title: "Missione Legacy H2", status: "active" },
+  ]);
+  const backing = new Map<string, string>([
+    [OPERATIONAL_STORAGE_KEY, makeEnvelopeString({ revision: 2, planTitle: "Piano H2" })],
+    [PLANS_STORAGE_KEY, JSON.stringify([{ id: "h2-p", title: "Leg", declaredGoal: "Leg", tasks: [] }])],
+    [MEMORY_STORAGE_KEYS.missions, legacyMissions],
+  ]);
+
+  const adapter: StorageAdapter = {
+    name: "NoDurableDeleteAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_TOMBSTONE_KEY || k === OPERATIONAL_DELETION_GUARD_KEY) {
+        throw makeDomLikeError("QuotaExceededError", "Local storage full", 22);
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const repo = new DataRepository(adapter, {
+    idbMirror: new IndexedDbMirror({ dbName: "c3c2bh_test_2", idbFactory: failingIdb.factory }),
+  });
+
+  const del = await repo.deleteOperationalDataAsync(true);
+  assert.equal(del.ok, false);
+  assert.equal(del.status, "partial_failure");
+  assert.equal(del.deletedLocal, true);
+  assert.equal(del.tombstonePersistedLocal, false);
+  assert.equal(del.deletionGuardPersistedLocal, false);
+  assert.equal(del.tombstonePersistedMirror, false);
+  assert.equal(del.protectionLevel, "runtime_only");
+  assert.equal(del.durableGuarantee, false);
+  assert.equal(del.postRestartProtected, false);
+  assert.equal(del.requiresExplicitUserDecision, true);
+  assert.equal(del.protectionAssessment?.runtimeBlocked, true);
+
+  // Nella stessa sessione JS, la WeakMap / memoria di sessione blocca comunque qualsiasi resurrezione
+  assert.deepEqual(repo.loadSnapshot().plans, []);
+  assert.deepEqual(repo.loadSnapshot().missions, []);
+  const recSameSession = await repo.recoverFromMirrorAsync();
+  assert.equal(recSameSession.status, "blocked_by_tombstone");
+  assert.equal(recSameSession.protectionLevel, "runtime_only");
+  assert.equal(recSameSession.durableGuarantee, false);
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.missions), legacyMissions);
+});
+
+test("C3-C2b-H.3. Riavvio reale in processo Node separato (perdita WeakMap) dopo runtime_only dimostra assenza di falsa garanzia persistente", async () => {
+  // Simulazione reale cross-processo: Sessione 1 elimina con tutti i supporti durevoli indisponibili,
+  // poi terminazione completa e nuovo processo Node tramite child_process.spawnSync (WeakMap persa).
+  const legacyMissions = JSON.stringify([
+    { id: "h3-m1", title: "Missione Condivisa H3", status: "active" },
+  ]);
+  const backing = new Map<string, string>([
+    [OPERATIONAL_STORAGE_KEY, makeEnvelopeString({ revision: 3, planTitle: "Piano H3" })],
+    [PLANS_STORAGE_KEY, JSON.stringify([{ id: "h3-p", title: "Leg", declaredGoal: "Leg", tasks: [] }])],
+    [MEMORY_STORAGE_KEYS.missions, legacyMissions],
+  ]);
+
+  const adapter: StorageAdapter = {
+    name: "Session1RuntimeOnlyAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_TOMBSTONE_KEY || k === OPERATIONAL_DELETION_GUARD_KEY) {
+        throw makeDomLikeError("QuotaExceededError", "No space", 22);
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const repoSession1 = new DataRepository(adapter, { idbMirror: null });
+  const del1 = await repoSession1.deleteOperationalDataAsync(true);
+  // Sessione 1 NON deve aver mentito dichiarando una protezione persistente
+  assert.equal(del1.protectionLevel, "runtime_only");
+  assert.equal(del1.durableGuarantee, false);
+  assert.equal(del1.postRestartProtected, false);
+  assert.equal(backing.has(PLANS_STORAGE_KEY), false);
+  assert.equal(backing.has(OPERATIONAL_TOMBSTONE_KEY), false);
+  assert.equal(backing.has(OPERATIONAL_DELETION_GUARD_KEY), false);
+  // La chiave condivisa AI Memory NON è stata cancellata
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.missions), legacyMissions);
+
+  // Nuovo processo JS reale (WeakMap completamente azzerata dalla terminazione V8)
+  const restartOut = runFreshNodeProcessRestart({
+    backingEntries: Array.from(backing.entries()),
+    disableIdb: true,
+    blockLocalTombstoneAndGuardWrite: true,
+  });
+  // Il nuovo processo verifica esplicitamente l'assenza di marker durevoli prima del riavvio:
+  assert.equal(restartOut.syncAssessmentLevel, "none");
+  assert.equal(restartOut.asyncAssessmentLevel, "none");
+  assert.equal(restartOut.asyncDurableGuarantee, false);
+  assert.equal(restartOut.asyncPostRestartProtected, false);
+  assert.equal(restartOut.hasLocalTombstoneKey, false);
+  assert.equal(restartOut.hasLocalGuardKey, false);
+  // Confine fisico reale: aura_planning_v1_plans è stato eliminato definitivamente in Sessione 1,
+  // mentre la chiave condivisa aura.memory.missions.v1 non può essere cancellata e (senza alcun marker durevole)
+  // risulta indistinguibile da una prima sessione non ancora migrata — motivo per cui Sessione 1 ha restituito runtime_only/durableGuarantee=false.
+  assert.equal(restartOut.plansCount, 0);
+  assert.equal(restartOut.missionsCount, 1);
+});
+
+test("C3-C2b-H.4. Riavvio reale in processo Node separato con fallback persistente OPERATIONAL_DELETION_GUARD_KEY (local_persistent) blocca resurrezione legacy", async () => {
+  const legacyMissions = JSON.stringify([
+    { id: "h4-m1", title: "Missione Legacy H4", status: "active" },
+  ]);
+  const legacyGoals = JSON.stringify([
+    { id: "h4-g1", title: "Obiettivo Legacy H4", status: "active" },
+  ]);
+  const backing = new Map<string, string>([
+    [OPERATIONAL_STORAGE_KEY, makeEnvelopeString({ revision: 2, planTitle: "Piano H4" })],
+    [PLANS_STORAGE_KEY, JSON.stringify([{ id: "h4-p", title: "Leg", declaredGoal: "Leg", tasks: [] }])],
+    [MEMORY_STORAGE_KEYS.missions, legacyMissions],
+    [MEMORY_STORAGE_KEYS.growthGoals, legacyGoals],
+  ]);
+
+  const adapter: StorageAdapter = {
+    name: "GuardFallbackOnlyAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_TOMBSTONE_KEY) {
+        throw makeDomLikeError("QuotaExceededError", "Tombstone key blocked", 22);
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const repoSession1 = new DataRepository(adapter, { idbMirror: null });
+  const del = await repoSession1.deleteOperationalDataAsync(true);
+  assert.equal(del.deletedLocal, true);
+  assert.equal(del.tombstonePersistedLocal, false);
+  assert.equal(del.deletionGuardPersistedLocal, true);
+  assert.equal(del.protectionLevel, "local_persistent");
+  assert.equal(del.durableGuarantee, true);
+  assert.equal(del.postRestartProtected, true);
+  assert.equal(del.requiresExplicitUserDecision, false);
+  assert.ok(backing.has(OPERATIONAL_DELETION_GUARD_KEY));
+
+  // Nuovo processo JS reale (WeakMap runtime persa, sopravvive SOLO OPERATIONAL_DELETION_GUARD_KEY su storage)
+  const restartOut = runFreshNodeProcessRestart({
+    backingEntries: Array.from(backing.entries()),
+    disableIdb: true,
+    runLoadFirst: true,
+  });
+  assert.equal(restartOut.syncAssessmentLevel, "local_persistent");
+  assert.equal(restartOut.asyncAssessmentLevel, "local_persistent");
+  assert.equal(restartOut.asyncDurableGuarantee, true);
+  assert.equal(restartOut.asyncPostRestartProtected, true);
+  assert.equal(restartOut.recoveryStatus, "blocked_by_tombstone");
+  assert.equal(restartOut.recoveryProtectionLevel, "local_persistent");
+  assert.equal(restartOut.plansCount, 0);
+  assert.equal(restartOut.missionsCount, 0);
+  assert.equal(restartOut.goalsCount, 0);
+  assert.equal(restartOut.hasOperationalPrimaryKey, false);
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.missions), legacyMissions);
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.growthGoals), legacyGoals);
+});
+
+test("C3-C2b-H.5. Riavvio reale in processo Node separato con solo tombstone IndexedDB (indexeddb_persistent) blocca dati stale e ripara protezione locale", async () => {
+  const legacyMissions = JSON.stringify([
+    { id: "h5-m1", title: "Missione Legacy H5", status: "active" },
+  ]);
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bh_test_5";
+  const staleIdbSnapshot = makeEnvelopeString({ revision: 3, planTitle: "Stale IDB H5" });
+
+  // Sessione 1: tombstone e guard falliscono in locale, ma tombstone IDB riesce
+  const backing = new Map<string, string>([
+    [OPERATIONAL_STORAGE_KEY, staleIdbSnapshot],
+    [MEMORY_STORAGE_KEYS.missions, legacyMissions],
+  ]);
+  const quotaLocalAdapter: StorageAdapter = {
+    name: "IdbOnlyPersistenceAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_TOMBSTONE_KEY || k === OPERATIONAL_DELETION_GUARD_KEY) {
+        throw makeDomLikeError("QuotaExceededError", "Local storage full", 22);
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const mirror1 = new IndexedDbMirror({ dbName, idbFactory: mock.factory });
+  const repo1 = new DataRepository(quotaLocalAdapter, { idbMirror: mirror1 });
+  const del = await repo1.deleteOperationalDataAsync(true);
+  assert.equal(del.deletedLocal, true);
+  assert.equal(del.tombstonePersistedLocal, false);
+  assert.equal(del.deletionGuardPersistedLocal, false);
+  assert.equal(del.tombstonePersistedMirror, true);
+  assert.equal(del.protectionLevel, "indexeddb_persistent");
+  assert.equal(del.durableGuarantee, true);
+  assert.equal(del.postRestartProtected, true);
+
+  // Rimettiamo anche un vecchio dato stale in IDB per verificare che non resusciti nel nuovo processo
+  const idbSnapshot = mock.stores.get(dbName)!;
+  idbSnapshot.set(ALLOWED_OPERATIONAL_IDB_KEY, staleIdbSnapshot);
+
+  // Nuovo processo JS reale (WeakMap persa, localStorage ripristinato ma scrivibile adesso -> riparazione automatica!)
+  const restartOut = runFreshNodeProcessRestart({
+    backingEntries: Array.from(backing.entries()),
+    idbEntries: Array.from(idbSnapshot.entries()).map(([k, v]) => [k, String(v)]),
+    disableIdb: false,
+    runRecoveryFirst: true,
+  });
+  assert.equal(restartOut.syncAssessmentLevel, "none");
+  assert.equal(restartOut.asyncAssessmentLevel, "indexeddb_persistent");
+  assert.equal(restartOut.asyncDurableGuarantee, true);
+  assert.equal(restartOut.asyncPostRestartProtected, true);
+  assert.equal(restartOut.recoveryStatus, "blocked_by_tombstone");
+  assert.equal(restartOut.recoveryProtectionLevel, "dual_persistent");
+  assert.equal(restartOut.recoveryDurableGuarantee, true);
+  assert.equal(restartOut.plansCount, 0);
+  assert.equal(restartOut.missionsCount, 0);
+  assert.equal(restartOut.hasOperationalPrimaryKey, false);
+  assert.equal(restartOut.hasLocalTombstoneKey, true);
+});
+
+test("C3-C2b-H.6. Doppia persistenza dual_persistent garantisce protezione completa attraverso riavvio reale in processo Node separato", async () => {
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bh_test_6";
+  const legacyMissions = JSON.stringify([
+    { id: "h6-m1", title: "Missione Legacy H6", status: "active" },
+  ]);
+  const { storage, backingMap } = createMemoryWebStorage({
+    [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+  });
+  const repo = new DataRepository(storage, {
+    idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
+  });
+
+  repo.savePlans([createPlan({ declaredGoal: "Dual Persist H6", horizon: "weekly", consentEnabled: false })]);
+  await new IndexedDbMirror({ dbName, idbFactory: mock.factory }).get(ALLOWED_OPERATIONAL_IDB_KEY);
+
+  const del = await repo.deleteOperationalDataAsync(true);
+  assert.equal(del.ok, true);
+  assert.equal(del.status, "completed");
+  assert.equal(del.protectionLevel, "dual_persistent");
+  assert.equal(del.durableGuarantee, true);
+  assert.equal(del.postRestartProtected, true);
+  assert.equal(del.requiresExplicitUserDecision, false);
+
+  const idbEntries = Array.from((mock.stores.get(dbName) ?? new Map()).entries()).map(
+    ([k, v]) => [k, String(v)] as [string, string]
+  );
+
+  const restartOut = runFreshNodeProcessRestart({
+    backingEntries: Array.from(backingMap.entries()),
+    idbEntries,
+    disableIdb: false,
+    runLoadFirst: true,
+  });
+  assert.equal(restartOut.syncAssessmentLevel, "local_persistent");
+  assert.equal(restartOut.asyncAssessmentLevel, "dual_persistent");
+  assert.equal(restartOut.asyncDurableGuarantee, true);
+  assert.equal(restartOut.asyncPostRestartProtected, true);
+  assert.equal(restartOut.recoveryStatus, "blocked_by_tombstone");
+  assert.equal(restartOut.recoveryProtectionLevel, "dual_persistent");
+  assert.equal(restartOut.plansCount, 0);
+  assert.equal(restartOut.missionsCount, 0);
+  assert.equal(restartOut.hasLocalTombstoneKey, true);
+});
+
+test("C3-C2b-H.7. Verifica readback su StorageAdapter silenzioso (setItem non lancia ma non salva): impedisce falsi positivi di persistenza", async () => {
+  // Caso A: adapter che ignora silenziosamente setItem su tombstone e guard senza lanciare eccezioni
+  const backingA = new Map<string, string>([
+    [OPERATIONAL_STORAGE_KEY, makeEnvelopeString({ revision: 1, planTitle: "Silent Drop A" })],
+  ]);
+  const silentDropPreDeleteAdapter: StorageAdapter = {
+    name: "SilentDropTombstoneAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backingA.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_TOMBSTONE_KEY || k === OPERATIONAL_DELETION_GUARD_KEY) {
+        // Simula silent drop senza eccezione
+        return;
+      }
+      backingA.set(k, v);
+    },
+    removeItem: (k) => {
+      backingA.delete(k);
+    },
+    keys: () => Array.from(backingA.keys()),
+  };
+
+  const repoA = new DataRepository(silentDropPreDeleteAdapter, { idbMirror: null });
+  // deleteOperationalData(true) NON deve mai restituire true quando readback fallisce!
+  assert.equal(repoA.deleteOperationalData(true), false);
+  const delA = await repoA.deleteOperationalDataAsync(true);
+  assert.equal(delA.ok, false);
+  assert.equal(delA.tombstonePersistedLocal, false);
+  assert.equal(delA.localProtectionPersisted, false);
+  assert.equal(delA.protectionLevel, "protection_unavailable");
+  assert.equal(delA.durableGuarantee, false);
+  assert.equal(delA.requiresExplicitUserDecision, true);
+
+  // Caso B: QuotaExceededError pre-delete + rimozione dati + post-delete setItem su tombstone/guard silenziosamente scartato
+  const backingB = new Map<string, string>([
+    [OPERATIONAL_STORAGE_KEY, makeEnvelopeString({ revision: 2, planTitle: "Silent Drop B" })],
+  ]);
+  let quotaAttempted = false;
+  const silentDropPostDeleteAdapter: StorageAdapter = {
+    name: "SilentDropPostDeleteAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backingB.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_TOMBSTONE_KEY || k === OPERATIONAL_DELETION_GUARD_KEY) {
+        if (!quotaAttempted) {
+          quotaAttempted = true;
+          throw makeDomLikeError("QuotaExceededError", "Initial quota exceeded", 22);
+        }
+        // Dopo delete, silent-drop: non lancia ma non scrive nulla!
+        return;
+      }
+      backingB.set(k, v);
+    },
+    removeItem: (k) => {
+      backingB.delete(k);
+    },
+    keys: () => Array.from(backingB.keys()),
+  };
+
+  const repoB = new DataRepository(silentDropPostDeleteAdapter, { idbMirror: null });
+  const delB = await repoB.deleteOperationalDataAsync(true);
+  assert.equal(delB.ok, false);
+  assert.equal(delB.status, "partial_failure");
+  assert.equal(delB.deletedLocal, true);
+  assert.equal(delB.tombstonePersistedLocal, false);
+  assert.equal(delB.deletionGuardPersistedLocal, false);
+  assert.equal(delB.localProtectionPersisted, false);
+  assert.equal(delB.protectionLevel, "runtime_only");
+  assert.equal(delB.durableGuarantee, false);
+  assert.equal(delB.postRestartProtected, false);
+});
+
+test("C3-C2b-H.8. Tombstone o guardia corrotta bloccano fail-closed anche dopo riavvio reale in processo Node separato (protection_corrupted)", async () => {
+  const legacyMissions = JSON.stringify([
+    { id: "h8-m1", title: "Missione Legacy H8", status: "active" },
+  ]);
+  const oldBackup = makeEnvelopeString({ revision: 4, planTitle: "Backup H8" });
+  const corruptGuardStorageEntries: Array<[string, string]> = [
+    [OPERATIONAL_DELETION_GUARD_KEY, "{not-a-valid-guard}"],
+    [OPERATIONAL_BACKUP_KEY, oldBackup],
+    [MEMORY_STORAGE_KEYS.missions, legacyMissions],
+  ];
+
+  const restartOut = runFreshNodeProcessRestart({
+    backingEntries: corruptGuardStorageEntries,
+    idbEntries: [
+      [ALLOWED_OPERATIONAL_IDB_KEY, makeEnvelopeString({ revision: 5, planTitle: "IDB H8" })],
+    ],
+    disableIdb: false,
+    runLoadFirst: true,
+  });
+
+  assert.equal(restartOut.syncAssessmentLevel, "protection_corrupted");
+  assert.equal(restartOut.asyncAssessmentLevel, "protection_corrupted");
+  assert.equal(restartOut.asyncDurableGuarantee, false);
+  assert.equal(restartOut.asyncRequiresExplicitUserDecision, true);
+  assert.equal(restartOut.recoveryStatus, "blocked_by_tombstone");
+  assert.equal(restartOut.recoveryProtectionLevel, "protection_corrupted");
+  assert.equal(restartOut.plansCount, 0);
+  assert.equal(restartOut.missionsCount, 0);
+  assert.equal(restartOut.hasOperationalPrimaryKey, false);
+});
+
+test("C3-C2b-H.9. Protezione locale non leggibile (SecurityError) classificata protection_unavailable e fail-closed senza recovery da backup/IDB", async () => {
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bh_test_9";
+  mock.stores.set(
+    dbName,
+    new Map([[ALLOWED_OPERATIONAL_IDB_KEY, makeEnvelopeString({ revision: 4, planTitle: "IDB H9" })]])
+  );
+  const backing = new Map<string, string>([
+    [OPERATIONAL_BACKUP_KEY, makeEnvelopeString({ revision: 4, planTitle: "Backup H9" })],
+    [MEMORY_STORAGE_KEYS.missions, JSON.stringify([{ id: "m9", title: "Leg", status: "active" }])],
+  ]);
+
+  const secGuardAdapter: StorageAdapter = {
+    name: "SecurityGuardReadAdapter",
+    isAvailable: () => true,
+    getItem: (k) => {
+      if (k === OPERATIONAL_DELETION_GUARD_KEY) {
+        throw makeDomLikeError("SecurityError", "Guard read blocked", 18);
+      }
+      return backing.get(k) ?? null;
+    },
+    setItem: (k, v) => {
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const repo = new DataRepository(secGuardAdapter, {
+    idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
+  });
+
+  const assess = await repo.assessDeletionProtectionAsync();
+  assert.equal(assess.level, "protection_unavailable");
+  assert.equal(assess.protectionUnavailable, true);
+  assert.equal(assess.durableGuarantee, false);
+  assert.equal(assess.requiresExplicitUserDecision, true);
+
+  assert.deepEqual(repo.loadSnapshot().plans, []);
+  assert.deepEqual(repo.loadSnapshot().missions, []);
+
+  const rec = await repo.recoverFromMirrorAsync();
+  assert.equal(rec.ok, false);
+  assert.equal(rec.applied, false);
+  assert.equal(rec.status, "blocked_by_tombstone");
+  assert.equal(rec.protectionLevel, "protection_unavailable");
+  assert.equal(backing.has(OPERATIONAL_STORAGE_KEY), false);
+});
+
+test("C3-C2b-H.10. loadSnapshot() con chiavi legacy fallisce fail-closed se persistSnapshot('migration') non riesce a scrivere su storage", () => {
+  const backing = new Map<string, string>([
+    [PLANS_STORAGE_KEY, JSON.stringify([{ id: "h10-p", title: "Legacy", declaredGoal: "G", tasks: [] }])],
+    [MEMORY_STORAGE_KEYS.missions, JSON.stringify([{ id: "h10-m", title: "Legacy M", status: "active" }])],
+  ]);
+  const readOnlyPrimaryAdapter: StorageAdapter = {
+    name: "QuotaFailMigrationAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_STORAGE_KEY) {
+        throw makeDomLikeError("QuotaExceededError", "Cannot persist migrated snapshot", 22);
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const repo = new DataRepository(readOnlyPrimaryAdapter, { isolated: true });
+  const loaded = repo.loadSnapshot();
+  assert.equal(repo.getLastWriteResult()?.ok, false);
+  assert.equal(repo.getLastWriteResult()?.errorCode, "QUOTA_EXCEEDED");
+  // Fail-closed: non espone uno snapshot migrato in memoria ma non persistito
+  assert.deepEqual(loaded.plans, []);
+  assert.deepEqual(loaded.missions, []);
+  assert.equal(backing.has(OPERATIONAL_STORAGE_KEY), false);
+});
+
+test("C3-C2b-H.11. Sequenza boot inversa (loadSnapshot prima di recoverFromMirrorAsync) con solo tombstone IDB annulla auto-migrazione spuria", async () => {
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bh_test_11";
+  const legacyMissions = JSON.stringify([
+    { id: "h11-m1", title: "Missione Condivisa H11", status: "active" },
+  ]);
+  const pastTombstone = makeTombstoneString({
+    deletedRevision: 1,
+    deletedAt: "2020-01-01T00:00:00.000Z",
+  });
+  mock.stores.set(dbName, new Map([[ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY, pastTombstone]]));
+
+  // Storage locale privo di tombstone/guard (simulando perdita locale), ma con chiave legacy condivisa
+  const { storage, backingMap } = createMemoryWebStorage({
+    [MEMORY_STORAGE_KEYS.missions]: legacyMissions,
+  });
+
+  const repo = new DataRepository(storage, {
+    idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
+  });
+
+  // 1. Prima che IndexedDB finisca la lettura asincrona, la UI chiama loadSnapshot() sincrono
+  const bootSyncSnap = repo.loadSnapshot();
+  assert.equal(bootSyncSnap.missions.length, 1);
+  assert.ok(backingMap.has(OPERATIONAL_STORAGE_KEY));
+
+  // 2. recoverFromMirrorAsync() rileva che lo snapshot locale era solo auto-migrazione (source="migration")
+  //    e lo annulla davanti al tombstone IndexedDB, riparando il tombstone locale!
+  const rec = await repo.recoverFromMirrorAsync();
+  assert.equal(rec.ok, true);
+  assert.equal(rec.applied, false);
+  assert.equal(rec.status, "blocked_by_tombstone");
+  assert.equal(rec.protectionLevel, "dual_persistent");
+  assert.equal(backingMap.has(OPERATIONAL_STORAGE_KEY), false);
+  assert.equal(backingMap.has(OPERATIONAL_BACKUP_KEY), false);
+  assert.ok(backingMap.has(OPERATIONAL_TOMBSTONE_KEY));
+  assert.deepEqual(repo.loadSnapshot().missions, []);
+  assert.equal(backingMap.get(MEMORY_STORAGE_KEYS.missions), legacyMissions);
+});
+
+test("C3-C2b-H.12. Riparazione tombstone locale in recoverFromMirrorAsync sotto quota locale attiva fallback guard e conserva indexeddb_persistent", async () => {
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bh_test_12";
+  mock.stores.set(
+    dbName,
+    new Map([[ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY, makeTombstoneString({ deletedRevision: 4 })]])
+  );
+
+  const backing = new Map<string, string>();
+  const noLocalRepairAdapter: StorageAdapter = {
+    name: "NoLocalTombstoneRepairAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (k === OPERATIONAL_TOMBSTONE_KEY || k === OPERATIONAL_DELETION_GUARD_KEY) {
+        throw makeDomLikeError("QuotaExceededError", "No local quota for repair", 22);
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const repo = new DataRepository(noLocalRepairAdapter, {
+    idbMirror: new IndexedDbMirror({ dbName, idbFactory: mock.factory }),
+  });
+
+  const rec = await repo.recoverFromMirrorAsync();
+  assert.equal(rec.ok, true);
+  assert.equal(rec.status, "blocked_by_tombstone");
+  assert.equal(rec.protectionLevel, "indexeddb_persistent");
+  assert.equal(rec.durableGuarantee, true);
+  assert.equal(repo.getDeletionGuardStatus(), "active_runtime_guard");
+  assert.deepEqual(repo.loadSnapshot().plans, []);
+});
+
+test("C3-C2b-H.13. Decisione volontaria utente dopo protezione runtime_only o corrupted riparte pulita senza resuscitare legacy né toccare AI Memory", async () => {
+  const aiConsent = JSON.stringify({ enabled: true });
+  const aiShortTerm = JSON.stringify([{ role: "user", text: "memoria AI protetta H13" }]);
+  const aiLongTerm = JSON.stringify({ goalsAndStrategies: ["Obiettivo AI protetto"] });
+  const aiCheckins = JSON.stringify([{ id: "c13", mood: "focused" }]);
+  const aiTrends = JSON.stringify([{ date: "2026-12-03", score: 9 }]);
+  const legacyMissions = JSON.stringify([
+    { id: "h13-m-leg", title: "Missione Legacy H13", status: "active" },
+  ]);
+  const legacyGoals = JSON.stringify([
+    { id: "h13-g-leg", title: "Goal Legacy H13", status: "active" },
+  ]);
+
+  let rejectDurableMarkers = true;
+  const backing = new Map<string, string>([
+    [OPERATIONAL_STORAGE_KEY, makeEnvelopeString({ revision: 2, planTitle: "Vecchio H13" })],
+    [MEMORY_STORAGE_KEYS.missions, legacyMissions],
+    [MEMORY_STORAGE_KEYS.growthGoals, legacyGoals],
+    [MEMORY_STORAGE_KEYS.consent, aiConsent],
+    [MEMORY_STORAGE_KEYS.shortTerm, aiShortTerm],
+    [MEMORY_STORAGE_KEYS.longTerm, aiLongTerm],
+    [MEMORY_STORAGE_KEYS.checkIns, aiCheckins],
+    [MEMORY_STORAGE_KEYS.emotionalTrends, aiTrends],
+  ]);
+
+  const adapter: StorageAdapter = {
+    name: "RecoverableQuotaAdapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (rejectDurableMarkers && (k === OPERATIONAL_TOMBSTONE_KEY || k === OPERATIONAL_DELETION_GUARD_KEY)) {
+        throw makeDomLikeError("QuotaExceededError", "No space for tombstone", 22);
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+
+  const repo = new DataRepository(adapter, { idbMirror: null });
+  const del = await repo.deleteOperationalDataAsync(true);
+  assert.equal(del.protectionLevel, "runtime_only");
+  assert.equal(del.requiresExplicitUserDecision, true);
+
+  // Scrittura volontaria esplicita dell'utente riparte da zero
+  rejectDurableMarkers = false;
+  const saved = repo.savePlans([
+    createPlan({ declaredGoal: "Nuovo Piano Volontario H13", horizon: "daily", consentEnabled: false }),
+  ]);
+  assert.equal(repo.getLastWriteResult()?.ok, true);
+  assert.equal(saved.plans.length, 1);
+  assert.equal(saved.plans[0].declaredGoal, "Nuovo Piano Volontario H13");
+  assert.deepEqual(saved.missions, []);
+  assert.deepEqual(saved.growthGoals, []);
+  assert.equal(repo.getDeletionProtectionAssessment().level, "none");
+
+  // AI memory e chiavi condivise intatte
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.consent), aiConsent);
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.shortTerm), aiShortTerm);
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.longTerm), aiLongTerm);
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.checkIns), aiCheckins);
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.emotionalTrends), aiTrends);
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.missions), legacyMissions);
+  assert.equal(backing.get(MEMORY_STORAGE_KEYS.growthGoals), legacyGoals);
+});
+
+test("C3-C2b-H.14. Snapshot operativo vuoto NON fabbrica tombstone ma mantiene completo isolamento chiavi AI Memory e IndexedDB", async () => {
+  const mock = createMockIdbFactory();
+  const dbName = "c3c2bh_test_14";
+  const mirror = new IndexedDbMirror({ dbName, idbFactory: mock.factory });
+  const aiConsent = JSON.stringify({ enabled: true });
+  const aiShortTerm = JSON.stringify([{ role: "user", content: "privato H14" }]);
+  const { storage, backingMap } = createMemoryWebStorage({
+    [MEMORY_STORAGE_KEYS.consent]: aiConsent,
+    [MEMORY_STORAGE_KEYS.shortTerm]: aiShortTerm,
+  });
+
+  const repo = new DataRepository(storage, { idbMirror: mirror });
+  repo.persistSnapshot(
+    {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      updatedAt: new Date().toISOString(),
+      revision: 1,
+      legacyMigrationCompleted: true,
+      plans: [],
+      missions: [],
+      growthGoals: [],
+      preferences: {},
+    },
+    "user"
+  );
+  await mirror.get(ALLOWED_OPERATIONAL_IDB_KEY);
+
+  // Nessun tombstone fabbricato da uno snapshot vuoto
+  const assess = await repo.assessDeletionProtectionAsync();
+  assert.equal(assess.level, "none");
+  assert.equal(assess.runtimeBlocked, false);
+  assert.equal(backingMap.has(OPERATIONAL_TOMBSTONE_KEY), false);
+
+  // Solo chiavi operative in IndexedDB, nessuna chiave AI
+  for (const op of mock.touchedKeys) {
+    assert.ok(
+      op.key === ALLOWED_OPERATIONAL_IDB_KEY || op.key === ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY,
+      `Chiave inattesa toccata in IndexedDB: ${op.key}`
+    );
+  }
+  assert.equal(backingMap.get(MEMORY_STORAGE_KEYS.consent), aiConsent);
+  assert.equal(backingMap.get(MEMORY_STORAGE_KEYS.shortTerm), aiShortTerm);
+});
+
 
