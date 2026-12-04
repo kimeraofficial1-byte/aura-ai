@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#0d1b2c</color>
+    <color name="colorPrimaryDark">#07111f</color>
+    <color name="colorAccent">#5bd5f4</color>
+    <color name="auraBackground">#07111f</color>
+</resources>

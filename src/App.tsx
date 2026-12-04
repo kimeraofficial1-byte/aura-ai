@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { App as CapacitorApp } from "@capacitor/app";
+import { Capacitor } from "@capacitor/core";
+import type { PluginListenerHandle } from "@capacitor/core";
 import { Activity, AlertCircle, AudioLines, Brain, CalendarCheck, Check, ChevronRight, Cpu, Database, HeartPulse, History, Lightbulb, Mic, Moon, RotateCcw, Send, Settings2, ShieldCheck, Sparkles, Waves, X } from "lucide-react";
+import {
+  handleNativeForegroundResume,
+  resolveAndroidBackAction,
+} from "./android/nativeLifecycle";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { AuraDataCenter } from "./components/AuraDataCenter";
 import { CognitiveActionCard } from "./components/CognitiveActionCard";
@@ -81,8 +88,10 @@ import type {
 } from "./missions/types";
 import {
   AuraClientError,
+  checkAuraBackendHealth,
   requestAdaptiveMissions,
   requestPersonalInsights,
+  resolveAuraBackendBaseUrl,
   sendAuraChatMessage,
   type SendAuraChatOptions,
 } from "./services/auraClient";
@@ -1199,6 +1208,14 @@ export default function App() {
   sessionCrisisBlockedRef.current = sessionCrisisBlocked;
   const lastObservedEpochRef = useRef(consentService.getSnapshot().consentEpoch);
   const sendMessageRef = useRef<(value?: string) => Promise<void>>(async () => {});
+  const showSettingsRef = useRef(showSettings);
+  showSettingsRef.current = showSettings;
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const backendResolution = useMemo(() => resolveAuraBackendBaseUrl(), []);
+  const backendUnconfiguredOnDevice =
+    backendResolution.status === "missing_backend_url" ||
+    backendResolution.status === "invalid_backend_url";
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -1232,6 +1249,104 @@ export default function App() {
       isMountedRef.current = false;
     };
   }, [dataRepository, consentService, memoryStore]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) {
+      return;
+    }
+
+    let disposed = false;
+    const handles: PluginListenerHandle[] = [];
+
+    const registerNativeListeners = async () => {
+      try {
+        const backHandle = await CapacitorApp.addListener("backButton", ({ canGoBack }) => {
+          if (disposed || !isMountedRef.current) return;
+          const action = resolveAndroidBackAction({
+            showSettings: showSettingsRef.current,
+            activeTab: tabRef.current,
+            canGoBack,
+          });
+          if (action.type === "close_settings") {
+            setShowSettings(false);
+          } else if (action.type === "navigate_overview") {
+            setTab("overview");
+          } else if (action.type === "browser_back" && typeof window !== "undefined") {
+            window.history.back();
+          } else {
+            void CapacitorApp.exitApp();
+          }
+        });
+        if (disposed) {
+          await backHandle.remove();
+        } else {
+          handles.push(backHandle);
+        }
+
+        const stateHandle = await CapacitorApp.addListener("appStateChange", ({ isActive }) => {
+          if (disposed || !isMountedRef.current) return;
+          if (!isActive) {
+            handsFreeManager.handleVisibilityHidden();
+            return;
+          }
+          void handleNativeForegroundResume({
+            getGateStatus: () => dataRepository.getBootProtectionGateReport().status,
+            runBootVerification: async () => {
+              await executeAppBootVerification({
+                dataRepository,
+                consentService,
+                memoryStore,
+                crisisBlocked: sessionCrisisBlockedRef.current,
+                isCancelled: () => disposed || !isMountedRef.current,
+                isDeletingOperational: () => deletingOperationalRef.current,
+                onApplySnapshot: (snap) => {
+                  if (disposed || !isMountedRef.current || deletingOperationalRef.current) return;
+                  applyOperationalSnapshotToState(snap);
+                },
+                onBootFeedback: (feedback) => {
+                  if (disposed || !isMountedRef.current) return;
+                  setBootRecoveryFeedback(feedback);
+                },
+              });
+            },
+            refreshConsentState: () => {
+              const snap = consentService.getSnapshot();
+              const aiOn =
+                snap.storageAvailable === true &&
+                !snap.corrupted &&
+                !snap.aiMemoryCorrupted &&
+                snap.consentState.aiMemoryConsent === true;
+              setConsent(aiOn);
+            },
+            syncOperationalState: () => {
+              if (!deletingOperationalRef.current) {
+                syncOperationalStateFromRepository();
+              }
+            },
+          });
+          if (backendResolution.status === "configured_https") {
+            void checkAuraBackendHealth();
+          }
+        });
+        if (disposed) {
+          await stateHandle.remove();
+        } else {
+          handles.push(stateHandle);
+        }
+      } catch {
+        // Ignore if native bridge plugin is unavailable
+      }
+    };
+
+    void registerNativeListeners();
+
+    return () => {
+      disposed = true;
+      for (const h of handles) {
+        void h.remove();
+      }
+    };
+  }, [dataRepository, consentService, memoryStore, handsFreeManager, backendResolution.status]);
 
   useEffect(() => {
     const unsub = consentService.subscribe((nextSnap) => {
@@ -2355,7 +2470,7 @@ export default function App() {
             <div className="grid three">
               <div className="metric-card"><div className="metric-top"><span>STRESS PERCEPITO</span><Activity size={17}/></div><div className="metric-value">{stress}<small>/10</small></div><span className={`metric-status ${stressColor}`}>{stressLabel}</span><div className="mini-track"><i style={{width:`${stress*10}%`}}/></div></div>
               <div className="metric-card"><div className="metric-top"><span>MISSIONI COMPLETATE</span><Check size={17}/></div><div className="metric-value">{completed}<small>/{activeMissionCount}</small></div><span className="metric-caption">Piccoli passi, senza fretta</span><div className="mini-track"><i style={{width:`${missionProgressPct}%`}}/></div></div>
-              <div className="metric-card"><div className="metric-top"><span>STATO AURA</span><Sparkles size={17}/></div><div className="metric-value text-value">Presente</div><span className="metric-caption">Pronta quando vuoi</span><div className="status-line"><i/> {consent ? "Gemini AI + Memoria attiva" : "Gemini AI · Memoria disattivata"}</div></div>
+              <div className="metric-card"><div className="metric-top"><span>STATO AURA</span><Sparkles size={17}/></div><div className="metric-value text-value">{backendUnconfiguredOnDevice ? "Locale" : "Presente"}</div><span className="metric-caption">{backendUnconfiguredOnDevice ? "Backend AI non configurato" : "Pronta quando vuoi"}</span><div className="status-line"><i/> {backendUnconfiguredOnDevice ? (consent ? "Solo funzioni locali + Memoria attiva" : "Solo funzioni locali · Memoria disattivata") : (consent ? "Gemini AI + Memoria attiva" : "Gemini AI · Memoria disattivata")}</div></div>
             </div>
             <div className="disclaimer"><ShieldCheck size={17}/><span>AURA è uno strumento di supporto al benessere, non formula diagnosi e non sostituisce uno psicologo o un servizio di emergenza.</span></div>
           </section>
@@ -2378,6 +2493,11 @@ export default function App() {
               </div>
               <div className="mini-aura"><Waves size={21}/></div>
             </div>
+            {backendUnconfiguredOnDevice && (
+              <div className="memory-warning" role="status">
+                {backendResolution.error}
+              </div>
+            )}
             {latestAnalysis && <EmotionIndicator analysis={latestAnalysis} />}
             <AppErrorBoundary scope="section" sectionTitle="Controlli vocali" resetKeys={[tab]}>
               <VoiceConversationPanel

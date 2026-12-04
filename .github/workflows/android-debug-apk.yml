@@ -1,0 +1,84 @@
+name: Android Debug APK
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-android-debug-apk:
+    name: Build AURA AI Android Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install npm dependencies
+        run: npm install
+
+      - name: Typecheck TypeScript
+        run: npx tsc --noEmit
+
+      - name: Run unit and integration tests
+        run: npx tsx --test $(find src server -name '*.test.ts' | sort)
+
+      - name: Build web bundle (Vite)
+        env:
+          VITE_AURA_API_BASE_URL: ${{ vars.VITE_AURA_API_BASE_URL }}
+        run: npm run build
+
+      - name: Verify no Gemini API secrets in web bundle
+        run: |
+          if grep -rnE 'GEMINI_API_KEY|AIza[0-9A-Za-z_-]{20,}' dist; then
+            echo "ERROR: Potential secret detected in dist/"
+            exit 1
+          fi
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Build Android Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Verify Debug APK output and contents
+        run: |
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          ls -lh "$APK_PATH"
+          unzip -l "$APK_PATH" | head -n 50
+          if grep -rnaE 'AIza[0-9A-Za-z_-]{20,}' android/app/src/main/assets/; then
+            echo "ERROR: Potential secret detected in Android assets/"
+            exit 1
+          fi
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aura-ai-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

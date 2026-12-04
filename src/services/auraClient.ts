@@ -1,3 +1,4 @@
+import { Capacitor } from "@capacitor/core";
 import type {
   PersonalInsightsContext,
   PersonalInsightsResult,
@@ -15,12 +16,159 @@ import type {
 } from "../types/aura";
 
 const CLIENT_TIMEOUT_MS = 150_000;
+const HEALTH_TIMEOUT_MS = 8_000;
+
+export type AuraClientErrorCode =
+  | AuraErrorCode
+  | "NETWORK_ERROR"
+  | "BACKEND_NOT_CONFIGURED";
+
+export type AuraBackendResolutionStatus =
+  | "configured_https"
+  | "same_origin_web"
+  | "missing_backend_url"
+  | "invalid_backend_url";
+
+export interface AuraBackendResolution {
+  status: AuraBackendResolutionStatus;
+  baseUrl: string | null;
+  isNative: boolean;
+  error?: string;
+}
+
+export interface AuraBackendHealthResult {
+  ok: boolean;
+  configured: boolean;
+  geminiConfigured: boolean;
+  model?: string;
+  error?: string;
+  code?: AuraClientErrorCode;
+}
+
+export interface AuraRuntimeProbe {
+  isNativePlatform?: boolean;
+  protocol?: string;
+  rawBaseUrl?: string;
+}
+
+export function isNativeCapacitorRuntime(runtime?: AuraRuntimeProbe): boolean {
+  if (typeof runtime?.isNativePlatform === "boolean") {
+    return runtime.isNativePlatform;
+  }
+  try {
+    if (Capacitor.isNativePlatform()) {
+      return true;
+    }
+  } catch {
+    // Fallback se Capacitor non è inizializzato in ambienti SSR o test
+  }
+  const protocol =
+    runtime?.protocol ??
+    (typeof window !== "undefined" ? window.location?.protocol : undefined);
+  return protocol === "capacitor:" || protocol === "file:";
+}
+
+function readConfiguredEnvBaseUrl(explicitRaw?: string): string {
+  if (typeof explicitRaw === "string") {
+    return explicitRaw.trim();
+  }
+  try {
+    const metaEnv = (
+      import.meta as unknown as { env?: Record<string, string | undefined> }
+    )?.env;
+    const raw = metaEnv?.VITE_AURA_API_BASE_URL;
+    return typeof raw === "string" ? raw.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+export function resolveAuraBackendBaseUrl(
+  runtime?: AuraRuntimeProbe
+): AuraBackendResolution {
+  const isNative = isNativeCapacitorRuntime(runtime);
+  const raw = readConfiguredEnvBaseUrl(runtime?.rawBaseUrl);
+
+  if (!raw) {
+    if (isNative) {
+      return {
+        status: "missing_backend_url",
+        baseUrl: null,
+        isNative: true,
+        error:
+          "Servizio AI online non configurato per Android: imposta un endpoint backend HTTPS reale (VITE_AURA_API_BASE_URL) in build. Tutte le funzioni locali restano attive.",
+      };
+    }
+    return {
+      status: "same_origin_web",
+      baseUrl: "",
+      isNative: false,
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return {
+      status: "invalid_backend_url",
+      baseUrl: null,
+      isNative,
+      error:
+        "URL backend AURA AI non valido. È richiesto un indirizzo HTTPS valido.",
+    };
+  }
+
+  if (parsed.protocol !== "https:") {
+    return {
+      status: "invalid_backend_url",
+      baseUrl: null,
+      isNative,
+      error:
+        "Connessione non sicura bloccata: l'URL backend AURA AI deve utilizzare esclusivamente HTTPS.",
+    };
+  }
+
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return {
+      status: "invalid_backend_url",
+      baseUrl: null,
+      isNative,
+      error:
+        "URL backend AURA AI non valido: non sono ammesse credenziali, query o frammenti nell'URL base.",
+    };
+  }
+
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  const normalizedBaseUrl = `${parsed.origin}${normalizedPath}`;
+  return {
+    status: "configured_https",
+    baseUrl: normalizedBaseUrl,
+    isNative,
+  };
+}
+
+export function buildAuraEndpointUrl(
+  endpointPath: `/${string}`,
+  runtime?: AuraRuntimeProbe
+): string {
+  const resolved = resolveAuraBackendBaseUrl(runtime);
+  if (resolved.baseUrl === null) {
+    throw new AuraClientError(
+      resolved.error ||
+        "Backend HTTPS AURA AI non configurato. Le funzionalità locali restano disponibili.",
+      503,
+      "BACKEND_NOT_CONFIGURED"
+    );
+  }
+  return `${resolved.baseUrl}${endpointPath}`;
+}
 
 export class AuraClientError extends Error {
   status: number;
-  code: AuraErrorCode | "NETWORK_ERROR";
+  code: AuraClientErrorCode;
 
-  constructor(message: string, status: number, code: AuraErrorCode | "NETWORK_ERROR") {
+  constructor(message: string, status: number, code: AuraClientErrorCode) {
     super(message);
     this.name = "AuraClientError";
     this.status = status;
@@ -31,10 +179,11 @@ export class AuraClientError extends Error {
 export interface SendAuraChatOptions {
   onChunk?: (accumulatedText: string) => void;
   onAnalysis?: (analysis: EmotionalAnalysis) => void;
+  runtime?: AuraRuntimeProbe;
 }
 
 export function resolveAuraErrorStatus(
-  code: AuraErrorCode | "NETWORK_ERROR" | undefined,
+  code: AuraClientErrorCode | undefined,
   explicitStatus?: unknown,
   fallbackStatus = 502
 ): number {
@@ -52,6 +201,7 @@ export function resolveAuraErrorStatus(
     case "RATE_LIMIT":
       return 429;
     case "MISSING_API_KEY":
+    case "BACKEND_NOT_CONFIGURED":
       return 503;
     case "TIMEOUT":
       return 504;
@@ -63,15 +213,83 @@ export function resolveAuraErrorStatus(
   }
 }
 
+export async function checkAuraBackendHealth(
+  options?: { runtime?: AuraRuntimeProbe; timeoutMs?: number }
+): Promise<AuraBackendHealthResult> {
+  const resolved = resolveAuraBackendBaseUrl(options?.runtime);
+  if (resolved.baseUrl === null) {
+    return {
+      ok: false,
+      configured: false,
+      geminiConfigured: false,
+      error: resolved.error,
+      code: "BACKEND_NOT_CONFIGURED",
+    };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(
+    () => controller.abort(),
+    options?.timeoutMs ?? HEALTH_TIMEOUT_MS
+  );
+  try {
+    const response = await fetch(`${resolved.baseUrl}/api/health`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        configured: true,
+        geminiConfigured: false,
+        error: `Il backend ha risposto con stato ${response.status}.`,
+        code: "UPSTREAM_ERROR",
+      };
+    }
+    const payload = (await response.json()) as {
+      ok?: boolean;
+      geminiConfigured?: boolean;
+      model?: string;
+    };
+    return {
+      ok: Boolean(payload?.ok),
+      configured: true,
+      geminiConfigured: Boolean(payload?.geminiConfigured),
+      model: typeof payload?.model === "string" ? payload.model : undefined,
+    };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      return {
+        ok: false,
+        configured: true,
+        geminiConfigured: false,
+        error: "Timeout durante la verifica del backend AURA AI (/api/health).",
+        code: "TIMEOUT",
+      };
+    }
+    return {
+      ok: false,
+      configured: true,
+      geminiConfigured: false,
+      error: "Backend AURA AI non raggiungibile. Verifica la connessione HTTPS.",
+      code: "NETWORK_ERROR",
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 export async function sendAuraChatMessage(
   payload: AuraChatRequest,
   options?: SendAuraChatOptions
 ): Promise<AuraChatResponse> {
+  const chatUrl = buildAuraEndpointUrl("/api/chat", options?.runtime);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
 
   try {
-    const response = await fetch("/api/chat", {
+    const response = await fetch(chatUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -242,13 +460,15 @@ export async function sendAuraChatMessage(
 }
 
 export async function requestAdaptiveMissions(
-  payload: MissionGenerationContext & { useGemini?: boolean }
+  payload: MissionGenerationContext & { useGemini?: boolean },
+  runtime?: AuraRuntimeProbe
 ): Promise<MissionGenerationResult> {
+  const endpointUrl = buildAuraEndpointUrl("/api/missions/generate", runtime);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 30_000);
 
   try {
-    const response = await fetch("/api/missions/generate", {
+    const response = await fetch(endpointUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -277,13 +497,15 @@ export async function requestAdaptiveMissions(
 }
 
 export async function requestPersonalInsights(
-  payload: PersonalInsightsContext & { useGemini?: boolean }
+  payload: PersonalInsightsContext & { useGemini?: boolean },
+  runtime?: AuraRuntimeProbe
 ): Promise<PersonalInsightsResult> {
+  const endpointUrl = buildAuraEndpointUrl("/api/growth/insights", runtime);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 30_000);
 
   try {
-    const response = await fetch("/api/growth/insights", {
+    const response = await fetch(endpointUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
