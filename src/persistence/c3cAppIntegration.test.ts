@@ -14,8 +14,15 @@ import {
   LEARNING_CONSENT_STORAGE_KEY,
 } from "../cognitive/consentLifecycleService";
 import { KNOWLEDGE_EVOLUTION_STORAGE_KEY } from "../cognitive/knowledgeEvolutionStore";
+import {
+  buildOperationalSnapshotFingerprint,
+  createOrchestrationDashboardRegistry,
+  executeOrchestrationDashboardRequest,
+  hasCompletedVerifiedMutatingStep,
+} from "../components/OrchestrationDashboard";
 import { AuraMemoryStore, MEMORY_STORAGE_KEYS } from "../memory/storage";
 import { runOrchestration } from "../orchestration/orchestrationEngine";
+import { createDefaultAuraToolRegistry } from "../orchestration/toolRegistry";
 import { createPlan, PLANS_STORAGE_KEY } from "../planning/planningEngine";
 import {
   DataRepository,
@@ -1251,4 +1258,976 @@ test("C3-C2b-J.13: Integrità byte-for-byte di tutte le chiavi Memoria AI attrav
   // E i dati operativi devono essere eliminati
   assert.equal(dataRepository.getPlans().length, 0);
   assert.equal(backingMap.has(OPERATIONAL_STORAGE_KEY), false);
+});
+
+test("C3-C2b-L.1: OrchestrationDashboard riceve e usa esattamente la stessa istanza DataRepository di App.tsx", async () => {
+  const mockIdb = createMockIdbFactory();
+  const dbName = "c3c2bl_test_1_shared_repo";
+  const { dataRepository: appRepository } = createHarness({
+    dbName,
+    idbFactory: mockIdb.factory,
+  });
+
+  await appRepository.ensureBootRecoveryVerifiedAsync();
+
+  const appRegistry = createDefaultAuraToolRegistry(appRepository);
+  const dashboardRegistry = createOrchestrationDashboardRegistry(appRepository);
+
+  // Inserimento diretto su appRepository senza usare storage condiviso con altre istanze
+  const directPlan = createPlan({
+    declaredGoal: "Piano creato su istanza condivisa App",
+    horizon: "weekly",
+    consentEnabled: false,
+  });
+  appRepository.savePlans([directPlan]);
+
+  // Il registro della Dashboard deve leggere immediatamente dalla stessa istanza in-memory (anche senza toccare IDB)
+  const controller = new AbortController();
+  const readOutcome = await executeOrchestrationDashboardRequest({
+    requestText: "Mostrami i miei piani",
+    consent: false,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository: appRepository,
+    signal: controller.signal,
+  });
+
+  assert.equal(readOutcome.skipped, false);
+  assert.equal(readOutcome.run?.status, "completed");
+  const readPlans = (
+    readOutcome.run?.steps[0]?.result?.data as { plans: Array<{ id: string; title: string }> }
+  )?.plans;
+  assert.equal(readPlans.length, 1);
+  assert.equal(readPlans[0].id, directPlan.id);
+
+  // Una mutazione tramite Dashboard aggiorna la stessa revisione e gate state di appRepository e appRegistry
+  const createOutcome = await executeOrchestrationDashboardRequest({
+    requestText: "Crea piano condiviso",
+    consent: false,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository: appRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "shared-create-1",
+        toolId: "planning_engine",
+        operation: "CREATE",
+        input: { declaredGoal: "Piano condiviso Dashboard->App", horizon: "weekly" },
+      },
+    ],
+    approvedStepIds: ["shared-create-1"],
+  });
+
+  assert.equal(createOutcome.run?.status, "completed");
+  assert.equal(appRepository.getPlans().length, 2);
+
+  const appReadRun = await runOrchestration(
+    {
+      request: "Mostra i miei piani",
+      consentEnabled: false,
+    },
+    appRegistry
+  );
+  const appPlans = (appReadRun.steps[0]?.result?.data as { plans: unknown[] })?.plans;
+  assert.equal(appPlans.length, 2);
+});
+
+test("C3-C2b-L.2: Un CREATE riuscito tramite OrchestrationDashboard aggiorna subito lo stato principale di App", async () => {
+  const mockIdb = createMockIdbFactory();
+  const { dataRepository } = createHarness({
+    dbName: "c3c2bl_test_2_create_sync",
+    idbFactory: mockIdb.factory,
+  });
+  await dataRepository.ensureBootRecoveryVerifiedAsync();
+
+  const dashboardRegistry = createOrchestrationDashboardRegistry(dataRepository);
+  let mainAppState = dataRepository.loadSnapshot();
+  let syncCalls = 0;
+  const syncOperationalStateFromRepository = () => {
+    syncCalls += 1;
+    mainAppState = dataRepository.loadSnapshot();
+  };
+
+  // Percorso A: con consenso attivo (rischio MEDIO + plan_write), la prima chiamata chiede approvazione e NON notifica
+  const awaitingOutcome = await executeOrchestrationDashboardRequest({
+    requestText: "Crea un piano settimanale per correre tre volte a settimana",
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    onOperationalDataChanged: syncOperationalStateFromRepository,
+  });
+
+  assert.equal(awaitingOutcome.run?.status, "awaiting_approval");
+  assert.equal(awaitingOutcome.notifiedOperationalChange, false);
+  assert.equal(syncCalls, 0);
+  assert.equal(mainAppState.plans.length, 0);
+
+  const approvalStepId = awaitingOutcome.run?.steps.find(
+    (s) => s.status === "awaiting_approval"
+  )?.id;
+  assert.ok(approvalStepId);
+
+  // Dopo approvazione esplicita, CREATE completa e notifica subito lo stato principale
+  const approvedOutcome = await executeOrchestrationDashboardRequest({
+    requestText: "Crea un piano settimanale per correre tre volte a settimana",
+    approvedStepIds: [approvalStepId],
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    onOperationalDataChanged: syncOperationalStateFromRepository,
+  });
+
+  assert.equal(approvedOutcome.run?.status, "completed");
+  assert.equal(approvedOutcome.notifiedOperationalChange, true);
+  assert.equal(approvedOutcome.snapshotChanged, true);
+  assert.equal(syncCalls, 1);
+  assert.equal(mainAppState.plans.length, 1);
+  assert.match(mainAppState.plans[0].title, /correre/i);
+});
+
+test("C3-C2b-L.3: Un UPDATE riuscito tramite OrchestrationDashboard aggiorna subito lo stato principale di App", async () => {
+  const mockIdb = createMockIdbFactory();
+  const { dataRepository } = createHarness({
+    dbName: "c3c2bl_test_3_update_sync",
+    idbFactory: mockIdb.factory,
+  });
+  await dataRepository.ensureBootRecoveryVerifiedAsync();
+
+  const initialPlan = createPlan({
+    declaredGoal: "Titolo Originale Piano",
+    horizon: "weekly",
+    consentEnabled: true,
+  });
+  dataRepository.savePlans([initialPlan]);
+
+  const dashboardRegistry = createOrchestrationDashboardRegistry(dataRepository);
+  let mainAppState = dataRepository.loadSnapshot();
+  let syncCalls = 0;
+  const syncOperationalStateFromRepository = () => {
+    syncCalls += 1;
+    mainAppState = dataRepository.loadSnapshot();
+  };
+
+  // Senza approvazione -> awaiting_approval, nessuna notifica
+  const pendingUpdate = await executeOrchestrationDashboardRequest({
+    requestText: "Aggiorna titolo piano",
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "upd-plan-1",
+        toolId: "planning_engine",
+        operation: "UPDATE",
+        input: {
+          planId: initialPlan.id,
+          title: "Titolo Aggiornato Immediatamente",
+          dailyMinutesLimit: 45,
+        },
+      },
+    ],
+    onOperationalDataChanged: syncOperationalStateFromRepository,
+  });
+  assert.equal(pendingUpdate.run?.status, "awaiting_approval");
+  assert.equal(pendingUpdate.notifiedOperationalChange, false);
+  assert.equal(syncCalls, 0);
+
+  // Con approvazione -> aggiorna subito stato principale
+  const completedUpdate = await executeOrchestrationDashboardRequest({
+    requestText: "Aggiorna titolo piano",
+    approvedStepIds: ["upd-plan-1"],
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "upd-plan-1",
+        toolId: "planning_engine",
+        operation: "UPDATE",
+        input: {
+          planId: initialPlan.id,
+          title: "Titolo Aggiornato Immediatamente",
+          dailyMinutesLimit: 45,
+        },
+      },
+    ],
+    onOperationalDataChanged: syncOperationalStateFromRepository,
+  });
+
+  assert.equal(completedUpdate.run?.status, "completed");
+  assert.equal(completedUpdate.notifiedOperationalChange, true);
+  assert.equal(syncCalls, 1);
+  assert.equal(mainAppState.plans[0].title, "Titolo Aggiornato Immediatamente");
+  assert.equal(mainAppState.plans[0].dailyMinutesLimit, 45);
+});
+
+test("C3-C2b-L.4: Un DELETE riuscito tramite OrchestrationDashboard aggiorna subito lo stato principale di App", async () => {
+  const mockIdb = createMockIdbFactory();
+  const { dataRepository } = createHarness({
+    dbName: "c3c2bl_test_4_delete_sync",
+    idbFactory: mockIdb.factory,
+  });
+  await dataRepository.ensureBootRecoveryVerifiedAsync();
+
+  const planToDelete = createPlan({
+    declaredGoal: "Piano da eliminare",
+    horizon: "weekly",
+    consentEnabled: true,
+  });
+  const planToKeep = createPlan({
+    declaredGoal: "Piano da mantenere",
+    horizon: "daily",
+    consentEnabled: true,
+  });
+  dataRepository.savePlans([planToDelete, planToKeep]);
+
+  const dashboardRegistry = createOrchestrationDashboardRegistry(dataRepository);
+  let mainAppState = dataRepository.loadSnapshot();
+  let syncCalls = 0;
+  const syncOperationalStateFromRepository = () => {
+    syncCalls += 1;
+    mainAppState = dataRepository.loadSnapshot();
+  };
+
+  const deletedOutcome = await executeOrchestrationDashboardRequest({
+    requestText: "Elimina piano selezionato",
+    approvedStepIds: ["del-plan-1"],
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "del-plan-1",
+        toolId: "planning_engine",
+        operation: "DELETE",
+        input: { planId: planToDelete.id },
+      },
+    ],
+    onOperationalDataChanged: syncOperationalStateFromRepository,
+  });
+
+  assert.equal(deletedOutcome.run?.status, "completed");
+  assert.equal(deletedOutcome.notifiedOperationalChange, true);
+  assert.equal(syncCalls, 1);
+  assert.equal(mainAppState.plans.length, 1);
+  assert.equal(mainAppState.plans[0].id, planToKeep.id);
+});
+
+test("C3-C2b-L.5: Operazioni READ e ANALYZE generano zero notifiche di modifica", async () => {
+  const mockIdb = createMockIdbFactory();
+  const dbName = "c3c2bl_test_5_read_no_notify";
+  mockIdb.stores.set(
+    dbName,
+    new Map([
+      [
+        ALLOWED_OPERATIONAL_IDB_KEY,
+        makeEnvelopeString({ revision: 2, planTitle: "Piano Esistente IDB" }),
+      ],
+    ])
+  );
+  const { dataRepository } = createHarness({
+    dbName,
+    idbFactory: mockIdb.factory,
+  });
+  const dashboardRegistry = createOrchestrationDashboardRegistry(dataRepository);
+
+  let syncCalls = 0;
+  const notify = () => {
+    syncCalls += 1;
+  };
+
+  // Anche se il primo READ esegue boot recovery su IDB, non è una mutazione di tool -> 0 notifiche di modifica tool
+  const planRead = await executeOrchestrationDashboardRequest({
+    requestText: "Mostrami i miei piani",
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    onOperationalDataChanged: notify,
+  });
+  assert.equal(planRead.run?.status, "completed");
+  assert.equal(planRead.notifiedOperationalChange, false);
+
+  const growthRead = await executeOrchestrationDashboardRequest({
+    requestText: "Visualizza i miei obiettivi di crescita",
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    onOperationalDataChanged: notify,
+  });
+  assert.equal(growthRead.run?.status, "completed");
+  assert.equal(growthRead.notifiedOperationalChange, false);
+
+  const missionRead = await executeOrchestrationDashboardRequest({
+    requestText: "Mostra le mie missioni",
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    onOperationalDataChanged: notify,
+  });
+  assert.equal(missionRead.run?.status, "completed");
+  assert.equal(missionRead.notifiedOperationalChange, false);
+
+  const reasoningRead = await executeOrchestrationDashboardRequest({
+    requestText: "Analizza la mia situazione attuale",
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    onOperationalDataChanged: notify,
+  });
+  assert.equal(reasoningRead.run?.status, "completed");
+  assert.equal(reasoningRead.notifiedOperationalChange, false);
+
+  assert.equal(syncCalls, 0);
+});
+
+test("C3-C2b-L.6: Operazioni fallite o bloccate non generano alcuna notifica", async () => {
+  const mockIdb = createMockIdbFactory();
+  const { dataRepository, backingMap } = createHarness({
+    dbName: "c3c2bl_test_6_failed_blocked",
+    idbFactory: mockIdb.factory,
+  });
+  await dataRepository.ensureBootRecoveryVerifiedAsync();
+
+  const dashboardRegistry = createOrchestrationDashboardRegistry(dataRepository);
+  let syncCalls = 0;
+  const notify = () => {
+    syncCalls += 1;
+  };
+
+  // 1) Crisis blocked
+  const crisisOutcome = await executeOrchestrationDashboardRequest({
+    requestText: "Crea un piano settimanale",
+    consent: false,
+    crisisBlocked: true,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    onOperationalDataChanged: notify,
+  });
+  assert.equal(crisisOutcome.skipped, true);
+  assert.equal(crisisOutcome.notifiedOperationalChange, false);
+
+  // 2) Target mancante su UPDATE/DELETE
+  const missingPlanOutcome = await executeOrchestrationDashboardRequest({
+    requestText: "Aggiorna piano inesistente",
+    approvedStepIds: ["missing-upd"],
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "missing-upd",
+        toolId: "planning_engine",
+        operation: "UPDATE",
+        input: { planId: "non-esiste", title: "Nuovo" },
+      },
+    ],
+    onOperationalDataChanged: notify,
+  });
+  assert.equal(missingPlanOutcome.run?.status, "failed");
+  assert.equal(missingPlanOutcome.notifiedOperationalChange, false);
+
+  // 3) Memory Engine bloccato per consenso OFF
+  const blockedMemory = await executeOrchestrationDashboardRequest({
+    requestText: "Leggi memoria personale",
+    consent: false,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "mem-blocked",
+        toolId: "memory_engine",
+        operation: "READ",
+        input: {},
+      },
+    ],
+    onOperationalDataChanged: notify,
+  });
+  assert.equal(blockedMemory.run?.status, "failed");
+  assert.equal(blockedMemory.notifiedOperationalChange, false);
+
+  // 4) Fallimento silenzioso di scrittura (QuotaExceededError su setItem nonostante il tool ritorni summary positivo)
+  const quotaStorage: MinimalWebStorage = {
+    get length() {
+      return backingMap.size;
+    },
+    key: (idx) => Array.from(backingMap.keys())[idx] ?? null,
+    getItem: (key) => backingMap.get(key) ?? null,
+    setItem: (key, value) => {
+      if (key === OPERATIONAL_STORAGE_KEY || key === OPERATIONAL_BACKUP_KEY) {
+        throw makeDomLikeError("QuotaExceededError", "Quota piena", 22);
+      }
+      backingMap.set(key, value);
+    },
+    removeItem: (key) => {
+      backingMap.delete(key);
+    },
+  };
+  const quotaRepo = new DataRepository(quotaStorage, { disableIndexedDb: true });
+  await quotaRepo.ensureBootRecoveryVerifiedAsync();
+  const quotaRegistry = createOrchestrationDashboardRegistry(quotaRepo);
+
+  const quotaOutcome = await executeOrchestrationDashboardRequest({
+    requestText: "Crea piano su quota piena",
+    approvedStepIds: ["quota-create"],
+    consent: false,
+    crisisBlocked: false,
+    registry: quotaRegistry,
+    dataRepository: quotaRepo,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "quota-create",
+        toolId: "planning_engine",
+        operation: "CREATE",
+        input: { declaredGoal: "Piano destinato a fallire in scrittura", horizon: "weekly" },
+      },
+    ],
+    onOperationalDataChanged: notify,
+  });
+  assert.equal(quotaRepo.getLastWriteResult()?.ok, false);
+  assert.equal(quotaOutcome.snapshotChanged, false);
+  assert.equal(quotaOutcome.notifiedOperationalChange, false);
+  assert.equal(syncCalls, 0);
+});
+
+test("C3-C2b-L.7: Operazioni annullate o post-unmount non generano notifiche tardive né aggiornamenti UI", async () => {
+  const delayedIdb = createMockIdbFactory({ openDelayMs: 30 });
+  const { dataRepository } = createHarness({
+    dbName: "c3c2bl_test_7_cancelled_unmounted",
+    idbFactory: delayedIdb.factory,
+  });
+  const dashboardRegistry = createOrchestrationDashboardRegistry(dataRepository);
+
+  let syncCalls = 0;
+  let applyRunCalls = 0;
+
+  // Caso A: Abort prima che l'operazione completi
+  const abortController = new AbortController();
+  const cancelledPromise = executeOrchestrationDashboardRequest({
+    requestText: "Crea un piano settimanale durante abort",
+    approvedStepIds: ["abort-create"],
+    consent: false,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: abortController.signal,
+    explicitSteps: [
+      {
+        id: "abort-create",
+        toolId: "planning_engine",
+        operation: "CREATE",
+        input: { declaredGoal: "Piano da annullare", horizon: "weekly" },
+      },
+    ],
+    onApplyRunResult: () => {
+      applyRunCalls += 1;
+    },
+    onOperationalDataChanged: () => {
+      syncCalls += 1;
+    },
+  });
+  abortController.abort();
+  const cancelledOutcome = await cancelledPromise;
+
+  assert.equal(cancelledOutcome.run?.status, "cancelled");
+  assert.equal(cancelledOutcome.notifiedOperationalChange, false);
+  assert.equal(syncCalls, 0);
+  assert.equal(applyRunCalls, 1);
+
+  // Caso B: Unmount mentre una richiesta è in volo (nessuna notifica né callback UI dopo unmount)
+  let mounted = true;
+  let postUnmountCallbacks = 0;
+  const controllerUnmount = new AbortController();
+  const unmountPromise = executeOrchestrationDashboardRequest({
+    requestText: "Crea piano pre-unmount",
+    approvedStepIds: ["unmount-create"],
+    consent: false,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: controllerUnmount.signal,
+    isMounted: () => mounted,
+    explicitSteps: [
+      {
+        id: "unmount-create",
+        toolId: "planning_engine",
+        operation: "CREATE",
+        input: { declaredGoal: "Piano durante unmount", horizon: "weekly" },
+      },
+    ],
+    onApplyRunResult: () => {
+      postUnmountCallbacks += 1;
+    },
+    onOperationalDataChanged: () => {
+      postUnmountCallbacks += 1;
+    },
+  });
+  mounted = false;
+  controllerUnmount.abort();
+  const unmountOutcome = await unmountPromise;
+
+  assert.equal(unmountOutcome.notifiedOperationalChange, false);
+  assert.equal(postUnmountCallbacks, 0);
+});
+
+test("C3-C2b-L.8: Operazioni concorrenti multiple mantengono stato consistente senza notifiche stantie", async () => {
+  // Parte A: Superseding concorrente in stile Dashboard (Richiesta 2 sostituisce Richiesta 1 abortendola)
+  const slowIdb = createMockIdbFactory({ openDelayMs: 25 });
+  const harnessA = createHarness({
+    dbName: "c3c2bl_test_8_superseding",
+    idbFactory: slowIdb.factory,
+  });
+  await harnessA.dataRepository.ensureBootRecoveryVerifiedAsync();
+  const registryA = createOrchestrationDashboardRegistry(harnessA.dataRepository);
+
+  // Strumento asincrono lento per simulare una mutazione sostituita prima che scriva
+  let releaseDelayedStep!: () => void;
+  const delayedStepStarted = new Promise<void>((resolve) => {
+    registryA.register({
+      id: "slow_probe_engine",
+      name: "Slow Probe",
+      description: "Attende prima dello step successivo",
+      category: "reasoning",
+      riskLevel: "BASSO",
+      requiredPermissions: ["internal_read"],
+      supportedOperations: ["ANALYZE"],
+      readOnly: true,
+      modifiesData: false,
+      requiresConsent: false,
+      requiresConfirmation: false,
+      timeoutMs: 2000,
+      maxRetries: 0,
+      implemented: true,
+      validateInput: () => ({ valid: true }),
+      execute: async () => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseDelayedStep = done;
+        });
+        return { verified: true, data: { ok: true }, summary: "Completato" };
+      },
+    });
+  });
+
+  let currentSeq = 0;
+  const appliedIds: string[] = [];
+  let mainPlansA = harnessA.dataRepository.getPlans();
+  let syncCallsA = 0;
+
+  const ctrl1 = new AbortController();
+  const token1 = ++currentSeq;
+  const req1 = executeOrchestrationDashboardRequest({
+    requestText: "Primo piano annullato da richiesta concorrente",
+    approvedStepIds: ["conc-1-mut"],
+    consent: false,
+    crisisBlocked: false,
+    registry: registryA,
+    dataRepository: harnessA.dataRepository,
+    signal: ctrl1.signal,
+    isCurrentExecution: () => currentSeq === token1,
+    explicitSteps: [
+      {
+        id: "conc-1-wait",
+        toolId: "slow_probe_engine",
+        operation: "ANALYZE",
+        input: {},
+      },
+      {
+        id: "conc-1-mut",
+        toolId: "planning_engine",
+        operation: "CREATE",
+        input: { declaredGoal: "Piano Superseded", horizon: "weekly" },
+        dependsOn: ["conc-1-wait"],
+      },
+    ],
+    onApplyRunResult: (run, isCurrent) => {
+      if (isCurrent) appliedIds.push(run.id);
+    },
+    onOperationalDataChanged: () => {
+      syncCallsA += 1;
+      mainPlansA = harnessA.dataRepository.getPlans();
+    },
+  });
+
+  await delayedStepStarted;
+
+  // La seconda richiesta abortisce la prima mentre è ancora in corso e procede subito
+  ctrl1.abort();
+  releaseDelayedStep();
+
+  const ctrl2 = new AbortController();
+  const token2 = ++currentSeq;
+  const req2 = executeOrchestrationDashboardRequest({
+    requestText: "Secondo piano vincente",
+    approvedStepIds: ["conc-2"],
+    consent: false,
+    crisisBlocked: false,
+    registry: registryA,
+    dataRepository: harnessA.dataRepository,
+    signal: ctrl2.signal,
+    isCurrentExecution: () => currentSeq === token2,
+    explicitSteps: [
+      {
+        id: "conc-2",
+        toolId: "planning_engine",
+        operation: "CREATE",
+        input: { declaredGoal: "Piano Finale Coerente", horizon: "weekly" },
+      },
+    ],
+    onApplyRunResult: (run, isCurrent) => {
+      if (isCurrent) appliedIds.push(run.id);
+    },
+    onOperationalDataChanged: () => {
+      syncCallsA += 1;
+      mainPlansA = harnessA.dataRepository.getPlans();
+    },
+  });
+
+  const [out1, out2] = await Promise.all([req1, req2]);
+  assert.equal(out1.run?.status, "cancelled");
+  assert.equal(out1.notifiedOperationalChange, false);
+  assert.equal(out2.notifiedOperationalChange, true);
+  assert.equal(syncCallsA, 1);
+  assert.equal(appliedIds.length, 1);
+  assert.equal(appliedIds[0], out2.run?.id);
+  assert.equal(mainPlansA.length, 1);
+  assert.match(mainPlansA[0].title, /Finale Coerente/i);
+
+  // Parte B: Due mutazioni sovrapposte non abortite che terminano in ordine arbitrario convergono allo stesso snapshot autorevole
+  const mockIdbB = createMockIdbFactory({ txDelayMs: () => 10 });
+  const harnessB = createHarness({
+    dbName: "c3c2bl_test_8_overlapping",
+    idbFactory: mockIdbB.factory,
+  });
+  await harnessB.dataRepository.ensureBootRecoveryVerifiedAsync();
+  const registryB = createOrchestrationDashboardRegistry(harnessB.dataRepository);
+
+  let mainSnapshotB = harnessB.dataRepository.loadSnapshot();
+  let syncCallsB = 0;
+  const syncB = () => {
+    syncCallsB += 1;
+    mainSnapshotB = harnessB.dataRepository.loadSnapshot();
+  };
+
+  const [overlapA, overlapB] = await Promise.all([
+    executeOrchestrationDashboardRequest({
+      requestText: "Piano Concorrente A",
+      approvedStepIds: ["ov-a"],
+      consent: false,
+      crisisBlocked: false,
+      registry: registryB,
+      dataRepository: harnessB.dataRepository,
+      signal: new AbortController().signal,
+      explicitSteps: [
+        {
+          id: "ov-a",
+          toolId: "planning_engine",
+          operation: "CREATE",
+          input: { declaredGoal: "Obiettivo Concorrente Alpha", horizon: "weekly" },
+        },
+      ],
+      onOperationalDataChanged: syncB,
+    }),
+    executeOrchestrationDashboardRequest({
+      requestText: "Piano Concorrente B",
+      approvedStepIds: ["ov-b"],
+      consent: false,
+      crisisBlocked: false,
+      registry: registryB,
+      dataRepository: harnessB.dataRepository,
+      signal: new AbortController().signal,
+      explicitSteps: [
+        {
+          id: "ov-b",
+          toolId: "planning_engine",
+          operation: "CREATE",
+          input: { declaredGoal: "Obiettivo Concorrente Beta", horizon: "daily" },
+        },
+      ],
+      onOperationalDataChanged: syncB,
+    }),
+  ]);
+
+  assert.equal(overlapA.notifiedOperationalChange, true);
+  assert.equal(overlapB.notifiedOperationalChange, true);
+  assert.equal(syncCallsB, 2);
+  assert.equal(
+    buildOperationalSnapshotFingerprint(mainSnapshotB),
+    buildOperationalSnapshotFingerprint(harnessB.dataRepository.loadSnapshot())
+  );
+  assert.equal(mainSnapshotB.plans.length, 2);
+});
+
+test("C3-C2b-L.9: Boot Protection Gate continua a bloccare accessi non verificati e tombstone", async () => {
+  // Caso 1: IndexedDB fallisce in apertura -> Boot Protection Gate in protection_unavailable -> tool fail-closed e 0 notifiche
+  const failingIdb = createMockIdbFactory({
+    asyncOpenError: makeDomLikeError("SecurityError", "IndexedDB non accessibile"),
+  });
+  const { dataRepository: blockedRepo } = createHarness({
+    dbName: "c3c2bl_test_9_gate_unavailable",
+    idbFactory: failingIdb.factory,
+  });
+  const blockedRegistry = createOrchestrationDashboardRegistry(blockedRepo);
+
+  let syncCalls = 0;
+  const blockedOutcome = await executeOrchestrationDashboardRequest({
+    requestText: "Crea piano nonostante gate bloccato",
+    approvedStepIds: ["blocked-gate-1"],
+    consent: false,
+    crisisBlocked: false,
+    registry: blockedRegistry,
+    dataRepository: blockedRepo,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "blocked-gate-1",
+        toolId: "planning_engine",
+        operation: "CREATE",
+        input: { declaredGoal: "Piano vietato", horizon: "weekly" },
+      },
+    ],
+    onOperationalDataChanged: () => {
+      syncCalls += 1;
+    },
+  });
+
+  assert.equal(blockedOutcome.run?.status, "failed");
+  assert.equal(blockedOutcome.run?.steps[0]?.result?.verified, false);
+  assert.equal(blockedOutcome.notifiedOperationalChange, false);
+  assert.equal(syncCalls, 0);
+  assert.equal(
+    blockedRepo.getBootProtectionGateReport().status,
+    "protection_unavailable"
+  );
+
+  // Caso 2: Tombstone presente in IndexedDB + dato legacy locale -> READ dalla Dashboard non resuscita i dati legacy
+  const tombstoneIdb = createMockIdbFactory();
+  const dbTombName = "c3c2bl_test_9_gate_tombstone";
+  tombstoneIdb.stores.set(
+    dbTombName,
+    new Map([[ALLOWED_OPERATIONAL_IDB_TOMBSTONE_KEY, makeTombstoneString({ deletedRevision: 4 })]])
+  );
+  const legacyPlan = createPlan({
+    declaredGoal: "Piano Legacy Da Bloccare",
+    horizon: "weekly",
+    consentEnabled: false,
+  });
+  const { dataRepository: tombRepo } = createHarness({
+    dbName: dbTombName,
+    idbFactory: tombstoneIdb.factory,
+    initialLocal: {
+      [PLANS_STORAGE_KEY]: JSON.stringify([legacyPlan]),
+    },
+  });
+  const tombRegistry = createOrchestrationDashboardRegistry(tombRepo);
+
+  assert.equal(tombRepo.getBootProtectionGateReport().status, "protection_unknown");
+  assert.deepEqual(tombRepo.getPlans(), []);
+
+  const readUnderTombstone = await executeOrchestrationDashboardRequest({
+    requestText: "Mostra i miei piani",
+    consent: false,
+    crisisBlocked: false,
+    registry: tombRegistry,
+    dataRepository: tombRepo,
+    signal: new AbortController().signal,
+    onOperationalDataChanged: () => {
+      syncCalls += 1;
+    },
+  });
+  assert.equal(readUnderTombstone.run?.status, "completed");
+  assert.equal(readUnderTombstone.notifiedOperationalChange, false);
+  assert.deepEqual(
+    (readUnderTombstone.run?.steps[0]?.result?.data as { plans: unknown[] })?.plans,
+    []
+  );
+  assert.equal(
+    tombRepo.getBootProtectionGateReport().status,
+    "blocked_by_tombstone"
+  );
+  assert.equal(hasCompletedVerifiedMutatingStep(readUnderTombstone.run!, tombRegistry), false);
+});
+
+test("C3-C2b-L.10: I dati della Memoria AI restano completamente invariati dopo cicli CREATE/UPDATE/DELETE/READ su repository condiviso", async () => {
+  const mockIdb = createMockIdbFactory();
+  const initialMemoryData: Record<string, string> = {
+    [MEMORY_STORAGE_KEYS.consent]: JSON.stringify({
+      enabled: true,
+      updatedAt: "2026-12-03T09:00:00.000Z",
+    }),
+    [MEMORY_STORAGE_KEYS.shortTerm]: JSON.stringify({
+      messages: [{ role: "user", text: "Ricordo protetto C3-C2b-L", time: "09:01" }],
+      updatedAt: "2026-12-03T09:01:00.000Z",
+    }),
+    [MEMORY_STORAGE_KEYS.longTerm]: JSON.stringify({
+      goalsAndStrategies: ["Proteggere memoria personale"],
+      recurringTopics: ["chiarezza"],
+      preferences: ["mattina"],
+      completedMilestones: ["milestone-1"],
+      emotionalPatterns: ["stabile"],
+      updatedAt: "2026-12-03T09:02:00.000Z",
+    }),
+    [MEMORY_STORAGE_KEYS.checkIns]: JSON.stringify([
+      { date: "2026-12-03T09:03:00.000Z", stress: 2, mood: "Bene" },
+    ]),
+    [MEMORY_STORAGE_KEYS.emotionalTrends]: JSON.stringify([
+      {
+        id: "emo-l-1",
+        date: "2026-12-03T09:04:00.000Z",
+        primaryEmotion: "Serenità",
+        secondaryEmotions: [],
+        intensity: 2,
+        confidence: 0.95,
+        uncertain: false,
+        stressSignals: [],
+        source: "checkin",
+      },
+    ]),
+    [MEMORY_STORAGE_KEYS.legacyCheckIns]: JSON.stringify([{ stress: 2, mood: "Bene" }]),
+    [ASSOCIATIVE_GRAPH_STORAGE_KEYS.aiMemory]: JSON.stringify({ nodes: [], edges: [] }),
+    [LEARNING_CONSENT_STORAGE_KEY]: JSON.stringify({
+      learningConsent: true,
+      updatedAt: "2026-12-03T09:05:00.000Z",
+    }),
+    [KNOWLEDGE_EVOLUTION_STORAGE_KEY]: JSON.stringify({ version: 1, entries: [] }),
+  };
+
+  const { dataRepository, backingMap, storage } = createHarness({
+    dbName: "c3c2bl_test_10_ai_memory_intact",
+    idbFactory: mockIdb.factory,
+    initialLocal: initialMemoryData,
+  });
+  await dataRepository.ensureBootRecoveryVerifiedAsync();
+
+  const memoryKeys = Object.keys(initialMemoryData);
+  const beforeValues = new Map(memoryKeys.map((k) => [k, backingMap.get(k)]));
+  const dashboardRegistry = createOrchestrationDashboardRegistry(dataRepository);
+  let syncedSnapshot = dataRepository.loadSnapshot();
+  const sync = () => {
+    syncedSnapshot = dataRepository.loadSnapshot();
+  };
+
+  // 1) CREATE via Dashboard
+  const createRes = await executeOrchestrationDashboardRequest({
+    requestText: "Crea piano con memoria attiva",
+    approvedStepIds: ["mem-safe-create"],
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "mem-safe-create",
+        toolId: "planning_engine",
+        operation: "CREATE",
+        input: { declaredGoal: "Piano Operativo Isolato L10", horizon: "weekly" },
+      },
+    ],
+    storage,
+    onOperationalDataChanged: sync,
+  });
+  assert.equal(createRes.notifiedOperationalChange, true);
+  const createdId = syncedSnapshot.plans[0].id;
+
+  // 2) UPDATE via Dashboard
+  const updateRes = await executeOrchestrationDashboardRequest({
+    requestText: "Aggiorna piano",
+    approvedStepIds: ["mem-safe-update"],
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "mem-safe-update",
+        toolId: "planning_engine",
+        operation: "UPDATE",
+        input: { planId: createdId, title: "Piano Operativo Isolato L10 V2" },
+      },
+    ],
+    storage,
+    onOperationalDataChanged: sync,
+  });
+  assert.equal(updateRes.notifiedOperationalChange, true);
+  assert.equal(syncedSnapshot.plans[0].title, "Piano Operativo Isolato L10 V2");
+
+  // 3) READ Memory + Planning via Dashboard
+  const readRes = await executeOrchestrationDashboardRequest({
+    requestText: "Leggi riepilogo memoria",
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "mem-safe-read",
+        toolId: "memory_engine",
+        operation: "READ",
+        input: {},
+      },
+    ],
+    storage,
+    onOperationalDataChanged: sync,
+  });
+  assert.equal(readRes.run?.status, "completed");
+  assert.equal(readRes.notifiedOperationalChange, false);
+
+  // 4) DELETE via Dashboard
+  const deleteRes = await executeOrchestrationDashboardRequest({
+    requestText: "Elimina piano",
+    approvedStepIds: ["mem-safe-delete"],
+    consent: true,
+    crisisBlocked: false,
+    registry: dashboardRegistry,
+    dataRepository,
+    signal: new AbortController().signal,
+    explicitSteps: [
+      {
+        id: "mem-safe-delete",
+        toolId: "planning_engine",
+        operation: "DELETE",
+        input: { planId: createdId },
+      },
+    ],
+    storage,
+    onOperationalDataChanged: sync,
+  });
+  assert.equal(deleteRes.notifiedOperationalChange, true);
+  assert.equal(syncedSnapshot.plans.length, 0);
+
+  // Verifica integrità byte-for-byte di tutte le 9 chiavi della Memoria AI
+  for (const key of memoryKeys) {
+    assert.equal(
+      backingMap.get(key),
+      beforeValues.get(key),
+      `Chiave Memoria AI alterata: ${key}`
+    );
+  }
 });

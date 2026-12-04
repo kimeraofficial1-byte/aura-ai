@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -10,12 +10,174 @@ import {
   Wrench,
 } from "lucide-react";
 import { runOrchestration } from "../orchestration/orchestrationEngine";
-import { createDefaultAuraToolRegistry } from "../orchestration/toolRegistry";
-import type { OrchestrationRun } from "../orchestration/types";
+import {
+  createDefaultAuraToolRegistry,
+  type ToolRegistry,
+} from "../orchestration/toolRegistry";
+import type {
+  OrchestrationIntent,
+  OrchestrationRun,
+  ToolExecutionContext,
+} from "../orchestration/types";
+import type { DataRepository } from "../persistence/dataManagement";
+import type { OperationalDataSnapshot } from "../persistence/types";
 
-interface OrchestrationDashboardProps {
+export interface OrchestrationDashboardProps {
   consent: boolean;
   crisisBlocked: boolean;
+  dataRepository?: DataRepository;
+  onOperationalDataChanged?: () => void;
+}
+
+const MUTATING_OPERATIONS: ReadonlySet<OrchestrationIntent> = new Set([
+  "CREATE",
+  "UPDATE",
+  "DELETE",
+]);
+
+export function buildOperationalSnapshotFingerprint(
+  snapshot: OperationalDataSnapshot
+): string {
+  return JSON.stringify({
+    schemaVersion: snapshot.schemaVersion,
+    revision: snapshot.revision,
+    plans: snapshot.plans,
+    missions: snapshot.missions,
+    growthGoals: snapshot.growthGoals,
+    preferences: snapshot.preferences,
+  });
+}
+
+export function hasCompletedVerifiedMutatingStep(
+  run: OrchestrationRun,
+  registry: ToolRegistry
+): boolean {
+  return run.steps.some((step) => {
+    if (
+      step.status !== "completed" ||
+      !step.result?.ok ||
+      !step.result?.verified ||
+      !MUTATING_OPERATIONS.has(step.operation)
+    ) {
+      return false;
+    }
+    const tool = registry.get(step.toolId);
+    return Boolean(tool && tool.modifiesData && !tool.readOnly);
+  });
+}
+
+export function createOrchestrationDashboardRegistry(
+  dataRepository?: DataRepository
+): ToolRegistry {
+  return createDefaultAuraToolRegistry(dataRepository);
+}
+
+export interface ExecuteOrchestrationDashboardRequestParams {
+  requestText: string;
+  approvedStepIds?: string[];
+  consent: boolean;
+  crisisBlocked: boolean;
+  registry: ToolRegistry;
+  dataRepository?: DataRepository;
+  signal: AbortSignal;
+  isMounted?: () => boolean;
+  isCurrentExecution?: () => boolean;
+  onOperationalDataChanged?: () => void;
+  onApplyRunResult?: (run: OrchestrationRun, isCurrent: boolean) => void;
+  explicitSteps?: Array<{
+    id: string;
+    toolId: string;
+    operation: OrchestrationIntent;
+    input: Record<string, unknown>;
+    dependsOn?: string[];
+  }>;
+  storage?: ToolExecutionContext["storage"];
+}
+
+export interface ExecuteOrchestrationDashboardRequestOutcome {
+  skipped: boolean;
+  run: OrchestrationRun | null;
+  notifiedOperationalChange: boolean;
+  snapshotChanged: boolean;
+}
+
+export async function executeOrchestrationDashboardRequest(
+  params: ExecuteOrchestrationDashboardRequestParams
+): Promise<ExecuteOrchestrationDashboardRequestOutcome> {
+  const trimmed = params.requestText.trim();
+  const hasExplicitSteps =
+    Array.isArray(params.explicitSteps) && params.explicitSteps.length > 0;
+  if ((!trimmed && !hasExplicitSteps) || params.crisisBlocked || params.signal.aborted) {
+    return {
+      skipped: true,
+      run: null,
+      notifiedOperationalChange: false,
+      snapshotChanged: false,
+    };
+  }
+
+  const isMounted = params.isMounted ?? (() => true);
+  const isCurrentExecution = params.isCurrentExecution ?? (() => true);
+  const beforeFingerprint = params.dataRepository
+    ? buildOperationalSnapshotFingerprint(params.dataRepository.loadSnapshot())
+    : null;
+
+  const result = await runOrchestration(
+    {
+      request: trimmed,
+      consentEnabled: params.consent,
+      crisisBlocked: params.crisisBlocked,
+      approvedStepIds: params.approvedStepIds ?? [],
+      signal: params.signal,
+      explicitSteps: params.explicitSteps,
+      storage: params.storage,
+    },
+    params.registry
+  );
+
+  if (!isMounted()) {
+    return {
+      skipped: false,
+      run: result,
+      notifiedOperationalChange: false,
+      snapshotChanged: false,
+    };
+  }
+
+  const currentExecution = isCurrentExecution();
+  params.onApplyRunResult?.(result, currentExecution);
+
+  const hasMutatingStep = hasCompletedVerifiedMutatingStep(result, params.registry);
+  let snapshotChanged = false;
+  let lastWriteSucceeded = true;
+
+  if (params.dataRepository) {
+    const afterFingerprint = buildOperationalSnapshotFingerprint(
+      params.dataRepository.loadSnapshot()
+    );
+    snapshotChanged =
+      beforeFingerprint !== null && afterFingerprint !== beforeFingerprint;
+    const lastWrite = params.dataRepository.getLastWriteResult();
+    lastWriteSucceeded = lastWrite ? lastWrite.ok : true;
+  }
+
+  const shouldNotifyOperationalChange =
+    !params.signal.aborted &&
+    result.status === "completed" &&
+    hasMutatingStep &&
+    lastWriteSucceeded &&
+    (params.dataRepository ? snapshotChanged : true);
+
+  if (shouldNotifyOperationalChange) {
+    params.onOperationalDataChanged?.();
+  }
+
+  return {
+    skipped: false,
+    run: result,
+    notifiedOperationalChange: shouldNotifyOperationalChange,
+    snapshotChanged,
+  };
 }
 
 const RISK_COLORS: Record<string, string> = {
@@ -27,8 +189,13 @@ const RISK_COLORS: Record<string, string> = {
 export function OrchestrationDashboard({
   consent,
   crisisBlocked,
+  dataRepository,
+  onOperationalDataChanged,
 }: OrchestrationDashboardProps) {
-  const registry = useMemo(() => createDefaultAuraToolRegistry(), []);
+  const registry = useMemo(
+    () => createOrchestrationDashboardRegistry(dataRepository),
+    [dataRepository]
+  );
   const tools = useMemo(() => registry.list(), [registry]);
 
   const [requestInput, setRequestInput] = useState("");
@@ -36,6 +203,18 @@ export function OrchestrationDashboard({
   const [running, setRunning] = useState(false);
   const [selectedRunId, setSelectedRunId] = useState<string>("");
   const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const executionSeqRef = useRef(0);
+  const latestSyncCallbackRef = useRef(onOperationalDataChanged);
+  latestSyncCallbackRef.current = onOperationalDataChanged;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const selectedRun = useMemo(
     () => runs.find((r) => r.id === selectedRunId) ?? runs[0] ?? null,
@@ -50,24 +229,35 @@ export function OrchestrationDashboard({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const executionToken = ++executionSeqRef.current;
     setRunning(true);
 
     try {
-      const result = await runOrchestration(
-        {
-          request: requestText.trim(),
-          consentEnabled: consent,
-          crisisBlocked,
-          approvedStepIds,
-          signal: controller.signal,
+      await executeOrchestrationDashboardRequest({
+        requestText,
+        approvedStepIds,
+        consent,
+        crisisBlocked,
+        registry,
+        dataRepository,
+        signal: controller.signal,
+        isMounted: () => mountedRef.current,
+        isCurrentExecution: () =>
+          mountedRef.current && executionSeqRef.current === executionToken,
+        onApplyRunResult: (result, isCurrent) => {
+          if (!mountedRef.current || !isCurrent) return;
+          setRuns((prev) => [result, ...prev].slice(0, 20));
+          setSelectedRunId(result.id);
         },
-        registry
-      );
-      setRuns((prev) => [result, ...prev].slice(0, 20));
-      setSelectedRunId(result.id);
+        onOperationalDataChanged: () => {
+          latestSyncCallbackRef.current?.();
+        },
+      });
     } finally {
-      setRunning(false);
-      abortRef.current = null;
+      if (mountedRef.current && abortRef.current === controller) {
+        setRunning(false);
+        abortRef.current = null;
+      }
     }
   }
 

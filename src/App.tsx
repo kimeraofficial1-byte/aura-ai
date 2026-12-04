@@ -2499,6 +2499,8 @@ export default function App() {
           <OrchestrationDashboard
             consent={consent}
             crisisBlocked={sessionCrisisBlocked}
+            dataRepository={dataRepository}
+            onOperationalDataChanged={syncOperationalStateFromRepository}
           />
         </AppErrorBoundary>
       )}
