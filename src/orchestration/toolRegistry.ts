@@ -5,6 +5,7 @@ import { buildMemorySummaryForGemini, createEmptyLongTermMemory } from "../memor
 import { AuraMemoryStore } from "../memory/storage";
 import { generateAdaptiveMissionsLocal } from "../missions/engine";
 import { DataRepository } from "../persistence/dataManagement";
+import type { BootProtectionGateReport } from "../persistence/types";
 import { createPlan, updatePlanDetails } from "../planning/planningEngine";
 import type { PersonalPlan } from "../planning/types";
 import { runStructuredReasoning } from "../reasoning/reasoningEngine";
@@ -51,11 +52,63 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+const operationalRepositoriesByStorage = new WeakMap<object, DataRepository>();
+
+function resolveBrowserDefaultRepository(): DataRepository {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      let cached = operationalRepositoriesByStorage.get(window.localStorage);
+      if (!cached) {
+        cached = new DataRepository();
+        operationalRepositoriesByStorage.set(window.localStorage, cached);
+      }
+      return cached;
+    }
+  } catch {
+    // Fallback a istanza isolata quando window.localStorage è bloccato o non disponibile
+  }
+  return new DataRepository();
+}
+
 function resolveOperationalRepository(
   ctx: ToolExecutionContext,
-  injectedRepository: DataRepository
+  injectedRepository: DataRepository,
+  hasExplicitRepository: boolean
 ): DataRepository {
-  return ctx.storage ? new DataRepository(ctx.storage) : injectedRepository;
+  if (!ctx.storage) {
+    return injectedRepository;
+  }
+  if (hasExplicitRepository && injectedRepository.sharesStorageBinding(ctx.storage)) {
+    return injectedRepository;
+  }
+  let cached = operationalRepositoriesByStorage.get(ctx.storage);
+  if (!cached) {
+    cached = new DataRepository(ctx.storage);
+    operationalRepositoriesByStorage.set(ctx.storage, cached);
+  }
+  return cached;
+}
+
+async function verifyOperationalGateForTool(
+  repo: DataRepository,
+  toolLabel: string
+): Promise<
+  | { allowed: true; gateReport: BootProtectionGateReport }
+  | { allowed: false; gateReport: BootProtectionGateReport; summary: string }
+> {
+  const { gateReport } = await repo.ensureBootRecoveryVerifiedAsync();
+  if (
+    gateReport.status === "protection_unknown" ||
+    gateReport.status === "protection_unavailable" ||
+    gateReport.status === "protection_corrupted"
+  ) {
+    return {
+      allowed: false,
+      gateReport,
+      summary: `Operazione su ${toolLabel} bloccata dal Boot Protection Gate (${gateReport.status}): ${gateReport.reason}`,
+    };
+  }
+  return { allowed: true, gateReport };
 }
 
 /**
@@ -65,8 +118,10 @@ function resolveOperationalRepository(
  * per i dati operativi (piani, missioni, obiettivi), indipendentemente dal consenso Memoria AI.
  */
 export function createDefaultAuraToolRegistry(
-  repository: DataRepository = new DataRepository()
+  repository?: DataRepository
 ): ToolRegistry {
+  const hasExplicitRepository = repository !== undefined;
+  const baseRepository = repository ?? resolveBrowserDefaultRepository();
   const registry = new ToolRegistry();
 
   // 1. Reasoning Engine V1 (solo analisi/lettura)
@@ -137,7 +192,15 @@ export function createDefaultAuraToolRegistry(
       return { valid: true };
     },
     execute: async (input: Record<string, unknown>, ctx: ToolExecutionContext) => {
-      const repo = resolveOperationalRepository(ctx, repository);
+      const repo = resolveOperationalRepository(ctx, baseRepository, hasExplicitRepository);
+      const gateCheck = await verifyOperationalGateForTool(repo, "planning_engine");
+      if (!gateCheck.allowed) {
+        return {
+          verified: false,
+          data: { bootGateReport: gateCheck.gateReport },
+          summary: gateCheck.summary,
+        };
+      }
 
       // OPERAZIONE READ: lettura reale da DataRepository (anche con Memoria AI OFF), VIETATA qualsiasi creazione
       if (ctx.intent === "READ") {
@@ -330,8 +393,17 @@ export function createDefaultAuraToolRegistry(
       return { valid: true };
     },
     execute: async (_input: Record<string, unknown>, ctx: ToolExecutionContext) => {
+      const repo = resolveOperationalRepository(ctx, baseRepository, hasExplicitRepository);
+      const gateCheck = await verifyOperationalGateForTool(repo, "growth_engine");
+      if (!gateCheck.allowed) {
+        return {
+          verified: false,
+          data: { bootGateReport: gateCheck.gateReport },
+          summary: gateCheck.summary,
+        };
+      }
+
       if (ctx.intent === "READ") {
-        const repo = resolveOperationalRepository(ctx, repository);
         const goals = repo.getGrowthGoals();
         if (goals.length === 0) {
           return {
@@ -390,9 +462,18 @@ export function createDefaultAuraToolRegistry(
       return { valid: true };
     },
     execute: async (input: Record<string, unknown>, ctx: ToolExecutionContext) => {
+      const repo = resolveOperationalRepository(ctx, baseRepository, hasExplicitRepository);
+      const gateCheck = await verifyOperationalGateForTool(repo, "mission_engine");
+      if (!gateCheck.allowed) {
+        return {
+          verified: false,
+          data: { bootGateReport: gateCheck.gateReport },
+          summary: gateCheck.summary,
+        };
+      }
+
       // OPERAZIONE READ: recupera le missioni salvate da DataRepository SENZA rigenerarle (anche con Memoria AI OFF)
       if (ctx.intent === "READ") {
-        const repo = resolveOperationalRepository(ctx, repository);
         const missions = repo.getMissions();
         if (missions.length === 0) {
           return {

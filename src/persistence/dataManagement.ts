@@ -623,6 +623,11 @@ export class DataRepository {
     | "corrupted";
   private idbVerifiedAtMutationCounter: number | null = null;
   private idbTombstoneSnapshotForGate: OperationalDeletionTombstone | null = null;
+  private initialLocalRecoveryChecked = false;
+  private inFlightBootVerifyPromise: Promise<{
+    gateReport: BootProtectionGateReport;
+    recoveryResult: MirrorRecoveryResult | null;
+  }> | null = null;
 
   constructor(
     storage?: MinimalWebStorage | StorageAdapter | null,
@@ -646,7 +651,12 @@ export class DataRepository {
         this.storageBindingKey = browserStorageKey;
       }
       const local = new LocalStorageAdapter(storage);
-      this.adapter = local.isAvailable() ? local : new MemoryStorageAdapter();
+      const hasExplicitStorageArg = storage !== undefined;
+      const inBrowserContext = typeof window !== "undefined";
+      this.adapter =
+        local.isAvailable() || hasExplicitStorageArg || local.wasAccessBlocked() || inBrowserContext
+          ? local
+          : new MemoryStorageAdapter();
     }
     const resolvedMirror = resolveRepositoryIdbMirror(options);
     this.idbMirror = resolvedMirror.idbMirror;
@@ -693,6 +703,13 @@ export class DataRepository {
 
   isIndexedDbEnabled(): boolean {
     return this.idbMirrorEnabled;
+  }
+
+  sharesStorageBinding(
+    storage: MinimalWebStorage | StorageAdapter | null | undefined
+  ): boolean {
+    if (!storage || typeof storage !== "object") return false;
+    return this.storageBindingKey === storage || this.adapter === storage;
   }
 
   getStorageStatus(): {
@@ -1404,12 +1421,49 @@ export class DataRepository {
     return this.evaluateBootProtectionGate().status;
   }
 
+  async ensureBootRecoveryVerifiedAsync(): Promise<{
+    gateReport: BootProtectionGateReport;
+    recoveryResult: MirrorRecoveryResult | null;
+  }> {
+    if (this.inFlightBootVerifyPromise) {
+      return this.inFlightBootVerifyPromise;
+    }
+
+    const run = (async () => {
+      const idbPending =
+        this.requiresIndexedDbVerification() && this.idbVerificationState === "unverified";
+      const localBootPending =
+        !this.requiresIndexedDbVerification() && !this.initialLocalRecoveryChecked;
+      let recoveryResult: MirrorRecoveryResult | null = null;
+      if (idbPending || localBootPending) {
+        recoveryResult = await this.recoverFromMirrorAsync();
+        this.initialLocalRecoveryChecked = true;
+      }
+      return {
+        gateReport: this.evaluateBootProtectionGate(),
+        recoveryResult,
+      };
+    })();
+
+    this.inFlightBootVerifyPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.inFlightBootVerifyPromise === run) {
+        this.inFlightBootVerifyPromise = null;
+      }
+    }
+  }
+
   async verifyBootProtectionAsync(): Promise<BootProtectionGateReport> {
+    if (this.inFlightBootVerifyPromise) {
+      return (await this.inFlightBootVerifyPromise).gateReport;
+    }
     if (
       this.requiresIndexedDbVerification() &&
       this.idbVerificationState === "unverified"
     ) {
-      await this.recoverFromMirrorAsync();
+      return (await this.ensureBootRecoveryVerifiedAsync()).gateReport;
     }
     return this.evaluateBootProtectionGate();
   }

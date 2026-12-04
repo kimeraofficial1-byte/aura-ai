@@ -11,6 +11,7 @@ import {
   type RecoveryValidationErrorCode,
   type StorageAdapter,
   type StorageErrorCode,
+  type StorageReadResult,
   type StorageWriteResult,
 } from "./types";
 
@@ -75,21 +76,23 @@ export function classifyStorageError(error: unknown): {
   return { errorCode: "WRITE_ERROR", errorName, message };
 }
 
-export function safeAdapterGetItem(adapter: StorageAdapter, key: string): {
-  ok: boolean;
-  value: string | null;
-  errorCode?: StorageErrorCode;
-} {
+export function safeAdapterGetItem(adapter: StorageAdapter, key: string): StorageReadResult {
+  if (typeof adapter.tryGetItem === "function") {
+    return adapter.tryGetItem(key);
+  }
   try {
     if (!adapter.isAvailable()) {
       return { ok: false, value: null, errorCode: "STORAGE_UNAVAILABLE" };
     }
     return { ok: true, value: adapter.getItem(key) };
   } catch (error) {
+    const classified = classifyStorageError(error);
     return {
       ok: false,
       value: null,
-      errorCode: classifyStorageError(error).errorCode,
+      errorCode: classified.errorCode,
+      errorName: classified.errorName,
+      message: classified.message,
     };
   }
 }
@@ -273,13 +276,53 @@ export class LocalStorageAdapter implements StorageAdapter {
     }
   }
 
-  getItem(key: string): string | null {
-    if (!this.storage || this.accessBlocked) return null;
-    try {
-      return this.storage.getItem(key);
-    } catch {
-      return null;
+  tryGetItem(key: string): StorageReadResult {
+    if (!this.storage || this.accessBlocked) {
+      return {
+        ok: false,
+        value: null,
+        errorCode: this.accessBlocked ? "SECURITY_ERROR" : "STORAGE_UNAVAILABLE",
+        errorName: this.lastAccessErrorName ?? undefined,
+        message: this.accessBlocked
+          ? "Accesso allo storage bloccato da policy di sicurezza."
+          : "Storage locale non disponibile.",
+      };
     }
+    try {
+      const value = this.storage.getItem(key);
+      if (!this.isAvailable()) {
+        return {
+          ok: false,
+          value: null,
+          errorCode: "STORAGE_UNAVAILABLE",
+          message: "Storage locale non disponibile.",
+        };
+      }
+      return { ok: true, value };
+    } catch (error) {
+      const classified = classifyStorageError(error);
+      return {
+        ok: false,
+        value: null,
+        errorCode: classified.errorCode,
+        errorName: classified.errorName,
+        message: classified.message,
+      };
+    }
+  }
+
+  getItem(key: string): string | null {
+    if (this.accessBlocked) {
+      const err = new Error(
+        this.lastAccessErrorName
+          ? `Accesso allo storage bloccato (${this.lastAccessErrorName}).`
+          : "Accesso allo storage bloccato da policy di sicurezza."
+      );
+      err.name = this.lastAccessErrorName ?? "SecurityError";
+      throw err;
+    }
+    if (!this.storage) return null;
+    return this.storage.getItem(key);
   }
 
   trySetItem(key: string, value: string): StorageWriteResult {
@@ -396,6 +439,13 @@ export class MemoryStorageAdapter implements StorageAdapter {
 
   isAvailable(): boolean {
     return true;
+  }
+
+  tryGetItem(key: string): StorageReadResult {
+    return {
+      ok: true,
+      value: this.map.get(key) ?? null,
+    };
   }
 
   getItem(key: string): string | null {

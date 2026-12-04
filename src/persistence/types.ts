@@ -79,6 +79,14 @@ export type StorageErrorCode =
   | "STORAGE_UNAVAILABLE"
   | "WRITE_ERROR";
 
+export interface StorageReadResult {
+  ok: boolean;
+  value: string | null;
+  errorCode?: StorageErrorCode;
+  errorName?: string;
+  message?: string;
+}
+
 export interface StorageWriteResult {
   ok: boolean;
   status: StorageWriteStatus;
@@ -94,6 +102,7 @@ export interface StorageAdapter {
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
   keys(): string[];
+  tryGetItem?(key: string): StorageReadResult;
   trySetItem?(key: string, value: string): StorageWriteResult;
   tryRemoveItem?(key: string): StorageWriteResult;
   getLastWriteResult?(): StorageWriteResult | null;

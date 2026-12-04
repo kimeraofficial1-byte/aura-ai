@@ -24,6 +24,12 @@ import {
 } from "./cognitive/consentLifecycleService";
 import { ExperienceGraphEngine } from "./cognitive/experienceGraphEngine";
 import { DataRepository } from "./persistence/dataManagement";
+import type {
+  BootProtectionGateStatus,
+  OperationalDataSnapshot,
+  OperationalDeletionResult,
+  RecoveryOutcomeStatus,
+} from "./persistence/types";
 import { VoiceConversationPanel } from "./components/VoiceConversationPanel";
 import {
   clearPlansFromStorage,
@@ -143,20 +149,6 @@ function createTrendEntryFromCheckIn(
     stressSignals: stress >= 7 ? ["stress elevato al check-in"] : [],
     source: "checkin",
   };
-}
-
-function createInitialAdaptiveMissions(): AdaptiveMission[] {
-  return generateAdaptiveMissionsLocal(
-    {
-      availableMinutes: 10,
-      energyLevel: "media",
-      goals: [],
-      preferences: [],
-      consentEnabled: false,
-      existingMissions: [],
-    },
-    3
-  ).missions;
 }
 
 const now = () => new Date().toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" });
@@ -779,6 +771,309 @@ export async function executeGuardedConfirmAction(params: {
   };
 }
 
+export interface AppBootRecoveryFeedback {
+  status:
+    | "verifying"
+    | "verified"
+    | "recovered"
+    | "blocked"
+    | "unavailable"
+    | "corrupted"
+    | "timeout"
+    | "error";
+  gateStatus: BootProtectionGateStatus;
+  recoveryStatus?: RecoveryOutcomeStatus;
+  message: string;
+  migratedConsentGoalsCount: number;
+}
+
+export interface AppOperationalDeletionFeedback {
+  variant: "pending" | "success" | "warning" | "error";
+  title: string;
+  message: string;
+  result?: OperationalDeletionResult;
+}
+
+export function buildAppOperationalDeletionFeedback(
+  result: OperationalDeletionResult
+): AppOperationalDeletionFeedback {
+  const assessment = result.protectionAssessment;
+  const level = assessment?.level ?? result.protectionLevel ?? "none";
+  const durable = assessment?.durableGuarantee ?? result.durableGuarantee ?? false;
+
+  if (result.status === "completed" && result.deletedLocal && durable) {
+    return {
+      variant: "success",
+      title: "Dati operativi eliminati definitivamente",
+      message: `${
+        result.message ?? "Dati operativi e mirror rimossi."
+      } Protezione anti-resurrezione attiva (${level}).`,
+      result,
+    };
+  }
+
+  if (result.status === "partial_failure" && result.deletedLocal && !durable) {
+    return {
+      variant: "warning",
+      title: "Eliminazione solo in sessione corrente (protezione runtime_only)",
+      message: `${
+        result.message ??
+        "Dati locali eliminati per la sessione corrente, ma nessun tombstone persistente è stato salvato."
+      } Senza supporto durevole la protezione non è garantita dopo un riavvio completo.`,
+      result,
+    };
+  }
+
+  if (result.status === "partial_failure" && result.deletedLocal) {
+    const extraErrors = result.errors.length > 0 ? ` Dettagli: ${result.errors.join("; ")}` : "";
+    return {
+      variant: "warning",
+      title: "Eliminazione completata con avviso parziale",
+      message: `${
+        result.message ?? "Dati locali rimossi, ma aggiornamento sul mirror IndexedDB parzialmente fallito."
+      } Protezione: ${level}.${extraErrors}`,
+      result,
+    };
+  }
+
+  if (result.status === "partial_failure") {
+    const extraErrors = result.errors.length > 0 ? ` Dettagli: ${result.errors.join("; ")}` : "";
+    return {
+      variant: "error",
+      title: "Cancellazione parziale o incompleta",
+      message: `${
+        result.message ?? "La cancellazione locale non è stata completata su tutte le chiavi."
+      } Livello protezione: ${level}.${extraErrors}`,
+      result,
+    };
+  }
+
+  const extraErrors = result.errors.length > 0 ? ` Dettagli: ${result.errors.join("; ")}` : "";
+  return {
+    variant: "error",
+    title: result.status === "blocked" ? "Eliminazione bloccata" : "Eliminazione non completata",
+    message: `${
+      result.message ?? "Impossibile eliminare i dati operativi."
+    } Livello protezione: ${level}.${extraErrors}`,
+    result,
+  };
+}
+
+export async function executeAppBootVerification(params: {
+  dataRepository: DataRepository;
+  consentService: ConsentLifecycleService;
+  memoryStore: AuraMemoryStore;
+  crisisBlocked: boolean;
+  timeoutMs?: number;
+  isCancelled?: () => boolean;
+  isDeletingOperational?: () => boolean;
+  onApplySnapshot?: (snapshot: OperationalDataSnapshot) => void;
+  onBootFeedback?: (feedback: AppBootRecoveryFeedback) => void;
+}): Promise<AppBootRecoveryFeedback> {
+  const timeoutMs =
+    typeof params.timeoutMs === "number" && params.timeoutMs > 0 ? params.timeoutMs : 4500;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+
+  const verifyPromise = params.dataRepository.ensureBootRecoveryVerifiedAsync();
+  const timeoutPromise = new Promise<"__BOOT_VERIFY_TIMEOUT__">((resolve) => {
+    timerId = setTimeout(() => {
+      timedOut = true;
+      resolve("__BOOT_VERIFY_TIMEOUT__");
+    }, timeoutMs);
+  });
+
+  try {
+    const raceResult = await Promise.race([verifyPromise, timeoutPromise]);
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+
+    if (params.isCancelled?.() || params.isDeletingOperational?.()) {
+      const gateNow = params.dataRepository.getBootProtectionGateReport();
+      return {
+        status: gateNow.blocked ? "blocked" : "verified",
+        gateStatus: gateNow.status,
+        message: "Verifica boot annullata prima dell'applicazione stato.",
+        migratedConsentGoalsCount: 0,
+      };
+    }
+
+    if (timedOut || raceResult === "__BOOT_VERIFY_TIMEOUT__") {
+      const gate = params.dataRepository.getBootProtectionGateReport();
+      const timeoutFeedback: AppBootRecoveryFeedback = {
+        status: "timeout",
+        gateStatus: gate.status,
+        message:
+          "Verifica asincrona della protezione dati in timeout: migrazione legacy e recupero da backup bloccati in modalità fail-closed.",
+        migratedConsentGoalsCount: 0,
+      };
+      params.onBootFeedback?.(timeoutFeedback);
+      return timeoutFeedback;
+    }
+
+    const { gateReport, recoveryResult } = raceResult;
+    const recoveryBlockedOrFailed =
+      recoveryResult !== null &&
+      (recoveryResult.status === "blocked_by_tombstone" ||
+        recoveryResult.status === "mirror_unavailable" ||
+        recoveryResult.status === "validation_error" ||
+        recoveryResult.status === "concurrent_mutation_conflict" ||
+        recoveryResult.status === "storage_write_failed");
+
+    let migratedConsentGoalsCount = 0;
+    const canProceedWithVerifiedMigrations =
+      gateReport.safeToLoad &&
+      gateReport.legacyMigrationAllowed &&
+      !recoveryBlockedOrFailed &&
+      params.dataRepository.getLocalTombstoneState().status === "missing" &&
+      params.dataRepository.getDeletionGuardStatus() === "inactive";
+
+    let finalSnapshot = params.dataRepository.loadSnapshot();
+
+    if (canProceedWithVerifiedMigrations && finalSnapshot.growthGoals.length === 0) {
+      const consentCheck = verifyConsentSnapshotForPersonalOp(
+        params.consentService,
+        params.crisisBlocked
+      );
+      if (consentCheck.verifiable && consentCheck.canPersistPersonal) {
+        const legacyTitles = params.memoryStore.getLongTermMemory().goalsAndStrategies;
+        const migratedFromTitles = legacyTitles
+          .map((t) => createGrowthGoal({ title: t }))
+          .filter((g): g is GrowthGoal => g !== null);
+        if (migratedFromTitles.length > 0) {
+          params.dataRepository.persistSnapshot(
+            {
+              ...finalSnapshot,
+              growthGoals: migratedFromTitles,
+            },
+            "migration"
+          );
+          if (params.dataRepository.getLastWriteResult()?.ok) {
+            migratedConsentGoalsCount = migratedFromTitles.length;
+            finalSnapshot = params.dataRepository.loadSnapshot();
+          }
+        }
+      }
+    }
+
+    if (params.isCancelled?.() || params.isDeletingOperational?.()) {
+      return {
+        status: gateReport.blocked ? "blocked" : "verified",
+        gateStatus: gateReport.status,
+        recoveryStatus: recoveryResult?.status,
+        message: "Verifica boot annullata prima dell'applicazione stato.",
+        migratedConsentGoalsCount,
+      };
+    }
+
+    params.onApplySnapshot?.(finalSnapshot);
+
+    const refreshedGate = params.dataRepository.getBootProtectionGateReport();
+    let feedbackStatus: AppBootRecoveryFeedback["status"] = "verified";
+    let feedbackMessage = refreshedGate.reason;
+
+    if (refreshedGate.status === "protection_corrupted") {
+      feedbackStatus = "corrupted";
+    } else if (refreshedGate.status === "protection_unavailable") {
+      feedbackStatus = "unavailable";
+    } else if (refreshedGate.status === "protection_unknown") {
+      feedbackStatus = "unavailable";
+    } else if (
+      refreshedGate.status === "blocked_by_tombstone" ||
+      refreshedGate.status === "blocked_by_guard" ||
+      recoveryResult?.status === "blocked_by_tombstone"
+    ) {
+      feedbackStatus = "blocked";
+      feedbackMessage = recoveryResult?.message ?? refreshedGate.reason;
+    } else if (
+      recoveryResult?.status === "recovered_from_mirror" ||
+      recoveryResult?.status === "recovered_from_backup"
+    ) {
+      feedbackStatus = "recovered";
+      feedbackMessage = recoveryResult.message ?? refreshedGate.reason;
+    } else if (recoveryResult?.status === "validation_error") {
+      feedbackStatus = "corrupted";
+      feedbackMessage = recoveryResult.message ?? refreshedGate.reason;
+    }
+
+    const feedback: AppBootRecoveryFeedback = {
+      status: feedbackStatus,
+      gateStatus: refreshedGate.status,
+      recoveryStatus: recoveryResult?.status,
+      message: feedbackMessage,
+      migratedConsentGoalsCount,
+    };
+    params.onBootFeedback?.(feedback);
+    return feedback;
+  } catch (error) {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    const gate = params.dataRepository.getBootProtectionGateReport();
+    const errFeedback: AppBootRecoveryFeedback = {
+      status: "error",
+      gateStatus: gate.status,
+      message:
+        error instanceof Error
+          ? error.message
+          : "Errore imprevisto durante la verifica di avvio della persistenza.",
+      migratedConsentGoalsCount: 0,
+    };
+    if (!params.isCancelled?.() && !params.isDeletingOperational?.()) {
+      params.onBootFeedback?.(errFeedback);
+    }
+    return errFeedback;
+  }
+}
+
+export async function executeAppOperationalDeletion(params: {
+  dataRepository: DataRepository;
+  isInFlight: () => boolean;
+  setInFlight: (active: boolean) => void;
+  isMounted?: () => boolean;
+  onApplySnapshot?: (snapshot: OperationalDataSnapshot) => void;
+  onFeedback?: (feedback: AppOperationalDeletionFeedback) => void;
+}): Promise<OperationalDeletionResult | null> {
+  if (params.isInFlight()) {
+    return null;
+  }
+  params.setInFlight(true);
+  params.onFeedback?.({
+    variant: "pending",
+    title: "Eliminazione in corso",
+    message:
+      "Rimozione dei dati operativi e registrazione della protezione tombstone in locale e IndexedDB...",
+  });
+
+  try {
+    const result = await params.dataRepository.deleteOperationalDataAsync(true);
+    if (params.isMounted && !params.isMounted()) {
+      return result;
+    }
+    const verifiedSnapshot = params.dataRepository.loadSnapshot();
+    params.onApplySnapshot?.(verifiedSnapshot);
+    params.onFeedback?.(buildAppOperationalDeletionFeedback(result));
+    return result;
+  } catch (error) {
+    if (!params.isMounted || params.isMounted()) {
+      params.onApplySnapshot?.(params.dataRepository.loadSnapshot());
+      params.onFeedback?.({
+        variant: "error",
+        title: "Errore imprevisto durante l'eliminazione",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Errore imprevisto durante l'eliminazione dei dati operativi.",
+      });
+    }
+    return null;
+  } finally {
+    params.setInFlight(false);
+  }
+}
+
 export default function App() {
   const memoryStore = useMemo(() => new AuraMemoryStore(), []);
   const experienceGraph = useMemo(() => new ExperienceGraphEngine(), []);
@@ -846,23 +1141,16 @@ export default function App() {
     const saved = memoryStore.getCheckIns();
     return saved.length > 0 ? saved[saved.length - 1].mood : "Così così";
   });
-  const [missions, setMissions] = useState<AdaptiveMission[]>(() => {
-    const saved = dataRepository.getMissions();
-    return saved.length > 0 ? saved : createInitialAdaptiveMissions();
-  });
-  const [growthGoals, setGrowthGoals] = useState<GrowthGoal[]>(() => {
-    const saved = dataRepository.getGrowthGoals();
-    if (saved.length > 0) return saved;
-    if (!initialConsentAllowed) return [];
-    const legacyTitles = memoryStore.getLongTermMemory().goalsAndStrategies;
-    const migratedFromTitles = legacyTitles
-      .map((t) => createGrowthGoal({ title: t }))
-      .filter((g): g is GrowthGoal => g !== null);
-    if (migratedFromTitles.length > 0) {
-      dataRepository.saveGrowthGoals(migratedFromTitles);
-    }
-    return migratedFromTitles;
-  });
+  const [missions, setMissions] = useState<AdaptiveMission[]>(() =>
+    dataRepository.getMissions()
+  );
+  const [growthGoals, setGrowthGoals] = useState<GrowthGoal[]>(() =>
+    dataRepository.getGrowthGoals()
+  );
+  const [bootRecoveryFeedback, setBootRecoveryFeedback] =
+    useState<AppBootRecoveryFeedback | null>(null);
+  const [operationalDeletionFeedback, setOperationalDeletionFeedback] =
+    useState<AppOperationalDeletionFeedback | null>(null);
   const [insightsResult, setInsightsResult] = useState<PersonalInsightsResult | null>(null);
   const [generatingInsights, setGeneratingInsights] = useState(false);
   const [availableMinutes, setAvailableMinutes] = useState<number>(10);
@@ -905,8 +1193,45 @@ export default function App() {
   const plansRef = useRef(plans);
   plansRef.current = plans;
   const activeTurnTokenRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const deletingOperationalRef = useRef(false);
+  const sessionCrisisBlockedRef = useRef(sessionCrisisBlocked);
+  sessionCrisisBlockedRef.current = sessionCrisisBlocked;
   const lastObservedEpochRef = useRef(consentService.getSnapshot().consentEpoch);
   const sendMessageRef = useRef<(value?: string) => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    let cancelled = false;
+
+    void executeAppBootVerification({
+      dataRepository,
+      consentService,
+      memoryStore,
+      crisisBlocked: sessionCrisisBlockedRef.current,
+      isCancelled: () => cancelled || !isMountedRef.current,
+      isDeletingOperational: () => deletingOperationalRef.current,
+      onApplySnapshot: (snap) => {
+        if (cancelled || !isMountedRef.current || deletingOperationalRef.current) return;
+        const nextPlans = snap.plans.map((p) => detectOverdueTasks(p));
+        plansRef.current = nextPlans;
+        missionsRef.current = snap.missions;
+        growthGoalsRef.current = snap.growthGoals;
+        setPlans(nextPlans);
+        setMissions(snap.missions);
+        setGrowthGoals(snap.growthGoals);
+      },
+      onBootFeedback: (feedback) => {
+        if (cancelled || !isMountedRef.current) return;
+        setBootRecoveryFeedback(feedback);
+      },
+    });
+
+    return () => {
+      cancelled = true;
+      isMountedRef.current = false;
+    };
+  }, [dataRepository, consentService, memoryStore]);
 
   useEffect(() => {
     const unsub = consentService.subscribe((nextSnap) => {
@@ -1002,10 +1327,11 @@ export default function App() {
     return null;
   }, [messages]);
   const completed = missions.filter((m) => m.status === "completata").length;
-  const activeMissionCount =
-    missions.filter(
-      (m) => m.status === "proposta" || m.status === "accettata" || m.status === "completata"
-    ).length || 1;
+  const activeMissionCount = missions.filter(
+    (m) => m.status === "proposta" || m.status === "accettata" || m.status === "completata"
+  ).length;
+  const missionProgressPct =
+    activeMissionCount > 0 ? Math.round((completed / activeMissionCount) * 100) : 0;
   const activeGoals = useMemo(
     () =>
       dedupeAndCap([
@@ -1268,17 +1594,35 @@ export default function App() {
     }
   }
 
-  function syncOperationalStateFromRepository() {
-    const snap = dataRepository.loadSnapshot();
+  function applyOperationalSnapshotToState(snap: OperationalDataSnapshot) {
     const nextPlans = snap.plans.map((p) => detectOverdueTasks(p));
     plansRef.current = nextPlans;
-    setPlans(nextPlans);
-    if (snap.missions.length > 0) {
-      missionsRef.current = snap.missions;
-      setMissions(snap.missions);
-    }
+    missionsRef.current = snap.missions;
     growthGoalsRef.current = snap.growthGoals;
+    setPlans(nextPlans);
+    setMissions(snap.missions);
     setGrowthGoals(snap.growthGoals);
+  }
+
+  function syncOperationalStateFromRepository() {
+    applyOperationalSnapshotToState(dataRepository.loadSnapshot());
+  }
+
+  async function handleDeleteOperationalData() {
+    await executeAppOperationalDeletion({
+      dataRepository,
+      isInFlight: () => deletingOperationalRef.current,
+      setInFlight: (active) => {
+        deletingOperationalRef.current = active;
+      },
+      isMounted: () => isMountedRef.current,
+      onApplySnapshot: (snap) => {
+        applyOperationalSnapshotToState(snap);
+      },
+      onFeedback: (feedback) => {
+        setOperationalDeletionFeedback(feedback);
+      },
+    });
   }
 
   async function sendMessage(value = input) {
@@ -2010,7 +2354,7 @@ export default function App() {
             <div className="section-title"><div><span className="eyebrow">IL TUO EQUILIBRIO</span><h2>Oggi, in sintesi</h2></div><button className="text-btn" onClick={() => setTab("progress")}>Vedi progressi <ChevronRight size={15}/></button></div>
             <div className="grid three">
               <div className="metric-card"><div className="metric-top"><span>STRESS PERCEPITO</span><Activity size={17}/></div><div className="metric-value">{stress}<small>/10</small></div><span className={`metric-status ${stressColor}`}>{stressLabel}</span><div className="mini-track"><i style={{width:`${stress*10}%`}}/></div></div>
-              <div className="metric-card"><div className="metric-top"><span>MISSIONI COMPLETATE</span><Check size={17}/></div><div className="metric-value">{completed}<small>/{activeMissionCount}</small></div><span className="metric-caption">Piccoli passi, senza fretta</span><div className="mini-track"><i style={{width:`${Math.round((completed/activeMissionCount)*100)}%`}}/></div></div>
+              <div className="metric-card"><div className="metric-top"><span>MISSIONI COMPLETATE</span><Check size={17}/></div><div className="metric-value">{completed}<small>/{activeMissionCount}</small></div><span className="metric-caption">Piccoli passi, senza fretta</span><div className="mini-track"><i style={{width:`${missionProgressPct}%`}}/></div></div>
               <div className="metric-card"><div className="metric-top"><span>STATO AURA</span><Sparkles size={17}/></div><div className="metric-value text-value">Presente</div><span className="metric-caption">Pronta quando vuoi</span><div className="status-line"><i/> {consent ? "Gemini AI + Memoria attiva" : "Gemini AI · Memoria disattivata"}</div></div>
             </div>
             <div className="disclaimer"><ShieldCheck size={17}/><span>AURA è uno strumento di supporto al benessere, non formula diagnosi e non sostituisce uno psicologo o un servizio di emergenza.</span></div>
@@ -2166,6 +2510,51 @@ export default function App() {
           resetKeys={[tab]}
           onNavigateOverview={() => setTab("overview")}
         >
+          {bootRecoveryFeedback &&
+            (bootRecoveryFeedback.status === "recovered" ||
+              bootRecoveryFeedback.status === "blocked" ||
+              bootRecoveryFeedback.status === "unavailable" ||
+              bootRecoveryFeedback.status === "corrupted" ||
+              bootRecoveryFeedback.status === "timeout" ||
+              bootRecoveryFeedback.status === "error") && (
+              <div
+                className={
+                  bootRecoveryFeedback.status === "recovered"
+                    ? "memory-notice"
+                    : "memory-warning"
+                }
+                role={bootRecoveryFeedback.status === "recovered" ? "status" : "alert"}
+                data-testid="boot-protection-status"
+                style={{ margin: "0 0 12px" }}
+              >
+                <strong>
+                  Boot Protection Gate ({bootRecoveryFeedback.gateStatus}):
+                </strong>{" "}
+                {bootRecoveryFeedback.message}
+              </div>
+            )}
+          {operationalDeletionFeedback && (
+            <div
+              className={
+                operationalDeletionFeedback.variant === "success"
+                  ? "memory-notice"
+                  : operationalDeletionFeedback.variant === "pending"
+                  ? "safety-box"
+                  : "memory-warning"
+              }
+              role={
+                operationalDeletionFeedback.variant === "success" ||
+                operationalDeletionFeedback.variant === "pending"
+                  ? "status"
+                  : "alert"
+              }
+              data-testid="operational-deletion-status"
+              style={{ margin: "0 0 12px" }}
+            >
+              <strong>{operationalDeletionFeedback.title}:</strong>{" "}
+              {operationalDeletionFeedback.message}
+            </div>
+          )}
           <AuraDataCenter
             repository={dataRepository}
             snapshot={{
@@ -2175,36 +2564,11 @@ export default function App() {
               growthGoals,
             }}
             consent={consent}
-            onRefreshFromRepository={() => {
-              const snap = dataRepository.loadSnapshot();
-              const nextPlans = snap.plans.map((p) => detectOverdueTasks(p));
-              const nextMissions =
-                snap.missions.length > 0 ? snap.missions : createInitialAdaptiveMissions();
-              plansRef.current = nextPlans;
-              missionsRef.current = nextMissions;
-              growthGoalsRef.current = snap.growthGoals;
-              setPlans(nextPlans);
-              setMissions(nextMissions);
-              setGrowthGoals(snap.growthGoals);
-            }}
+            onRefreshFromRepository={syncOperationalStateFromRepository}
             onOpenAiMemorySettings={() => setShowSettings(true)}
             onExportAiMemory={handleExportData}
             onDeleteOperationalData={() => {
-              const deleted = dataRepository.deleteOperationalData(true);
-              try {
-                clearPlansFromStorage();
-              } catch {
-                // Non blocca il reset in memoria
-              }
-              if (deleted) {
-                const nextMissions = createInitialAdaptiveMissions();
-                plansRef.current = [];
-                missionsRef.current = nextMissions;
-                growthGoalsRef.current = [];
-                setPlans([]);
-                setMissions(nextMissions);
-                setGrowthGoals([]);
-              }
+              void handleDeleteOperationalData();
             }}
           />
         </AppErrorBoundary>
