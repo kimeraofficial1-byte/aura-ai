@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { Capacitor } from "@capacitor/core";
 import type {
   PersonalInsightsContext,
@@ -73,10 +74,7 @@ function readConfiguredEnvBaseUrl(explicitRaw?: string): string {
     return explicitRaw.trim();
   }
   try {
-    const metaEnv = (
-      import.meta as unknown as { env?: Record<string, string | undefined> }
-    )?.env;
-    const raw = metaEnv?.VITE_AURA_API_BASE_URL;
+    const raw: unknown = import.meta.env.VITE_AURA_API_BASE_URL;
     return typeof raw === "string" ? raw.trim() : "";
   } catch {
     return "";

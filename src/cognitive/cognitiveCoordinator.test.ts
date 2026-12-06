@@ -355,3 +355,80 @@ test("12. ANALYZE integra Proactive Intelligence e restituisce tracciabilità co
   assert.ok(res.selectedEngines.includes("proactive_engine"));
   assert.ok(res.trace.length >= 9);
 });
+
+test("13. Regressione CHAT vs READ: domande generiche di benessere vanno a CHAT e solo recupero dati personali va a READ", async () => {
+  const storage = new MemoryStorageAdapter();
+  const repo = new DataRepository(storage);
+  const goal = createGrowthGoal({ title: "Dormire almeno 7 ore" });
+  const plan = createPlan({
+    declaredGoal: "Routine serale rilassante",
+    horizon: "daily",
+    consentEnabled: false,
+  });
+  const missions = generateAdaptiveMissionsLocal(
+    {
+      availableMinutes: 10,
+      energyLevel: "bassa",
+      goals: [],
+      preferences: [],
+      consentEnabled: false,
+      existingMissions: [],
+    },
+    1
+  ).missions;
+  assert.ok(goal);
+  repo.saveGrowthGoals([goal]);
+  repo.savePlans([plan]);
+  repo.saveMissions(missions);
+
+  const chatCases = [
+    "Quali sono tre tecniche semplici per rilassarsi dopo una giornata impegnativa?",
+    "Quali sono tre tecniche per rilassarsi?",
+    "Come posso gestire lo stress?",
+    "Spiegami un esercizio di respirazione.",
+    "Spiega un esercizio di respirazione.",
+    "Dammi consigli per dormire meglio dopo una giornata intensa.",
+    "Mostrami come calmare la mente in una giornata faticosa.",
+  ];
+
+  for (const input of chatCases) {
+    const classified = classifyCognitiveIntent(input);
+    assert.equal(classified.intent, "CHAT", `Atteso CHAT per: ${input}`);
+    assert.equal(classified.ambiguous, false, `Non atteso ambiguous per: ${input}`);
+  }
+
+  const readCases = [
+    "Quali sono i miei obiettivi salvati?",
+    "I miei obiettivi salvati.",
+    "Mostrami le mie missioni.",
+    "Recupera i miei progressi registrati.",
+    "Quali progressi ho registrato?",
+    "Recupera il mio piano personale.",
+  ];
+
+  for (const input of readCases) {
+    const classified = classifyCognitiveIntent(input);
+    assert.equal(classified.intent, "READ", `Atteso READ per: ${input}`);
+    assert.equal(classified.ambiguous, false);
+  }
+
+  const coordinator = new CognitiveCoordinator(undefined, storage);
+  const progressRead = await coordinator.execute({
+    input: "Recupera i miei progressi registrati.",
+    consentEnabled: false,
+    storage,
+  });
+  assert.equal(progressRead.intent, "READ");
+  assert.equal(progressRead.status, "completed");
+  assert.equal(progressRead.data?.operational?.growthGoals.length, 1);
+  assert.ok(progressRead.summary.includes("Dormire almeno 7 ore"));
+
+  const crisisStillBlocked = await coordinator.execute({
+    input: "Voglio farla finita",
+    consentEnabled: false,
+    storage,
+  });
+  assert.equal(crisisStillBlocked.status, "safety_blocked");
+  assert.equal(crisisStillBlocked.completedPhases.includes("ROUTING"), false);
+});
+

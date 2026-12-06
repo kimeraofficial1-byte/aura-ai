@@ -47,10 +47,50 @@ jobs:
       - name: Run unit and integration tests
         run: npx tsx --test $(find src server -name '*.test.ts' | sort)
 
+      - name: Validate Android backend HTTPS configuration
+        env:
+          VITE_AURA_API_BASE_URL: ${{ vars.VITE_AURA_API_BASE_URL }}
+        run: |
+          node -e '
+            const raw = (process.env.VITE_AURA_API_BASE_URL || "").trim();
+            if (!raw) {
+              console.error("ERROR: GitHub Actions Variable VITE_AURA_API_BASE_URL is missing or empty. Android builds require a configured HTTPS backend URL.");
+              process.exit(1);
+            }
+            let parsed;
+            try {
+              parsed = new URL(raw);
+            } catch {
+              console.error("ERROR: VITE_AURA_API_BASE_URL is not a valid HTTPS URL.");
+              process.exit(1);
+            }
+            if (parsed.protocol !== "https:") {
+              console.error("ERROR: VITE_AURA_API_BASE_URL must use https:// protocol.");
+              process.exit(1);
+            }
+            if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+              console.error("ERROR: VITE_AURA_API_BASE_URL must not contain credentials, query strings, or fragments.");
+              process.exit(1);
+            }
+            const normalized = parsed.origin + parsed.pathname.replace(/\/+$/, "");
+            console.log("Validated Android HTTPS backend base URL:", normalized);
+          '
+
       - name: Build web bundle (Vite)
         env:
           VITE_AURA_API_BASE_URL: ${{ vars.VITE_AURA_API_BASE_URL }}
         run: npm run build
+
+      - name: Verify backend HTTPS endpoint is embedded in Vite bundle
+        env:
+          VITE_AURA_API_BASE_URL: ${{ vars.VITE_AURA_API_BASE_URL }}
+        run: |
+          EXPECTED_BACKEND_URL=$(node -e 'const u = new URL((process.env.VITE_AURA_API_BASE_URL || "").trim()); console.log(u.origin + u.pathname.replace(/\/+$/, ""));')
+          if ! grep -rnFq "$EXPECTED_BACKEND_URL" dist/assets; then
+            echo "ERROR: Expected HTTPS backend URL ($EXPECTED_BACKEND_URL) was NOT found in dist/assets! Static Vite env injection failed."
+            exit 1
+          fi
+          echo "Verified backend URL is embedded in Vite bundle: $EXPECTED_BACKEND_URL"
 
       - name: Verify no Gemini API secrets in web bundle
         run: |
@@ -62,6 +102,17 @@ jobs:
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
+      - name: Verify backend HTTPS endpoint is synced into Android assets
+        env:
+          VITE_AURA_API_BASE_URL: ${{ vars.VITE_AURA_API_BASE_URL }}
+        run: |
+          EXPECTED_BACKEND_URL=$(node -e 'const u = new URL((process.env.VITE_AURA_API_BASE_URL || "").trim()); console.log(u.origin + u.pathname.replace(/\/+$/, ""));')
+          if ! grep -rnFq "$EXPECTED_BACKEND_URL" android/app/src/main/assets/public/assets; then
+            echo "ERROR: Expected HTTPS backend URL ($EXPECTED_BACKEND_URL) was NOT found in android/app/src/main/assets/public/assets after cap sync android!"
+            exit 1
+          fi
+          echo "Verified backend URL is synced in Android web assets: $EXPECTED_BACKEND_URL"
+
       - name: Build Android Debug APK
         working-directory: android
         run: |
@@ -69,11 +120,18 @@ jobs:
           ./gradlew assembleDebug --no-daemon
 
       - name: Verify Debug APK output and contents
+        env:
+          VITE_AURA_API_BASE_URL: ${{ vars.VITE_AURA_API_BASE_URL }}
         run: |
           APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK_PATH"
           ls -lh "$APK_PATH"
           unzip -l "$APK_PATH" | head -n 50
+          EXPECTED_BACKEND_URL=$(node -e 'const u = new URL((process.env.VITE_AURA_API_BASE_URL || "").trim()); console.log(u.origin + u.pathname.replace(/\/+$/, ""));')
+          if ! unzip -p "$APK_PATH" 'assets/public/assets/*.js' | grep -Fq "$EXPECTED_BACKEND_URL"; then
+            echo "ERROR: Expected HTTPS backend URL ($EXPECTED_BACKEND_URL) was NOT found inside packaged APK ($APK_PATH)!"
+            exit 1
+          fi
           if grep -rnaE 'AIza[0-9A-Za-z_-]{20,}' android/app/src/main/assets/; then
             echo "ERROR: Potential secret detected in Android assets/"
             exit 1

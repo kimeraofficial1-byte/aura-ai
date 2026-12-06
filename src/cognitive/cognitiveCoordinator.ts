@@ -35,12 +35,27 @@ const DELETE_REGEX = /\b(elimina|cancella|rimuovi|svuota|distruggi)\b/i;
 const UPDATE_REGEX = /\b(modifica|aggiorna|cambia|rinomina|sposta|correggi)\b/i;
 const PLAN_REGEX = /\b(pianifica|crea un piano|nuovo piano|organizza un piano|programma settimanale)\b/i;
 const CREATE_REGEX = /\b(crea|genera|aggiungi|nuova missione|nuovo obiettivo|nuovo piano)\b/i;
-const READ_REGEX =
-  /\b(mostra|mostrami|apri|elenca|visualizza|recupera|vedi|leggi|quali sono|controlla|verifica)\b/i;
+const READ_ACTION_REGEX =
+  /\b(mostra|mostrami|apri|consulta|elenca|lista|visualizza|recupera|vedi|vedere|leggi|controlla|verifica|fammi vedere|dammi|dimmi)\b/i;
+const READ_INTERROGATIVE_REGEX = /\b(quali sono|quali|che)\b/i;
+const PERSONAL_STORED_CUE_REGEX =
+  /\b(il mio|la mia|i miei|le mie|salvat[oaie]|registrat[oaie]|esistent[ei]|attual[ei]|in corso|ho registrato|ho salvato|ho creato|personal[ei]|di crescita)\b/i;
+const DIRECT_POSSESSIVE_DOMAIN_REGEX =
+  /^\s*(?:e\s+)?(?:i miei|le mie|il mio|la mia)\s+(?:pian[oi]|mission[ei]|obiettiv[oi]|memori[ae]|progress[oi]|ricord[oi])\b/i;
 const ANALYZE_REGEX =
-  /\b(analizza|valuta|riassumi|confronta|spiega|proattivit[aà]|suggerimenti|priorit[aà])\b/i;
+  /\b(analizza|valuta|riassumi|confronta|proattivit[aà]|suggerimenti (?:operativi|proattivi))\b/i;
 const TARGET_DOMAIN_REGEX =
-  /\b(pian[oi]|mission[ei]|obiettiv[oi]|memori[ae]|progress[oi]|attivit[aà]|stato|giornata)\b/i;
+  /\b(pian[oi]|mission[ei]|obiettiv[oi]|memori[ae]|progress[oi]|ricord[oi])\b/i;
+
+function isExplicitPersonalReadRequest(clean: string): boolean {
+  if (!TARGET_DOMAIN_REGEX.test(clean)) return false;
+  if (!PERSONAL_STORED_CUE_REGEX.test(clean)) return false;
+  return (
+    READ_ACTION_REGEX.test(clean) ||
+    READ_INTERROGATIVE_REGEX.test(clean) ||
+    DIRECT_POSSESSIVE_DOMAIN_REGEX.test(clean)
+  );
+}
 
 function createExecutionId(): string {
   return `cog-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -151,11 +166,11 @@ export function classifyCognitiveIntent(input: string): CognitiveIntentClassific
     };
   }
 
-  if (READ_REGEX.test(clean) && hasTarget) {
+  if (isExplicitPersonalReadRequest(clean)) {
     return {
       intent: "READ",
       ambiguous: false,
-      reason: "Richiesta di consultazione dati esistenti.",
+      reason: "Richiesta esplicita di consultazione dati personali o operativi registrati.",
     };
   }
 

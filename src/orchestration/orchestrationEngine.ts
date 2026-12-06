@@ -14,6 +14,16 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+const ORCH_READ_TARGET_REGEX =
+  /\b(pian[oi]|mission[ei]|obiettiv[oi]|memori[ae]|progress[oi]|ricord[oi])\b/i;
+const ORCH_READ_ACTION_REGEX =
+  /\b(mostra|mostrami|apri|consulta|recupera|vedi|vedere|elenca|lista|leggi|visualizza|fammi vedere|dammi|dimmi|controlla|verifica)\b/i;
+const ORCH_READ_INTERROGATIVE_REGEX = /\b(quali sono|quali|che)\b/i;
+const ORCH_PERSONAL_STORED_CUE_REGEX =
+  /\b(il mio|la mia|i miei|le mie|salvat[oaie]|registrat[oaie]|esistent[ei]|attual[ei]|in corso|ho registrato|ho salvato|ho creato|personal[ei]|di crescita)\b/i;
+const ORCH_DIRECT_POSSESSIVE_DOMAIN_REGEX =
+  /^\s*(?:e\s+)?(?:i miei|le mie|il mio|la mia)\s+(?:pian[oi]|mission[ei]|obiettiv[oi]|memori[ae]|progress[oi]|ricord[oi])\b/i;
+
 /**
  * Classificazione obbligatoria dell'intento prima della selezione degli strumenti (V1.1).
  * Ordine di precedenza: DELETE -> UPDATE -> READ -> CREATE -> ANALYZE.
@@ -34,9 +44,11 @@ export function classifyOrchestrationIntent(request: string): OrchestrationInten
   }
 
   if (
-    /\b(mostra|mostrami|apri|consulta|recupera|vedi|vedere|elenca|lista|quali sono|leggi|visualizza|verifica i miei|controlla i miei|fammi vedere|dammi i miei|dimmi i miei)\b/.test(
-      lower
-    )
+    ORCH_READ_TARGET_REGEX.test(lower) &&
+    ORCH_PERSONAL_STORED_CUE_REGEX.test(lower) &&
+    (ORCH_READ_ACTION_REGEX.test(lower) ||
+      ORCH_READ_INTERROGATIVE_REGEX.test(lower) ||
+      ORCH_DIRECT_POSSESSIVE_DOMAIN_REGEX.test(lower))
   ) {
     return "READ";
   }

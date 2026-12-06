@@ -60,20 +60,32 @@ test("C3-C2b-M.1: Risoluzione URL backend HTTPS vs Web same-origin vs Android no
     assert.equal(rejected.baseUrl, null);
   }
 
-  // Accetta HTTPS valido normalizzando lo slash finale
+  // Verifica comportamento sicuro quando import.meta.env non è disponibile (es. test Node) senza rawBaseUrl
+  const nativeWithoutEnv = resolveAuraBackendBaseUrl({ isNativePlatform: true });
+  assert.equal(nativeWithoutEnv.status, "missing_backend_url");
+  assert.equal(nativeWithoutEnv.baseUrl, null);
+
+  // Accetta HTTPS valido normalizzando spazi superflui e slash finale
   const configured = resolveAuraBackendBaseUrl({
     isNativePlatform: true,
-    rawBaseUrl: "https://aura-backend.example.com///",
+    rawBaseUrl: "  https://aura-ai-hp4i.onrender.com///  ",
   });
   assert.equal(configured.status, "configured_https");
-  assert.equal(configured.baseUrl, "https://aura-backend.example.com");
+  assert.equal(configured.baseUrl, "https://aura-ai-hp4i.onrender.com");
   assert.equal(
     buildAuraEndpointUrl("/api/health", {
       isNativePlatform: true,
-      rawBaseUrl: "https://aura-backend.example.com/",
+      rawBaseUrl: "https://aura-ai-hp4i.onrender.com/",
     }),
-    "https://aura-backend.example.com/api/health"
+    "https://aura-ai-hp4i.onrender.com/api/health"
   );
+
+  // Guard di regressione: auraClient.ts deve usare accesso diretto import.meta.env.VITE_AURA_API_BASE_URL per sostituzione statica Vite
+  const auraClientSource = fs.readFileSync(
+    path.join(process.cwd(), "src/services/auraClient.ts"),
+    "utf8"
+  );
+  assert.match(auraClientSource, /\bimport\.meta\.env\.VITE_AURA_API_BASE_URL\b/);
 });
 
 test("C3-C2b-M.2: checkAuraBackendHealth e sendAuraChatMessage gestiscono assenza configurazione, rete e risposta reale", async () => {
@@ -232,6 +244,8 @@ test("C3-C2b-M.4: Configurazione Capacitor, AndroidManifest, NetworkSecurityConf
   );
   assert.match(workflow, /name:\s*aura-ai-debug-apk/);
   assert.match(workflow, /assembleDebug/);
+  assert.match(workflow, /dist\/assets/);
+  assert.match(workflow, /android\/app\/src\/main\/assets\/public\/assets/);
   assert.doesNotMatch(workflow, /secrets\.GEMINI_API_KEY/);
   assert.doesNotMatch(workflow, /keystore|release/i);
 });

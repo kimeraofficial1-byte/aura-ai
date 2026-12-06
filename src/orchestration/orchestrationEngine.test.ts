@@ -732,3 +732,36 @@ test("20. Fase 2 CREATE, UPDATE e DELETE su DataRepository con Memoria AI OFF e 
   assert.equal(readAfterDelete.status, "completed");
   assert.equal(repo.getPlans().length, 0);
 });
+
+test("21. Regressione classifyOrchestrationIntent: READ solo su dati personali espliciti, non su 'quali sono' generico", async () => {
+  assert.notEqual(
+    classifyOrchestrationIntent(
+      "Quali sono tre tecniche semplici per rilassarsi dopo una giornata impegnativa?"
+    ),
+    "READ"
+  );
+  assert.equal(classifyOrchestrationIntent("Quali sono i miei obiettivi salvati?"), "READ");
+  assert.equal(classifyOrchestrationIntent("I miei obiettivi salvati."), "READ");
+  assert.equal(classifyOrchestrationIntent("Mostrami le mie missioni."), "READ");
+  assert.equal(classifyOrchestrationIntent("Recupera i miei progressi registrati."), "READ");
+  assert.equal(classifyOrchestrationIntent("Quali progressi ho registrato?"), "READ");
+  assert.equal(classifyOrchestrationIntent("Recupera il mio piano personale."), "READ");
+
+  const storage = createMockStorage();
+  const repo = new DataRepository(storage);
+  const goal = createGrowthGoal({ title: "Camminata serale" });
+  assert.ok(goal);
+  repo.saveGrowthGoals([goal]);
+
+  const progressRun = await runOrchestration({
+    request: "Quali progressi ho registrato?",
+    consentEnabled: false,
+    storage,
+  });
+  assert.equal(progressRun.intent, "READ");
+  assert.equal(progressRun.status, "completed");
+  assert.equal(progressRun.steps[0].toolId, "growth_engine");
+  assert.equal(progressRun.steps[0].operation, "READ");
+  assert.ok(progressRun.finalSummary.includes("Camminata serale"));
+});
+

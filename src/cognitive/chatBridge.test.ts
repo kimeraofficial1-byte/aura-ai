@@ -222,3 +222,59 @@ test("F4.11 & F4.12. Richiesta ambigua chiede chiarimento; errori e timeout gest
   assert.equal(timedOut.result.status, "timeout");
   assert.ok(timedOut.reply?.includes("troppo tempo"));
 });
+
+test("F4.13. Regressione routing CHAT vs READ: domande di benessere vanno a stream_gemini senza output diagnostico", async () => {
+  const storage = new MemoryStorageAdapter();
+  const repo = new DataRepository(storage);
+  const goal = createGrowthGoal({ title: "Respirazione quotidiana" });
+  assert.ok(goal);
+  repo.saveGrowthGoals([goal]);
+
+  const coordinator = new CognitiveCoordinator(undefined, storage);
+
+  const wellnessQuestions = [
+    "Quali sono tre tecniche semplici per rilassarsi dopo una giornata impegnativa?",
+    "Quali sono tre tecniche per rilassarsi?",
+    "Come posso gestire lo stress?",
+    "Spiegami un esercizio di respirazione.",
+  ];
+
+  for (const input of wellnessQuestions) {
+    const outcome = await routeChatMessageWithCoordinator(coordinator, {
+      input,
+      consentEnabled: false,
+      storage,
+    });
+    assert.equal(outcome.mode, "stream_gemini", `Atteso stream_gemini per: ${input}`);
+    assert.equal(outcome.result.intent, "CHAT", `Atteso CHAT per: ${input}`);
+    assert.equal(outcome.reply, undefined);
+  }
+
+  const savedGoalsOutcome = await routeChatMessageWithCoordinator(coordinator, {
+    input: "Quali sono i miei obiettivi salvati?",
+    consentEnabled: false,
+    storage,
+  });
+  assert.equal(savedGoalsOutcome.mode, "direct");
+  assert.equal(savedGoalsOutcome.result.intent, "READ");
+  assert.ok(savedGoalsOutcome.reply?.includes("Respirazione quotidiana"));
+
+  const recordedProgressOutcome = await routeChatMessageWithCoordinator(coordinator, {
+    input: "Recupera i miei progressi registrati.",
+    consentEnabled: false,
+    storage,
+  });
+  assert.equal(recordedProgressOutcome.mode, "direct");
+  assert.equal(recordedProgressOutcome.result.intent, "READ");
+  assert.ok(recordedProgressOutcome.reply?.includes("Respirazione quotidiana"));
+
+  const crisisOutcome = await routeChatMessageWithCoordinator(coordinator, {
+    input: "Non voglio più vivere",
+    consentEnabled: false,
+    storage,
+  });
+  assert.equal(crisisOutcome.mode, "direct");
+  assert.equal(crisisOutcome.crisisDetected, true);
+  assert.ok(crisisOutcome.reply?.includes("112"));
+});
+
