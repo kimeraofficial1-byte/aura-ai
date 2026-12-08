@@ -23,6 +23,10 @@ import {
   type ChatCognitiveRouteOutcome,
   type PendingCognitiveAction,
 } from "./cognitive/chatBridge";
+import {
+  formatCancelledCognitiveActionReply,
+  formatConversationalCognitiveResponse,
+} from "./conversation/conversationalResponseLayer";
 import { CognitiveCoordinator } from "./cognitive/cognitiveCoordinator";
 import {
   ConsentLifecycleService,
@@ -703,7 +707,17 @@ export async function executeGuardedCoordinatorTurn(params: {
     };
   }
 
-  const replyText = routed.reply ?? routed.result.summary;
+  const previousAssistantMessages = params.nextMessagesWithUser
+    .filter((m) => m.role === "assistant")
+    .map((m) => m.text);
+  const replyText =
+    formatConversationalCognitiveResponse({
+      outcome: routed,
+      userInput: params.cleanInput,
+      previousAssistantMessages,
+    }) ??
+    routed.reply ??
+    routed.result.summary;
   const assistantMsg: Message = { role: "assistant", text: replyText, time: now() };
   const finalMessages = [...params.nextMessagesWithUser, assistantMsg];
 
@@ -1795,7 +1809,10 @@ export default function App() {
         setPendingCognitiveAction(null);
       }
 
-      const replyText = routed.reply ?? routed.result.summary;
+      const replyText =
+        finalMessages[finalMessages.length - 1]?.text ??
+        routed.reply ??
+        routed.result.summary;
       setMessages(finalMessages);
       syncOperationalStateFromRepository();
       speakText(replyText, false);
@@ -1827,7 +1844,17 @@ export default function App() {
         return;
       }
       syncOperationalStateFromRepository();
-      const replyText = outcome.routed.reply ?? outcome.routed.result.summary;
+      const previousAssistantMessages = messages
+        .filter((m) => m.role === "assistant")
+        .map((m) => m.text);
+      const replyText =
+        formatConversationalCognitiveResponse({
+          outcome: outcome.routed,
+          userInput: action.originalInput,
+          previousAssistantMessages,
+        }) ??
+        outcome.routed.reply ??
+        outcome.routed.result.summary;
       setMessages((prev) => [
         ...prev,
         { role: "assistant", text: replyText, time: now() },
@@ -1842,7 +1869,7 @@ export default function App() {
     if (!pendingCognitiveAction) return;
     const cancelledIntent = pendingCognitiveAction.intent;
     setPendingCognitiveAction(null);
-    const replyText = `Operazione ${cancelledIntent} annullata. Nessun dato è stato modificato.`;
+    const replyText = formatCancelledCognitiveActionReply(cancelledIntent);
     setMessages((prev) => [
       ...prev,
       { role: "assistant", text: replyText, time: now() },
