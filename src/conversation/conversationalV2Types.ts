@@ -32,11 +32,19 @@ export type ConversationalV2Intent =
 export type ConversationalEntityDomain = "goal" | "plan" | "progress";
 
 export type ConversationalContextualRef =
+  | "recent"
   | "single_or_latest"
   | "first"
   | "last"
   | "active"
   | "paused";
+
+export interface ConversationalRecentContext {
+  domain: "goal" | "plan";
+  entityId: string;
+  intent: ConversationalV2Intent;
+  recordedAt: string;
+}
 
 export interface ConversationalExtractedSlots {
   title?: string;

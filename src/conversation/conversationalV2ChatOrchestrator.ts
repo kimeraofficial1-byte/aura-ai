@@ -24,6 +24,7 @@ import {
   type ConversationalV2Response,
 } from "./conversationalV2ResponseBuilder";
 import type {
+  ConversationalRecentContext,
   ConversationalV2Intent,
   EntityResolutionOutcome,
   PendingClarificationState,
@@ -141,6 +142,7 @@ export interface ConversationalV2OrchestratorSnapshot {
   pendingClarification: PendingClarificationState | null;
   pendingProposals: ReadonlyArray<ConversationalV2PendingProposalEntry>;
   consumedProposalIdsCount: number;
+  recentVerifiedEntity: ConversationalRecentContext | null;
 }
 
 function readConsentFlags(
@@ -203,6 +205,7 @@ export class ConversationalV2ChatOrchestrator {
   private pendingProposals: ConversationalV2PendingProposalEntry[] = [];
   private readonly consumedOrInvalidatedProposalIds = new Set<string>();
   private readonly inFlightProposalIds = new Set<string>();
+  private recentVerifiedEntity: ConversationalRecentContext | null = null;
 
   constructor(executionEngine?: ConversationalExecutionEngine) {
     this.executionEngine = executionEngine ?? new ConversationalExecutionEngine();
@@ -215,6 +218,9 @@ export class ConversationalV2ChatOrchestrator {
         : null,
       pendingProposals: this.pendingProposals.map((entry) => ({ ...entry })),
       consumedProposalIdsCount: this.consumedOrInvalidatedProposalIds.size,
+      recentVerifiedEntity: this.recentVerifiedEntity
+        ? { ...this.recentVerifiedEntity }
+        : null,
     };
   }
 
@@ -222,6 +228,7 @@ export class ConversationalV2ChatOrchestrator {
     this.pendingClarification = null;
     this.pendingProposals = [];
     this.inFlightProposalIds.clear();
+    this.recentVerifiedEntity = null;
   }
 
   private invalidatePendingProposalsOnSafety(): void {
@@ -230,6 +237,33 @@ export class ConversationalV2ChatOrchestrator {
     }
     this.pendingProposals = [];
     this.pendingClarification = null;
+    this.recentVerifiedEntity = null;
+  }
+
+  private pruneStaleRecentEntity(repository: OperationalRepositoryPort): void {
+    if (!this.recentVerifiedEntity) return;
+    try {
+      const storage = repository.getStorageStatus();
+      const gate = repository.getBootProtectionGateReport();
+      if (
+        !storage.available ||
+        gate.status === "protection_unknown" ||
+        gate.status === "protection_unavailable" ||
+        gate.status === "protection_corrupted"
+      ) {
+        return;
+      }
+      const snapshot = repository.loadSnapshot();
+      const stillPresent =
+        this.recentVerifiedEntity.domain === "goal"
+          ? snapshot.growthGoals.some((g) => g.id === this.recentVerifiedEntity!.entityId)
+          : snapshot.plans.some((p) => p.id === this.recentVerifiedEntity!.entityId);
+      if (!stillPresent) {
+        this.recentVerifiedEntity = null;
+      }
+    } catch {
+      this.recentVerifiedEntity = null;
+    }
   }
 
   async handleChatMessage(
@@ -330,7 +364,15 @@ export class ConversationalV2ChatOrchestrator {
     }
 
     // 4. Riconoscimento deterministico dell'intento V2.1 (solo dopo Safety Gate positivo)
-    const parsed = parseConversationalIntentV2(cleanInput, this.pendingClarification);
+    if (params.bootRecoveryCompleted) {
+      this.pruneStaleRecentEntity(params.repository);
+    }
+    const activeRecentContext = this.recentVerifiedEntity;
+    const parsed = parseConversationalIntentV2(
+      cleanInput,
+      this.pendingClarification,
+      activeRecentContext
+    );
     if (!parsed.matched) {
       if (parsed.clearClarification) {
         this.pendingClarification = null;
@@ -410,11 +452,21 @@ export class ConversationalV2ChatOrchestrator {
 
     // 6. Risoluzione entità sui dati reali locali
     const snapshot = params.repository.loadSnapshot();
+    if (this.recentVerifiedEntity) {
+      const stillExists =
+        this.recentVerifiedEntity.domain === "goal"
+          ? snapshot.growthGoals.some((g) => g.id === this.recentVerifiedEntity!.entityId)
+          : snapshot.plans.some((p) => p.id === this.recentVerifiedEntity!.entityId);
+      if (!stillExists) {
+        this.recentVerifiedEntity = null;
+      }
+    }
     const resolution = resolveConversationalEntities({
       parsed,
       goals: snapshot.growthGoals,
       plans: snapshot.plans,
       pendingClarification: this.pendingClarification,
+      recentContext: this.recentVerifiedEntity,
       nowIso,
     });
 
@@ -755,6 +807,45 @@ export class ConversationalV2ChatOrchestrator {
         this.pendingProposals = this.pendingProposals.filter(
           (p) => p.proposal.proposalId !== entry.proposal.proposalId
         );
+      }
+
+      // Aggiornamento contesto recente di sola sessione (solo RAM) dopo scrittura verificata
+      if (
+        executionResult.ok === true &&
+        executionResult.status === "success" &&
+        executionResult.verifiedPostWrite === true &&
+        executionResult.entity
+      ) {
+        const ent = executionResult.entity;
+        if (ent.kind === "goal" || ent.kind === "goal_step") {
+          this.recentVerifiedEntity = {
+            domain: "goal",
+            entityId: ent.goal.id,
+            intent: executionResult.intent,
+            recordedAt: nowIso,
+          };
+        } else if (ent.kind === "plan" || ent.kind === "plan_task") {
+          this.recentVerifiedEntity = {
+            domain: "plan",
+            entityId: ent.plan.id,
+            intent: executionResult.intent,
+            recordedAt: nowIso,
+          };
+        } else if (ent.kind === "deleted_goal") {
+          if (
+            this.recentVerifiedEntity?.domain === "goal" &&
+            this.recentVerifiedEntity.entityId === ent.deletedGoalId
+          ) {
+            this.recentVerifiedEntity = null;
+          }
+        } else if (ent.kind === "deleted_plan") {
+          if (
+            this.recentVerifiedEntity?.domain === "plan" &&
+            this.recentVerifiedEntity.entityId === ent.deletedPlanId
+          ) {
+            this.recentVerifiedEntity = null;
+          }
+        }
       }
 
       // 9. Risposta naturale tramite builder V2.3

@@ -8,6 +8,7 @@ import type {
   ConversationalParseMatch,
   ConversationalParseResult,
   ConversationalParseUnmatched,
+  ConversationalRecentContext,
   ConversationalV2Intent,
   PendingClarificationState,
 } from "./conversationalV2Types";
@@ -53,9 +54,16 @@ function isInformationalOrNegatedMutationQuery(clean: string): boolean {
 
 const READ_ACTION_REGEX =
   /\b(mostra|mostrami|apri|consulta|elenca|elencami|lista|visualizza|recupera|vedi|vedere|leggi|controlla|verifica|fammi vedere|dammi|dimmi|riepiloga|riassumi|a che punto|come va|come sta(?:nno)? andando|come procede|com'?è andata)\b/i;
-const READ_INTERROGATIVE_REGEX = /\b(quali sono|quali|che)\b/i;
+const READ_INTERROGATIVE_REGEX =
+  /(?:\b(?:quali\s+sono|quali|quale|che)\b|\bqual\s+(?:è|e['’]|e)(?![a-zA-ZÀ-ÿ]))/i;
 const PERSONAL_STORED_CUE_REGEX =
-  /\b(il mio|la mia|i miei|le mie|salvat[oaie]|registrat[oaie]|esistent[ei]|attual[ei]|in corso|in pausa|completat[oaie]|ho registrato|ho salvato|ho creato|personal[ei]|di crescita|settimanale|della settimana|ultimi \d+ giorni|cronologia|timeline|archivio)\b/i;
+  /\b(il mio|la mia|i miei|le mie|salvat[oaie]|registrat[oaie]|confermat[oaie]|esistent[ei]|attual[ei]|in corso|in pausa|completat[oaie]|ho registrato|ho salvato|ho creato|ho confermato|ho modificato|appena\s+(?:salvat|creat|confermat|modificat|aggiornat)[oaie]|ultim[oa]|pi[uù]\s+recent[ei]|personal[ei]|di crescita|settimanale|della settimana|ultimi \d+ giorni|cronologia|timeline|archivio)\b/i;
+const RECENT_CONTEXT_CUE_REGEX =
+  /\b(?:appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie]|completat[oaie])|che\s+(?:ho|abbiamo)\s+appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|pi[uù]\s+recent[ei])\b/i;
+const ANAPHORIC_RECENT_READ_REGEX =
+  /^(?:(?:qual\s+[eè']|quale|mostrami|mostra|apri|leggi|vedi|recupera|dimmi|fammi\s+vedere|dammi)\s+)?(?:quell[oa]|l['’]ultim[oa]|il\s+pi[uù]\s+recente|la\s+pi[uù]\s+recente)\s+(?:che\s+(?:ho|abbiamo)\s+(?:appena\s+)?(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie])|appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]))\s*[.?!]?$/i;
+const CONTEXTUAL_RELATIVE_HINT_NOISE_REGEX =
+  /^(?:che\s+(?:ho|abbiamo)\s+(?:appena\s+)?(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|(?:il\s+|la\s+)?pi[uù]\s+recent[ei]|(?:che\s+[eè]\s+)?stato\s+(?:appena\s+)?(?:salvat[oa]|creat[oa]|confermat[oa]|modificat[oa]))(?:\s+.*)?$/i;
 const DIRECT_POSSESSIVE_DOMAIN_REGEX =
   /^\s*(?:e\s+)?(?:i miei|le mie|il mio|la mia)\s+(?:pian[oi]\b|obiettiv[oi]\b|progress[oi]\b|passaggi\b|attivit(?:à|a)(?![a-zA-ZÀ-ÿ]))/i;
 
@@ -145,6 +153,7 @@ function extractSelectionIndex(text: string): number | undefined {
 }
 
 function extractContextualRef(text: string): ConversationalContextualRef | undefined {
+  if (RECENT_CONTEXT_CUE_REGEX.test(text)) return "recent";
   if (/\b(unic[oa])\b/i.test(text)) return "single_or_latest";
   if (/\b(ultim[oa])\b/i.test(text)) return "last";
   if (/\b(prim[oa])\b/i.test(text)) return "first";
@@ -209,14 +218,17 @@ function isPurelyGenericTitleNoise(candidate: string, kind: "goal" | "plan" | "s
     "mie",
   ]);
   if (commonNoise.has(normalized)) return true;
+  if (CONTEXTUAL_RELATIVE_HINT_NOISE_REGEX.test(cleanExtractedPhrase(candidate))) {
+    return true;
+  }
 
   if (kind === "goal") {
-    return /^(?:un |l'|il |i |gli |mio |miei |nuov[oi] )*(?:obiettivo|obiettivi)(?: personale| personali| di crescita| salvat[oi]| attiv[oi]| esistenti| attuali| in corso| in pausa| completat[oi])?$/.test(
+    return /^(?:un |l'|il |i |gli |mio |miei |nuov[oi] )*(?:obiettivo|obiettivi)(?: personale| personali| di crescita| salvat[oi]| confermat[oaie]| attiv[oi]| esistenti| attuali| in corso| in pausa| completat[oi])?$/.test(
       normalized
     );
   }
   if (kind === "plan") {
-    return /^(?:un |il |i |mio |miei |nuov[oi] )*(?:piano|piani)(?: personale| personali| settimanal[ei]| giornalier[oi]| mensil[ei]| salvat[oi]| attiv[oi]| esistenti| attuali| in corso| in pausa| completat[oi])?$/.test(
+    return /^(?:un |il |i |mio |miei |nuov[oi] )*(?:piano|piani)(?: personale| personali| settimanal[ei]| giornalier[oi]| mensil[ei]| salvat[oi]| confermat[oaie]| attiv[oi]| esistenti| attuali| in corso| in pausa| completat[oi])?$/.test(
       normalized
     );
   }
@@ -261,6 +273,15 @@ function extractDomainHint(
   const match = raw.match(afterNounRegex);
   if (!match) return undefined;
 
+  const hasExplicitNamingCue =
+    domain === "goal"
+      ? /\bobiettiv[oi](?:\s+personale|\s+di\s+crescita)?(?:\s+(?:chiamat[oa]|intitolat[oa]|dal\s+titolo)\s+|\s*[:\-–]\s*)/i.test(
+          raw
+        )
+      : /\bpian[oi](?:\s+(?:personale|settimanale|giornaliero|mensile))?(?:\s+(?:chiamat[oa]|intitolat[oa]|dal\s+titolo)\s+|\s*[:\-–]\s*)/i.test(
+          raw
+        );
+
   let candidate = match[1]
     .replace(
       /(?:^|\s+)(?:come\s+(?:completat[oa]|attivo|in\s+pausa|in\s+corso)|in\s+pausa|con\s+(?:\d+\s+min\w*|descrizione|limite)|a\s+\d+\s+min\w*|\bin\b\s+.*)$/i,
@@ -269,6 +290,9 @@ function extractDomainHint(
     .trim();
 
   candidate = stripLeadingArticleAndPreposition(candidate);
+  if (!hasExplicitNamingCue && RECENT_CONTEXT_CUE_REGEX.test(candidate)) {
+    return undefined;
+  }
   if (!candidate || isPurelyGenericTitleNoise(candidate, domain)) {
     return undefined;
   }
@@ -422,7 +446,8 @@ function extractPlanCreationSlots(raw: string): ConversationalExtractedSlots {
 function parseFreshConversationalInput(
   rawInput: string,
   fromClarification = false,
-  clearClarification = false
+  clearClarification = false,
+  recentContext?: ConversationalRecentContext | null
 ): ConversationalParseResult {
   const clean = rawInput.trim();
   if (!clean || clean.length < 3) {
@@ -444,8 +469,30 @@ function parseFreshConversationalInput(
   const hasTask = TASK_NOUN_REGEX.test(clean);
   const hasProgress = PROGRESS_NOUN_REGEX.test(clean);
 
-  // Isolamento rigoroso CHAT: nessun riferimento al dominio operativo -> mai interpretato come comando V2
+  // Riferimenti anaforici senza sostantivo esplicito ("Qual è quello che ho appena salvato?", "Quello che abbiamo appena creato")
+  // riconosciuti esclusivamente quando esiste un recentContext valido nella sessione.
   if (!hasGoal && !hasPlan && !hasStep && !hasTask && !hasProgress) {
+    if (
+      recentContext &&
+      !INFORMATIONAL_QUESTION_CUE_REGEX.test(clean) &&
+      !NEGATIVE_MODAL_MUTATION_REGEX.test(clean) &&
+      ANAPHORIC_RECENT_READ_REGEX.test(clean)
+    ) {
+      return buildMatch({
+        intent: recentContext.domain === "plan" ? "READ_PLANS" : "READ_GOALS",
+        domain: recentContext.domain,
+        category: "read",
+        slots: {
+          contextualRef: "recent",
+        },
+        rawInput,
+        effectiveInput: clean,
+        fromClarification,
+        clearClarification,
+        reason: "Richiesta anaforica riferita all'ultima entità salvata o confermata nella sessione.",
+      });
+    }
+
     return buildUnmatched(
       rawInput,
       "Nessun riferimento esplicito a obiettivi, piani, passaggi, attività o progressi: mantenuto su CHAT.",
@@ -970,7 +1017,12 @@ function parseFreshConversationalInput(
       clean
     );
 
-  if (isReadCandidate && hasReadScopeCue) {
+  if (
+    isReadCandidate &&
+    hasReadScopeCue &&
+    !INFORMATIONAL_QUESTION_CUE_REGEX.test(clean) &&
+    !NEGATIVE_MODAL_MUTATION_REGEX.test(clean)
+  ) {
     // 6a. Riflessione settimanale
     if (
       /\b(riflessione|bilancio|resoconto|riepilogo|andamento|com'?è andata)\b/i.test(clean) &&
@@ -1024,15 +1076,18 @@ function parseFreshConversationalInput(
 
     // 6d. Lettura piani
     if (hasPlan) {
+      const contextualRef = extractContextualRef(clean);
       const explicitSinglePlan =
         /\bpiano\b/i.test(clean) || extractQuotedSegments(clean).length > 0;
+      const targetPlanHint = explicitSinglePlan ? extractDomainHint(clean, "plan") : undefined;
       return buildMatch({
         intent: "READ_PLANS",
         domain: "plan",
         category: "read",
         slots: {
-          targetPlanHint: explicitSinglePlan ? extractDomainHint(clean, "plan") : undefined,
+          targetPlanHint,
           selectionIndex: extractSelectionIndex(clean),
+          ...(contextualRef ? { contextualRef } : {}),
         },
         rawInput,
         effectiveInput: clean,
@@ -1044,15 +1099,18 @@ function parseFreshConversationalInput(
 
     // 6e. Lettura obiettivi
     if (hasGoal) {
+      const contextualRef = extractContextualRef(clean);
       const explicitSingleGoal =
         /\bobiettivo\b/i.test(clean) || extractQuotedSegments(clean).length > 0;
+      const targetGoalHint = explicitSingleGoal ? extractDomainHint(clean, "goal") : undefined;
       return buildMatch({
         intent: "READ_GOALS",
         domain: "goal",
         category: "read",
         slots: {
-          targetGoalHint: explicitSingleGoal ? extractDomainHint(clean, "goal") : undefined,
+          targetGoalHint,
           selectionIndex: extractSelectionIndex(clean),
+          ...(contextualRef ? { contextualRef } : {}),
         },
         rawInput,
         effectiveInput: clean,
@@ -1076,7 +1134,8 @@ function parseFreshConversationalInput(
  */
 export function parseConversationalIntentV2(
   input: string,
-  pendingClarification?: PendingClarificationState | null
+  pendingClarification?: PendingClarificationState | null,
+  recentContext?: ConversationalRecentContext | null
 ): ConversationalParseResult {
   const clean = input.trim();
   if (!clean || clean.length < 1) {
@@ -1095,7 +1154,7 @@ export function parseConversationalIntentV2(
   }
 
   if (!pendingClarification) {
-    return parseFreshConversationalInput(input, false, false);
+    return parseFreshConversationalInput(input, false, false, recentContext);
   }
 
   // ==================== GESTIONE CHIARIMENTO MULTI-TURNO ====================
@@ -1108,7 +1167,7 @@ export function parseConversationalIntentV2(
 
   // Se l'utente formula un nuovo comando operativo completo (es. "Mostrami i miei piani"),
   // invalida il vecchio chiarimento e processa il nuovo comando.
-  const freshAttempt = parseFreshConversationalInput(input, false, true);
+  const freshAttempt = parseFreshConversationalInput(input, false, true, recentContext);
   if (freshAttempt.matched) {
     return freshAttempt;
   }

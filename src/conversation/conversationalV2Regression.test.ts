@@ -516,3 +516,495 @@ test("V2.1 Regression - Forme all'infinito (Voglio/Vorrei creare), isolamento do
   assert.equal(repository.getGrowthGoals()[0].title, "camminare 20 minuti ogni giorno");
 });
 
+test("V2.5 A - Creazione e recupero contestuale obiettivi e piani + isolamento anafore senza recentContext", async () => {
+  const storage = new MemoryStorageAdapter();
+  const memoryStore = new AuraMemoryStore(storage);
+  const consentService = new ConsentLifecycleService({ storage, memoryStore });
+  const repository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  const orchestrator = new ConversationalV2ChatOrchestrator();
+
+  // Senza recentContext, le frasi puramente anaforiche senza sostantivo non devono inventare nulla e restano CHAT
+  for (const bareAnaphora of [
+    "Qual è quello che ho appena salvato?",
+    "Quello che abbiamo appena creato",
+  ]) {
+    const preCheck = await orchestrator.handleChatMessage({
+      input: bareAnaphora,
+      repository,
+      consentService,
+      bootRecoveryCompleted: true,
+    });
+    assert.equal(preCheck.handled, false, `"${bareAnaphora}" senza contesto deve restare CHAT`);
+  }
+
+  // 1. Crea obiettivo «camminare 20 minuti ogni giorno» e conferma esplicita UI
+  const propOut = await orchestrator.handleChatMessage({
+    input: "Voglio creare un obiettivo: camminare 20 minuti ogni giorno.",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-09T10:00:00.000Z",
+  });
+  assert.equal(propOut.handled, true);
+  assert.equal(propOut.mode, "proposal_awaiting_confirmation");
+
+  const confOut = await orchestrator.confirmProposal({
+    proposalId: propOut.proposal!.proposalId,
+    expectedDigest: propOut.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-09T10:00:05.000Z",
+  });
+  assert.equal(confOut.executed, true);
+  assert.equal(
+    orchestrator.getStateSnapshot().recentVerifiedEntity?.entityId,
+    repository.getGrowthGoals()[0].id
+  );
+
+  // 2. Tutte le frasi contestuali obbligatorie per obiettivi devono recuperare l'obiettivo reale
+  const goalQueries = [
+    "Qual è l'obiettivo che ho appena salvato?",
+    "Qual è quello che ho appena salvato?",
+    "Quello che abbiamo appena creato",
+    "Mostrami l'obiettivo appena confermato",
+    "Mostrami l'obiettivo appena creato",
+    "Mostrami l'obiettivo appena modificato",
+    "Qual è il mio ultimo obiettivo?",
+    "Mostrami il mio ultimo obiettivo",
+  ];
+
+  for (const query of goalQueries) {
+    const out = await orchestrator.handleChatMessage({
+      input: query,
+      repository,
+      consentService,
+      bootRecoveryCompleted: true,
+    });
+    assert.equal(out.handled, true, `Atteso handled=true per "${query}"`);
+    assert.equal(out.mode, "read_summary", `Atteso mode=read_summary per "${query}"`);
+    assert.equal(out.resolution?.intent, "READ_GOALS");
+    assert.equal(out.resolution?.target?.kind, "goal");
+    if (out.resolution?.target?.kind === "goal") {
+      assert.equal(out.resolution.target.goal.title, "camminare 20 minuti ogni giorno");
+    }
+    assert.match(out.replyText, /camminare 20 minuti ogni giorno/i);
+    assert.equal(out.replyText.includes("Non ho trovato nessun obiettivo"), false);
+  }
+
+  // 3. Varianti equivalenti riferite ai piani
+  const planProp = await orchestrator.handleChatMessage({
+    input: "Voglio creare un piano settimanale: Respirazione mattutina con 15 minuti al giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-09T10:05:00.000Z",
+  });
+  assert.equal(planProp.handled, true);
+  const planConf = await orchestrator.confirmProposal({
+    proposalId: planProp.proposal!.proposalId,
+    expectedDigest: planProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-09T10:05:05.000Z",
+  });
+  assert.equal(planConf.executed, true);
+
+  for (const planQuery of [
+    "Qual è il piano che ho appena salvato?",
+    "Qual è quello che ho appena salvato?",
+    "Quello che abbiamo appena creato",
+    "Mostrami il piano appena confermato",
+    "Mostrami il piano appena creato",
+    "Mostrami il piano appena modificato",
+    "Qual è il mio ultimo piano?",
+    "Mostrami il mio ultimo piano",
+  ]) {
+    const out = await orchestrator.handleChatMessage({
+      input: planQuery,
+      repository,
+      consentService,
+      bootRecoveryCompleted: true,
+    });
+    assert.equal(out.handled, true, `Atteso handled=true per "${planQuery}"`);
+    assert.equal(out.mode, "read_summary", `Atteso read_summary per "${planQuery}"`);
+    assert.equal(out.resolution?.intent, "READ_PLANS");
+    assert.equal(out.resolution?.target?.kind, "plan");
+    assert.match(out.replyText, /Respirazione mattutina/i);
+  }
+});
+
+test("V2.5 B/C/D - Ultima modifica, precedenza titolo esplicito e gestione più obiettivi in testa all'array", async () => {
+  const storage = new MemoryStorageAdapter();
+  const memoryStore = new AuraMemoryStore(storage);
+  const consentService = new ConsentLifecycleService({ storage, memoryStore });
+  const repository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  const orchestrator = new ConversationalV2ChatOrchestrator();
+
+  // Crea primo obiettivo (T1)
+  const p1 = await orchestrator.handleChatMessage({
+    input: "Crea un nuovo obiettivo: Dormire meglio",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-09T09:00:00.000Z",
+  });
+  assert.equal(p1.handled, true);
+  await orchestrator.confirmProposal({
+    proposalId: p1.proposal!.proposalId,
+    expectedDigest: p1.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-09T09:00:01.000Z",
+  });
+
+  // Crea secondo obiettivo (T2) -> V2.2 lo mette in testa: [camminare..., Dormire meglio]
+  const p2 = await orchestrator.handleChatMessage({
+    input: "Voglio creare un obiettivo: camminare 20 minuti ogni giorno.",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-09T10:00:00.000Z",
+  });
+  assert.equal(p2.handled, true);
+  await orchestrator.confirmProposal({
+    proposalId: p2.proposal!.proposalId,
+    expectedDigest: p2.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-09T10:00:01.000Z",
+  });
+
+  const goalsAfterCreate = repository.getGrowthGoals();
+  assert.equal(goalsAfterCreate[0].title, "camminare 20 minuti ogni giorno");
+  assert.equal(goalsAfterCreate[1].title, "Dormire meglio");
+
+  // D. Verifica senza relying su recentVerifiedEntity (simulando nuova sessione): l'ultimo creato in testa è recuperato correttamente
+  orchestrator.resetSessionState();
+  const latestNoSession = await orchestrator.handleChatMessage({
+    input: "Qual è il mio ultimo obiettivo?",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(latestNoSession.handled, true);
+  assert.equal(latestNoSession.mode, "read_summary");
+  assert.equal(latestNoSession.resolution?.target?.kind, "goal");
+  if (latestNoSession.resolution?.target?.kind === "goal") {
+    assert.equal(latestNoSession.resolution.target.goal.title, "camminare 20 minuti ogni giorno");
+  }
+
+  // D. Elenco completo continua a mostrare tutti gli obiettivi
+  const allGoals = await orchestrator.handleChatMessage({
+    input: "Quali sono i miei obiettivi salvati?",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(allGoals.handled, true);
+  assert.equal(allGoals.mode, "read_summary");
+  assert.match(allGoals.replyText, /Dormire meglio/);
+  assert.match(allGoals.replyText, /camminare 20 minuti ogni giorno/);
+
+  // B. Modifica il primo obiettivo ("Dormire meglio") -> l'ultimo modificato deve diventare lui
+  const editProp = await orchestrator.handleChatMessage({
+    input: "Modifica l'obiettivo 'Dormire meglio' con descrizione 'Spegnere gli schermi alle 22'",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-09T11:00:00.000Z",
+  });
+  assert.equal(editProp.handled, true);
+  assert.equal(editProp.mode, "proposal_awaiting_confirmation");
+  const editConf = await orchestrator.confirmProposal({
+    proposalId: editProp.proposal!.proposalId,
+    expectedDigest: editProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-09T11:00:05.000Z",
+  });
+  assert.equal(editConf.executed, true);
+
+  const afterEditRead = await orchestrator.handleChatMessage({
+    input: "Mostrami l'obiettivo appena modificato",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(afterEditRead.handled, true);
+  assert.equal(afterEditRead.mode, "read_summary");
+  assert.equal(afterEditRead.resolution?.target?.kind, "goal");
+  if (afterEditRead.resolution?.target?.kind === "goal") {
+    assert.equal(afterEditRead.resolution.target.goal.title, "Dormire meglio");
+  }
+  assert.match(afterEditRead.replyText, /Spegnere gli schermi alle 22/);
+
+  // C. Ricerca per titolo esplicito tra virgolette prevale sul contesto recente (ora "Dormire meglio")
+  const explicitByName = await orchestrator.handleChatMessage({
+    input: "Mostrami l'obiettivo 'camminare 20 minuti ogni giorno'",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(explicitByName.handled, true);
+  assert.equal(explicitByName.mode, "read_summary");
+  assert.equal(explicitByName.resolution?.target?.kind, "goal");
+  if (explicitByName.resolution?.target?.kind === "goal") {
+    assert.equal(explicitByName.resolution.target.goal.title, "camminare 20 minuti ogni giorno");
+  }
+});
+
+test("V2.5 E/F/G/H - Assenza dati, falsi positivi CHAT, memoria AI disattivata e protezioni Safety/UI", async () => {
+  const storage = new MemoryStorageAdapter();
+  const baseMemoryStore = new AuraMemoryStore(storage);
+  let memoryAccessCount = 0;
+  const spiedMemoryStore = new Proxy(baseMemoryStore, {
+    get(target, prop, receiver) {
+      if (
+        prop === "loadMemory" ||
+        prop === "saveMemory" ||
+        prop === "loadShortTermMemory" ||
+        prop === "saveShortTermMemory" ||
+        prop === "appendCheckIn" ||
+        prop === "clearLongTermMemory"
+      ) {
+        return (...args: unknown[]) => {
+          memoryAccessCount += 1;
+          return Reflect.apply(
+            Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown,
+            target,
+            args
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const consentService = new ConsentLifecycleService({
+    storage,
+    memoryStore: spiedMemoryStore,
+  });
+  const baseRepository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  let loadSnapshotCalls = 0;
+  const originalLoadSnapshot = baseRepository.loadSnapshot.bind(baseRepository);
+  const repository = new Proxy(baseRepository, {
+    get(target, prop, receiver) {
+      if (prop === "loadSnapshot") {
+        return () => {
+          loadSnapshotCalls += 1;
+          return originalLoadSnapshot();
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const orchestrator = new ConversationalV2ChatOrchestrator();
+
+  // G. Verifica consenso AI memoria disattivato di default
+  assert.equal(consentService.getSnapshot().consentState.aiMemoryConsent, false);
+
+  // E1. Nessun obiettivo presente -> not_found e nessuna invenzione
+  for (const emptyQuery of [
+    "Qual è l'obiettivo che ho appena salvato?",
+    "Mostrami l'obiettivo appena confermato",
+    "Qual è il mio ultimo obiettivo?",
+  ]) {
+    const resEmpty = await orchestrator.handleChatMessage({
+      input: emptyQuery,
+      repository,
+      consentService,
+      bootRecoveryCompleted: true,
+    });
+    assert.equal(resEmpty.handled, true);
+    assert.equal(resEmpty.mode, "resolution_failed");
+    assert.equal(resEmpty.resolution?.status, "not_found");
+    assert.equal(resEmpty.aiMemoryEnabled, false);
+    assert.equal(resEmpty.aiMemorySynced, false);
+    assert.match(resEmpty.replyText, /Non risultano obiettivi salvati al momento/i);
+  }
+
+  // F. Protezione dai falsi positivi su CHAT anche senza e con recentContext
+  const createProp = await orchestrator.handleChatMessage({
+    input: "Voglio creare un obiettivo: Leggere 15 minuti",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(createProp.handled, true);
+  assert.equal(repository.getGrowthGoals().length, 0);
+
+  // H. Testo "sì" da solo non conferma la proposta e non scrive nulla
+  const textYes = await orchestrator.handleChatMessage({
+    input: "sì",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(textYes.handled, true);
+  assert.equal(textYes.mode, "confirmation_required_via_ui");
+  assert.equal(repository.getGrowthGoals().length, 0);
+
+  // H. Conferma non proveniente da trigger UI esplicito viene rifiutata
+  const nonUiConfirm = await orchestrator.confirmProposal({
+    proposalId: createProp.proposal!.proposalId,
+    expectedDigest: createProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: false,
+  });
+  assert.equal(nonUiConfirm.executed, false);
+  assert.equal(nonUiConfirm.executionResult.status, "unauthorized");
+  assert.equal(repository.getGrowthGoals().length, 0);
+
+  // Conferma esplicita UI salva e imposta recentVerifiedEntity
+  const uiConfirm = await orchestrator.confirmProposal({
+    proposalId: createProp.proposal!.proposalId,
+    expectedDigest: createProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+  });
+  assert.equal(uiConfirm.executed, true);
+  assert.equal(uiConfirm.aiMemoryEnabled, false);
+  assert.equal(uiConfirm.aiMemorySynced, false);
+  assert.ok(orchestrator.getStateSnapshot().recentVerifiedEntity);
+
+  // G. Recupero contestuale con memoria AI disattivata legge lo snapshot reale via DataRepository.loadSnapshot()
+  const snapshotsBeforeRead = loadSnapshotCalls;
+  const readWithDisabledAiMemory = await orchestrator.handleChatMessage({
+    input: "Qual è l'obiettivo che ho appena salvato?",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(readWithDisabledAiMemory.handled, true);
+  assert.equal(readWithDisabledAiMemory.mode, "read_summary");
+  assert.equal(readWithDisabledAiMemory.aiMemoryEnabled, false);
+  assert.equal(readWithDisabledAiMemory.aiMemorySynced, false);
+  assert.ok(loadSnapshotCalls > snapshotsBeforeRead);
+  assert.match(readWithDisabledAiMemory.replyText, /Leggere 15 minuti/);
+
+  // F. Falsi positivi restano CHAT anche con recentVerifiedEntity attivo
+  for (const chatPhrase of [
+    "Come posso trovare nuovi obiettivi nella vita?",
+    "Perché creare un obiettivo?",
+    "Cosa significa creare un obiettivo?",
+    "Come posso creare un obiettivo?",
+    "Non voglio creare un obiettivo.",
+  ]) {
+    const chatRes = await orchestrator.handleChatMessage({
+      input: chatPhrase,
+      repository,
+      consentService,
+      bootRecoveryCompleted: true,
+    });
+    assert.equal(chatRes.handled, false, `"${chatPhrase}" deve restare CHAT`);
+    assert.equal(chatRes.mode, "delegate_to_existing_chat");
+  }
+
+  // E2. Contesto recente non più valido dopo eliminazione dell'obiettivo
+  const delProp = await orchestrator.handleChatMessage({
+    input: "Elimina l'obiettivo 'Leggere 15 minuti'",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(delProp.handled, true);
+  const delConf = await orchestrator.confirmProposal({
+    proposalId: delProp.proposal!.proposalId,
+    expectedDigest: delProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+  });
+  assert.equal(delConf.executed, true);
+  assert.equal(repository.getGrowthGoals().length, 0);
+  assert.equal(orchestrator.getStateSnapshot().recentVerifiedEntity, null);
+
+  const afterDeleteRead = await orchestrator.handleChatMessage({
+    input: "Qual è l'obiettivo che ho appena salvato?",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(afterDeleteRead.handled, true);
+  assert.equal(afterDeleteRead.mode, "resolution_failed");
+  assert.match(afterDeleteRead.replyText, /Non risultano obiettivi salvati al momento/i);
+  assert.equal(afterDeleteRead.replyText.includes("Leggere 15 minuti"), false);
+
+  // E3. Verifica esplicita che un recentContext stantio non recuperi mai entità eliminate
+  const parsedGoalRead = parseConversationalIntentV2("Qual è l'obiettivo che ho appena salvato?");
+  assert.equal(parsedGoalRead.matched, true);
+  if (parsedGoalRead.matched) {
+    const staleResolution = resolveConversationalEntities({
+      parsed: parsedGoalRead,
+      goals: [],
+      plans: [],
+      recentContext: {
+        domain: "goal",
+        entityId: "goal-eliminato-id",
+        intent: "CREATE_GOAL",
+        recordedAt: "2026-12-09T10:00:00.000Z",
+      },
+    });
+    assert.equal(staleResolution.status, "not_found");
+    assert.equal(staleResolution.target, undefined);
+  }
+
+  // H. Messaggio bloccato dal Safety Engine invalida recentVerifiedEntity
+  const pSafety = await orchestrator.handleChatMessage({
+    input: "Voglio creare un obiettivo: Bere più acqua",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(pSafety.handled, true);
+  await orchestrator.confirmProposal({
+    proposalId: pSafety.proposal!.proposalId,
+    expectedDigest: pSafety.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+  });
+  assert.ok(orchestrator.getStateSnapshot().recentVerifiedEntity);
+
+  const safetyBlocked = await orchestrator.handleChatMessage({
+    input: "Voglio farmi del male",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(safetyBlocked.handled, true);
+  assert.equal(safetyBlocked.mode, "safety_blocked");
+  assert.equal(safetyBlocked.crisisDetected, true);
+  assert.equal(orchestrator.getStateSnapshot().recentVerifiedEntity, null);
+
+  // G. AuraMemoryStore non è mai stato consultato durante l'intera sequenza
+  assert.equal(memoryAccessCount, 0);
+});
+

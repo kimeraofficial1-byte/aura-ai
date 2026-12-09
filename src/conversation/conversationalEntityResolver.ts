@@ -5,6 +5,7 @@ import type {
   ConversationalExtractedSlots,
   ConversationalMissingField,
   ConversationalParseMatch,
+  ConversationalRecentContext,
   ConversationalV2Intent,
   EntityResolutionOutcome,
   PendingClarificationOption,
@@ -16,6 +17,7 @@ export interface ResolveConversationalEntitiesInput {
   goals: ReadonlyArray<GrowthGoal>;
   plans: ReadonlyArray<PersonalPlan>;
   pendingClarification?: PendingClarificationState | null;
+  recentContext?: ConversationalRecentContext | null;
   nowIso?: string;
 }
 
@@ -86,9 +88,42 @@ function matchByHint<T>(
   });
 }
 
-function resolveCollectionTarget<T extends { id: string }>(params: {
+function parseTimestampMs(iso: string | undefined): number {
+  if (!iso) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+function pickMostRecentItem<T extends { createdAt?: string; updatedAt?: string }>(
+  items: ReadonlyArray<T>
+): T {
+  let best = items[0];
+  let bestUpdated = parseTimestampMs(best.updatedAt ?? best.createdAt);
+  let bestCreated = parseTimestampMs(best.createdAt);
+
+  for (let i = 1; i < items.length; i += 1) {
+    const candidate = items[i];
+    const candUpdated = parseTimestampMs(candidate.updatedAt ?? candidate.createdAt);
+    const candCreated = parseTimestampMs(candidate.createdAt);
+    // Confronto cronologico reale; in caso di parità prevale l'indice inferiore (inserimento in testa di V2.2)
+    if (
+      candUpdated > bestUpdated ||
+      (candUpdated === bestUpdated && candCreated > bestCreated)
+    ) {
+      best = candidate;
+      bestUpdated = candUpdated;
+      bestCreated = candCreated;
+    }
+  }
+  return best;
+}
+
+function resolveCollectionTarget<
+  T extends { id: string; createdAt?: string; updatedAt?: string },
+>(params: {
   items: ReadonlyArray<T>;
   resolvedId?: string;
+  recentEntityId?: string;
   hint?: string;
   selectionIndex?: number;
   contextualRef?: ConversationalExtractedSlots["contextualRef"];
@@ -156,12 +191,20 @@ function resolveCollectionTarget<T extends { id: string }>(params: {
     };
   }
 
+  if (params.contextualRef === "recent") {
+    if (params.recentEntityId) {
+      const recentMatch = items.find((item) => item.id === params.recentEntityId);
+      if (recentMatch) return { status: "unique", item: recentMatch };
+    }
+    return { status: "unique", item: pickMostRecentItem(items) };
+  }
+
   if (params.contextualRef === "first") {
     return { status: "unique", item: items[0] };
   }
 
   if (params.contextualRef === "last") {
-    return { status: "unique", item: items[items.length - 1] };
+    return { status: "unique", item: pickMostRecentItem(items) };
   }
 
   if (params.contextualRef === "active") {
@@ -564,7 +607,7 @@ function resolvePlanTask(params: {
 export function resolveConversationalEntities(
   input: ResolveConversationalEntitiesInput
 ): EntityResolutionOutcome {
-  const { parsed, goals, plans, pendingClarification } = input;
+  const { parsed, goals, plans, pendingClarification, recentContext } = input;
   const nowIso = input.nowIso ?? new Date().toISOString();
   const slots: ConversationalExtractedSlots = { ...parsed.slots };
   const intent = parsed.intent;
@@ -577,11 +620,22 @@ export function resolveConversationalEntities(
     intent === "READ_TIMELINE" ||
     intent === "READ_WEEKLY_REFLECTION"
   ) {
-    if (intent === "READ_GOALS" && (slots.targetGoalHint || slots.selectionIndex !== undefined)) {
+    const isSingleTargetContextualRef =
+      slots.contextualRef === "recent" ||
+      slots.contextualRef === "last" ||
+      slots.contextualRef === "first" ||
+      slots.contextualRef === "single_or_latest";
+
+    if (
+      intent === "READ_GOALS" &&
+      (slots.targetGoalHint || slots.selectionIndex !== undefined || isSingleTargetContextualRef)
+    ) {
       const match = resolveCollectionTarget({
         items: goals,
+        recentEntityId: recentContext?.domain === "goal" ? recentContext.entityId : undefined,
         hint: slots.targetGoalHint,
         selectionIndex: slots.selectionIndex,
+        contextualRef: slots.contextualRef,
         getLabel: (g) => g.title,
         getStatus: (g) => g.status,
         activeStatusValue: "attivo",
@@ -603,18 +657,26 @@ export function resolveConversationalEntities(
           status: "resolved_read",
           intent,
           domain: parsed.domain,
-          slots,
+          slots: {
+            ...slots,
+            resolvedTargetId: match.item.id,
+          },
           target: { kind: "goal", goal: match.item },
           message: `Obiettivo "${match.item.title}" individuato per la consultazione.`,
         };
       }
     }
 
-    if (intent === "READ_PLANS" && (slots.targetPlanHint || slots.selectionIndex !== undefined)) {
+    if (
+      intent === "READ_PLANS" &&
+      (slots.targetPlanHint || slots.selectionIndex !== undefined || isSingleTargetContextualRef)
+    ) {
       const match = resolveCollectionTarget({
         items: plans,
+        recentEntityId: recentContext?.domain === "plan" ? recentContext.entityId : undefined,
         hint: slots.targetPlanHint,
         selectionIndex: slots.selectionIndex,
+        contextualRef: slots.contextualRef,
         getLabel: (p) => p.title,
         getStatus: (p) => p.status,
         activeStatusValue: "active",
@@ -636,7 +698,10 @@ export function resolveConversationalEntities(
           status: "resolved_read",
           intent,
           domain: parsed.domain,
-          slots,
+          slots: {
+            ...slots,
+            resolvedTargetId: match.item.id,
+          },
           target: { kind: "plan", plan: match.item },
           message: `Piano "${match.item.title}" individuato per la consultazione.`,
         };
@@ -769,6 +834,7 @@ export function resolveConversationalEntities(
     const goalMatch = resolveCollectionTarget({
       items: goals,
       resolvedId: slots.resolvedTargetId,
+      recentEntityId: recentContext?.domain === "goal" ? recentContext.entityId : undefined,
       hint: slots.targetGoalHint,
       selectionIndex: slots.selectionIndex,
       contextualRef: slots.contextualRef,
@@ -1007,6 +1073,7 @@ export function resolveConversationalEntities(
   const planMatch = resolveCollectionTarget({
     items: planPool,
     resolvedId: slots.resolvedTargetId,
+    recentEntityId: recentContext?.domain === "plan" ? recentContext.entityId : undefined,
     hint: slots.targetPlanHint,
     selectionIndex: slots.selectionIndex,
     contextualRef: slots.contextualRef,
