@@ -26,14 +26,30 @@ const STEP_NOUN_REGEX = /\b(passaggi[oi]|step|tapp[ae]|passo)\b/i;
 const TASK_NOUN_REGEX = /\b(?:attivit(?:à|a)(?![a-zA-ZÀ-ÿ])|task\b|compit[oi]\b)/i;
 const PROGRESS_NOUN_REGEX = /\b(progress[oi]|avanzament[oi]|traguard[oi]|timeline|cronologia|riflessione settimanale|bilancio settimanale)\b/i;
 
-const DELETE_VERB_REGEX = /\b(elimina|cancella|rimuovi|togli)\b/i;
-const CREATE_VERB_REGEX = /\b(crea|aggiungi|imposta|definisci|inizia|avvia|genera|organizza|prepara|pianifica|nuov[oa])\b/i;
-const EDIT_VERB_REGEX = /\b(modifica|aggiorna|cambia|rinomina|correggi)\b/i;
-const RECALCULATE_VERB_REGEX = /\b(ricalcola|riorganizza|riprogramma|adatta|rimodula)\b/i;
-const PAUSE_VERB_REGEX = /\b(metti in pausa|in pausa|sospendi|ferma|pausa)\b/i;
-const RESUME_VERB_REGEX = /\b(riprendi|riattiva|rimetti attivo|sblocca|riavvia)\b/i;
-const COMPLETE_VERB_REGEX = /\b(completa|completat[oaie]|ho completato|ho finito|finit[oaie]|raggiunto|spunta|chiudi)\b/i;
-const MARK_VERB_REGEX = /\b(segna|imposta|marca|metti|passa)\b/i;
+const DELETE_VERB_REGEX = /\b(elimina(?:re)?|cancell(?:a|are)|rimuov(?:i|ere)|togli(?:ere)?)\b/i;
+const CREATE_VERB_REGEX =
+  /\b(crea(?:re)?|aggiung(?:i|ere)|impost(?:a|are)|defini(?:sci|re)|inizi(?:a|are)|avvi(?:a|are)|gener(?:a|are)|organizz(?:a|are)|prepar(?:a|are)|pianific(?:a|are)|nuov[oa])\b/i;
+const EDIT_VERB_REGEX = /\b(modific(?:a|are)|aggiorn(?:a|are)|cambi(?:a|are)|rinomin(?:a|are)|corregg(?:i|ere))\b/i;
+const RECALCULATE_VERB_REGEX =
+  /\b(ricalcol(?:a|are)|riorganizz(?:a|are)|riprogramm(?:a|are)|adatt(?:a|are)|rimodul(?:a|are))\b/i;
+const PAUSE_VERB_REGEX = /\b(metti in pausa|mettere in pausa|in pausa|sospend(?:i|ere)|ferm(?:a|are)|pausa)\b/i;
+const RESUME_VERB_REGEX = /\b(riprend(?:i|ere)|riattiv(?:a|are)|rimetti attivo|rimettere attivo|sblocc(?:a|are)|riavvi(?:a|are))\b/i;
+const COMPLETE_VERB_REGEX =
+  /\b(completa(?:re)?|completat[oaie]|ho completato|ho finito|finit[oaie]|raggiunto|spunt(?:a|are)|chiud(?:i|ere))\b/i;
+const MARK_VERB_REGEX = /\b(segn(?:a|are)|impost(?:a|are)|marc(?:a|are)|mett(?:i|ere)|pass(?:a|are))\b/i;
+
+const INFORMATIONAL_QUESTION_CUE_REGEX =
+  /\b(?:perch[eé]|come\s+(?:posso|faccio|fare|si\s+(?:fa|pu[oò])|creare|aggiungere|impostare|definire|modificare|eliminare|cancellare|completare|riprendere|ricalcolare)|cosa\s+(?:significa|vuol\s+dire|serve)|a\s+cosa\s+serve|ha\s+senso|conviene|quando\s+(?:conviene|serve|si\s+usa))\b/i;
+const NEGATIVE_MODAL_MUTATION_REGEX =
+  /\bnon\s+(?:voglio|vorrei|intendo|devo|posso|penso\s+di)\s+(?:creare|aggiungere|impostare|definire|iniziare|avviare|generare|organizzare|preparare|pianificare|modificare|aggiornare|cambiare|rinominare|correggere|eliminare|cancellare|rimuovere|togliere|mettere\s+in\s+pausa|sospendere|fermare|riprendere|riattivare|sbloccare|completare|chiudere|ricalcolare|riorganizzare|riprogrammare)\b/i;
+
+function isInformationalOrNegatedMutationQuery(clean: string): boolean {
+  return (
+    /\?\s*$/.test(clean) ||
+    INFORMATIONAL_QUESTION_CUE_REGEX.test(clean) ||
+    NEGATIVE_MODAL_MUTATION_REGEX.test(clean)
+  );
+}
 
 const READ_ACTION_REGEX =
   /\b(mostra|mostrami|apri|consulta|elenca|elencami|lista|visualizza|recupera|vedi|vedere|leggi|controlla|verifica|fammi vedere|dammi|dimmi|riepiloga|riassumi|a che punto|come va|come sta(?:nno)? andando|come procede|com'?è andata)\b/i;
@@ -437,8 +453,10 @@ function parseFreshConversationalInput(
     );
   }
 
-  // ==================== 1. DELETE (priorità alta, mai su verbi generici) ====================
-  if (DELETE_VERB_REGEX.test(clean) && !hasStep && !hasTask) {
+  const isNonCommandMutation = isInformationalOrNegatedMutationQuery(clean);
+
+  // ==================== 1. DELETE (priorità alta, mai su verbi generici o domande informative) ====================
+  if (!isNonCommandMutation && DELETE_VERB_REGEX.test(clean) && !hasStep && !hasTask) {
     if (hasGoal && !hasPlan) {
       const slots: ConversationalExtractedSlots = {
         targetGoalHint: extractDomainHint(clean, "goal"),
@@ -478,9 +496,9 @@ function parseFreshConversationalInput(
   }
 
   // ==================== 2. STEP DEGLI OBIETTIVI (ADD / TOGGLE) ====================
-  if (hasStep && !hasTask) {
+  if (!isNonCommandMutation && hasStep && !hasTask) {
     const isAddStep =
-      /\b(aggiungi|inserisci|crea|nuov[oa]|metti)\b/i.test(clean) &&
+      /\b(aggiung(?:i|ere)|inseri(?:sci|re)|crea(?:re)?|nuov[oa]|mett(?:i|ere))\b/i.test(clean) &&
       !COMPLETE_VERB_REGEX.test(clean);
     const isToggleStep =
       COMPLETE_VERB_REGEX.test(clean) ||
@@ -623,7 +641,7 @@ function parseFreshConversationalInput(
   }
 
   // ==================== 3. ATTIVITÀ DEI PIANI (TRANSITION_PLAN_TASK) ====================
-  if (hasTask) {
+  if (!isNonCommandMutation && hasTask) {
     let taskStatus: TaskStatus | undefined;
     if (COMPLETE_VERB_REGEX.test(clean)) taskStatus = "completed";
     else if (PAUSE_VERB_REGEX.test(clean)) taskStatus = "paused";
@@ -688,7 +706,7 @@ function parseFreshConversationalInput(
   }
 
   // ==================== 4. OBIETTIVI: STATO / MODIFICA / CREAZIONE ====================
-  if (hasGoal && !hasPlan) {
+  if (!isNonCommandMutation && hasGoal && !hasPlan) {
     // 4a. Cambio stato obiettivo (completato / in_pausa / attivo)
     let goalStatus: GrowthGoalStatus | undefined;
     if (
@@ -809,7 +827,7 @@ function parseFreshConversationalInput(
   }
 
   // ==================== 5. PIANI: PAUSA / RICALCOLO / MODIFICA / CREAZIONE ====================
-  if (hasPlan && !hasTask) {
+  if (!isNonCommandMutation && hasPlan && !hasTask) {
     // 5a. Pausa o ripresa piano
     if (PAUSE_VERB_REGEX.test(clean) || RESUME_VERB_REGEX.test(clean)) {
       const planPauseAction = PAUSE_VERB_REGEX.test(clean) ? "pause" : "resume";

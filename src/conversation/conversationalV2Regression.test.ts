@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ConsentLifecycleService } from "../cognitive/consentLifecycleService";
 import { addGrowthGoalStep, createGrowthGoal } from "../growth/engine";
 import type { GrowthGoal } from "../growth/types";
+import { AuraMemoryStore } from "../memory/storage";
+import { DataRepository } from "../persistence/dataManagement";
+import { MemoryStorageAdapter } from "../persistence/storageAdapters";
 import { createPlan } from "../planning/planningEngine";
 import type { PersonalPlan } from "../planning/types";
 import { resolveConversationalEntities } from "./conversationalEntityResolver";
 import { parseConversationalIntentV2 } from "./conversationalIntentParser";
+import { ConversationalV2ChatOrchestrator } from "./conversationalV2ChatOrchestrator";
 
 function deepFreeze<T>(obj: T): T {
   if (obj && typeof obj === "object") {
@@ -409,3 +414,105 @@ test("V2.1 Regression - Zero scritture o effetti collaterali su input congelati"
 
   assert.equal(JSON.stringify({ goals, plans }), snapshotBefore);
 });
+
+test("V2.1 Regression - Forme all'infinito (Voglio/Vorrei creare), isolamento domande informative e proposta senza scritture pre-conferma", async () => {
+  // 1. Frasi obbligatorie CREATE_GOAL con forma all'infinito
+  const createCases = [
+    {
+      phrase: "Voglio creare un obiettivo: camminare 20 minuti ogni giorno.",
+      expectedTitle: "camminare 20 minuti ogni giorno",
+    },
+    {
+      phrase: "Vorrei creare un obiettivo: leggere 10 pagine al giorno.",
+      expectedTitle: "leggere 10 pagine al giorno",
+    },
+    {
+      phrase: "Voglio creare un piano settimanale: corsa mattutina con 20 minuti al giorno",
+      expectedIntent: "CREATE_PLAN" as const,
+      expectedTitle: "corsa mattutina",
+    },
+  ];
+
+  for (const item of createCases) {
+    const parsed = parseConversationalIntentV2(item.phrase);
+    assert.equal(parsed.matched, true, `Atteso match per "${item.phrase}"`);
+    assert.equal(parsed.intent, item.expectedIntent ?? "CREATE_GOAL");
+    assert.equal(parsed.slots.title, item.expectedTitle);
+  }
+
+  // 2. Domande informative e forme negative devono restare CHAT (matched: false)
+  const chatQuestions = [
+    "Come posso creare un obiettivo?",
+    "Perché creare un obiettivo?",
+    "Come posso trovare nuovi obiettivi nella vita?",
+    "Come creare un piano settimanale?",
+    "Ha senso creare un obiettivo adesso?",
+    "Non voglio creare un obiettivo oggi.",
+  ];
+  for (const phrase of chatQuestions) {
+    const parsed = parseConversationalIntentV2(phrase);
+    assert.equal(parsed.matched, false, `La frase "${phrase}" deve restare CHAT`);
+  }
+
+  // 3. Verifica end-to-end proposta V2.4 senza alcuna scrittura persistente prima della conferma UI
+  const storage = new MemoryStorageAdapter();
+  const memoryStore = new AuraMemoryStore(storage);
+  const consentService = new ConsentLifecycleService({ storage, memoryStore });
+  const repository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  const orchestrator = new ConversationalV2ChatOrchestrator();
+
+  const chatCheck = await orchestrator.handleChatMessage({
+    input: "Come posso creare un obiettivo?",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(chatCheck.handled, false);
+  assert.equal(chatCheck.mode, "delegate_to_existing_chat");
+  assert.equal(repository.getGrowthGoals().length, 0);
+
+  const proposalOutcome = await orchestrator.handleChatMessage({
+    input: "Voglio creare un obiettivo: camminare 20 minuti ogni giorno.",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(proposalOutcome.handled, true);
+  assert.equal(proposalOutcome.mode, "proposal_awaiting_confirmation");
+  assert.equal(proposalOutcome.pendingProposals.length, 1);
+  assert.ok(proposalOutcome.proposal?.proposalId);
+  assert.ok(proposalOutcome.proposal?.proposalDigest);
+  assert.equal(proposalOutcome.proposal?.intent, "CREATE_GOAL");
+  assert.equal(proposalOutcome.proposal?.slots.title, "camminare 20 minuti ogni giorno");
+  // Zero scritture prima della conferma esplicita
+  assert.equal(repository.getGrowthGoals().length, 0);
+
+  // Conferma testuale implicita ("sì") non esegue nulla
+  const bareYes = await orchestrator.handleChatMessage({
+    input: "sì",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(bareYes.handled, true);
+  assert.equal(bareYes.mode, "confirmation_required_via_ui");
+  assert.equal(repository.getGrowthGoals().length, 0);
+
+  // Conferma esplicita UI salva e verifica l'obiettivo
+  const confirmed = await orchestrator.confirmProposal({
+    proposalId: proposalOutcome.proposal!.proposalId,
+    expectedDigest: proposalOutcome.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+  });
+  assert.equal(confirmed.executed, true);
+  assert.equal(confirmed.pendingProposals.length, 0);
+  assert.equal(repository.getGrowthGoals().length, 1);
+  assert.equal(repository.getGrowthGoals()[0].title, "camminare 20 minuti ogni giorno");
+});
+
