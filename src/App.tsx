@@ -27,6 +27,11 @@ import {
   formatCancelledCognitiveActionReply,
   formatConversationalCognitiveResponse,
 } from "./conversation/conversationalResponseLayer";
+import {
+  ConversationalV2ChatOrchestrator,
+  type ConversationalV2PendingProposalEntry,
+} from "./conversation/conversationalV2ChatOrchestrator";
+import { ConversationalV2ProposalCard } from "./conversation/ConversationalV2ProposalCard";
 import { CognitiveCoordinator } from "./cognitive/cognitiveCoordinator";
 import {
   ConsentLifecycleService,
@@ -1139,6 +1144,13 @@ export default function App() {
   );
   const [pendingCognitiveAction, setPendingCognitiveAction] =
     useState<PendingCognitiveAction | null>(null);
+  const v2ChatOrchestrator = useMemo(() => new ConversationalV2ChatOrchestrator(), []);
+  const [v2PendingProposals, setV2PendingProposals] = useState<
+    ConversationalV2PendingProposalEntry[]
+  >([]);
+  const [bootRecoveryCompleted, setBootRecoveryCompleted] = useState(false);
+  const bootRecoveryCompletedRef = useRef(false);
+  const bootRecoveryPromiseRef = useRef<Promise<AppBootRecoveryFeedback> | null>(null);
   const [tab, setTab] = useState<"overview" | "chat" | "missions" | "planning" | "proactive" | "orchestration" | "datacenter" | "progress">("overview");
   const [plans, setPlans] = useState<PersonalPlan[]>(() =>
     dataRepository.getPlans().map((p) => detectOverdueTasks(p))
@@ -1235,7 +1247,7 @@ export default function App() {
     isMountedRef.current = true;
     let cancelled = false;
 
-    void executeAppBootVerification({
+    const bootPromise = executeAppBootVerification({
       dataRepository,
       consentService,
       memoryStore,
@@ -1255,8 +1267,18 @@ export default function App() {
       onBootFeedback: (feedback) => {
         if (cancelled || !isMountedRef.current) return;
         setBootRecoveryFeedback(feedback);
+        const gateNow = dataRepository.getBootProtectionGateReport();
+        const ready =
+          feedback.status !== "timeout" &&
+          feedback.status !== "error" &&
+          gateNow.status !== "protection_unknown" &&
+          gateNow.status !== "protection_unavailable" &&
+          gateNow.status !== "protection_corrupted";
+        bootRecoveryCompletedRef.current = ready;
+        setBootRecoveryCompleted(ready);
       },
     });
+    bootRecoveryPromiseRef.current = bootPromise;
 
     return () => {
       cancelled = true;
@@ -1746,12 +1768,41 @@ export default function App() {
       },
       isMounted: () => isMountedRef.current,
       onApplySnapshot: (snap) => {
+        v2ChatOrchestrator.resetSessionState();
+        setV2PendingProposals([]);
         applyOperationalSnapshotToState(snap);
       },
       onFeedback: (feedback) => {
         setOperationalDeletionFeedback(feedback);
       },
     });
+  }
+
+  async function ensureV2BootRecoveryReady(): Promise<boolean> {
+    if (bootRecoveryCompletedRef.current) {
+      const gate = dataRepository.getBootProtectionGateReport();
+      return (
+        gate.status !== "protection_unknown" &&
+        gate.status !== "protection_unavailable" &&
+        gate.status !== "protection_corrupted"
+      );
+    }
+    if (bootRecoveryPromiseRef.current) {
+      const feedback = await bootRecoveryPromiseRef.current;
+      const gate = dataRepository.getBootProtectionGateReport();
+      const ready =
+        feedback.status !== "timeout" &&
+        feedback.status !== "error" &&
+        gate.status !== "protection_unknown" &&
+        gate.status !== "protection_unavailable" &&
+        gate.status !== "protection_corrupted";
+      bootRecoveryCompletedRef.current = ready;
+      if (isMountedRef.current) {
+        setBootRecoveryCompleted(ready);
+      }
+      return ready;
+    }
+    return false;
   }
 
   async function sendMessage(value = input) {
@@ -1769,6 +1820,51 @@ export default function App() {
     setChatError(null);
 
     try {
+      const v2Outcome = await v2ChatOrchestrator.handleChatMessage({
+        input: clean,
+        repository: dataRepository,
+        consentService,
+        bootRecoveryCompleted: bootRecoveryCompletedRef.current,
+        ensureBootRecoveryReady: ensureV2BootRecoveryReady,
+        crisisBlocked: sessionCrisisBlocked,
+        checkIns: consent ? checkIns : undefined,
+      });
+
+      if (activeTurnTokenRef.current !== myTurnToken) {
+        return;
+      }
+
+      setV2PendingProposals([...v2Outcome.pendingProposals]);
+
+      if (v2Outcome.handled) {
+        if (v2Outcome.crisisDetected) {
+          setLatestAnalysis(null);
+          setSessionCrisisBlocked(true);
+        }
+        const assistantMsg: Message = {
+          role: "assistant",
+          text: v2Outcome.replyText,
+          time: now(),
+        };
+        const finalMessages = [...nextMessages, assistantMsg];
+        setMessages(finalMessages);
+        const consentCheck = verifyConsentSnapshotForPersonalOp(
+          consentService,
+          sessionCrisisBlocked || Boolean(v2Outcome.crisisDetected)
+        );
+        if (!consentCheck.verifiable) {
+          setConsent(false);
+        } else if (
+          consentCheck.canPersistPersonal &&
+          !v2Outcome.crisisDetected &&
+          isSafeForLongTermMemory(clean)
+        ) {
+          memoryStore.saveShortTermMemory(finalMessages);
+        }
+        speakText(v2Outcome.replyText, false);
+        return;
+      }
+
       const guarded = await executeGuardedCoordinatorTurn({
         coordinator: cognitiveCoordinator,
         consentService,
@@ -1822,6 +1918,55 @@ export default function App() {
     }
   }
   sendMessageRef.current = sendMessage;
+
+  async function handleConfirmV2Proposal(proposalId: string, expectedDigest: string) {
+    if (busy) return;
+    const myTurnToken = ++activeTurnTokenRef.current;
+    setBusy(true);
+    try {
+      const outcome = await v2ChatOrchestrator.confirmProposal({
+        proposalId,
+        expectedDigest,
+        repository: dataRepository,
+        consentService,
+        bootRecoveryCompleted: bootRecoveryCompletedRef.current,
+        ensureBootRecoveryReady: ensureV2BootRecoveryReady,
+        crisisBlocked: sessionCrisisBlocked,
+        explicitUiTrigger: true,
+      });
+      if (activeTurnTokenRef.current !== myTurnToken) {
+        return;
+      }
+      setV2PendingProposals([...outcome.pendingProposals]);
+      if (outcome.crisisDetected) {
+        setLatestAnalysis(null);
+        setSessionCrisisBlocked(true);
+      }
+      syncOperationalStateFromRepository();
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", text: outcome.replyText, time: now() },
+      ]);
+      speakText(outcome.replyText, false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleCancelV2Proposal(proposalId: string) {
+    const outcome = v2ChatOrchestrator.cancelProposal({
+      proposalId,
+      consentService,
+      crisisBlocked: sessionCrisisBlocked,
+    });
+    setV2PendingProposals([...outcome.pendingProposals]);
+    if (!outcome.cancelled) return;
+    setMessages((prev) => [
+      ...prev,
+      { role: "assistant", text: outcome.replyText, time: now() },
+    ]);
+    speakText(outcome.replyText, false);
+  }
 
   async function handleConfirmCognitiveAction() {
     if (!pendingCognitiveAction || busy) return;
@@ -2562,7 +2707,7 @@ export default function App() {
                 onStopSpeaking={handleStopSpeaking}
               />
             </AppErrorBoundary>
-            <div className="chat-window">{messages.map((m,i)=><div key={i} className={`message-row ${m.role}`}><div className="message-avatar">{m.role === "assistant" ? <Waves size={16}/> : "TU"}</div><div className="message-bubble"><div className="message-meta">{m.role === "assistant" ? "AURA" : "TU"} <span>{m.time}</span></div>{m.text}</div></div>)}{pendingCognitiveAction && <CognitiveActionCard action={pendingCognitiveAction} busy={busy} onConfirm={() => void handleConfirmCognitiveAction()} onCancel={handleCancelCognitiveAction} />}{busy && streamingReply && <div className="message-row assistant"><div className="message-avatar"><Waves size={16}/></div><div className="message-bubble"><div className="message-meta">AURA <span>{now()}</span></div>{streamingReply}</div></div>}{busy && !streamingReply && <div className="typing"><span/><span/><span/> AURA sta elaborando</div>}{chatError && <div className="chat-error" role="alert"><AlertCircle size={16}/><span>{chatError}</span>{lastFailedMessage && <button className="retry-btn" onClick={() => void retryLastMessage()} disabled={busy}><RotateCcw size={13}/> Riprova</button>}</div>}<div ref={bottomRef}/></div>
+            <div className="chat-window">{messages.map((m,i)=><div key={i} className={`message-row ${m.role}`}><div className="message-avatar">{m.role === "assistant" ? <Waves size={16}/> : "TU"}</div><div className="message-bubble"><div className="message-meta">{m.role === "assistant" ? "AURA" : "TU"} <span>{m.time}</span></div>{m.text}</div></div>)}{v2PendingProposals.map((entry) => <ConversationalV2ProposalCard key={entry.proposal.proposalId} entry={entry} busy={busy || !bootRecoveryCompleted} onConfirm={(proposalId, proposalDigest) => void handleConfirmV2Proposal(proposalId, proposalDigest)} onCancel={handleCancelV2Proposal} />)}{pendingCognitiveAction && <CognitiveActionCard action={pendingCognitiveAction} busy={busy} onConfirm={() => void handleConfirmCognitiveAction()} onCancel={handleCancelCognitiveAction} />}{busy && streamingReply && <div className="message-row assistant"><div className="message-avatar"><Waves size={16}/></div><div className="message-bubble"><div className="message-meta">AURA <span>{now()}</span></div>{streamingReply}</div></div>}{busy && !streamingReply && <div className="typing"><span/><span/><span/> AURA sta elaborando</div>}{chatError && <div className="chat-error" role="alert"><AlertCircle size={16}/><span>{chatError}</span>{lastFailedMessage && <button className="retry-btn" onClick={() => void retryLastMessage()} disabled={busy}><RotateCcw size={13}/> Riprova</button>}</div>}<div ref={bottomRef}/></div>
             <div className="chat-composer"><button className={`round-btn mic-composer ${listening ? "recording" : ""}`} onClick={listening ? stopListening : startListening} title={listening ? "Interrompi ascolto" : "Parla"} aria-label={listening ? "Interrompi ascolto" : "Parla con AURA"}><Mic size={19}/></button><input value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==="Enter" && void sendMessage()} placeholder="Scrivi qui quello che senti..." aria-label="Messaggio per AURA" /><button className="send-btn" onClick={()=>void sendMessage()} disabled={!input.trim() || busy} aria-label="Invia messaggio"><Send size={18}/></button></div>
             <div className="chat-foot"><ShieldCheck size={14}/> {consent ? "Memoria attiva su questo dispositivo · AURA AI non costituisce assistenza clinica." : "Memoria disattivata · AURA AI offre supporto al benessere e non costituisce assistenza clinica o medica."}</div>
           </section>

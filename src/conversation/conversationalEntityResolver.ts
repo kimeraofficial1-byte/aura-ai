@@ -1,0 +1,1098 @@
+import { normalizeText } from "../memory/privacyFilter";
+import type { GrowthGoal, GrowthGoalStep } from "../growth/types";
+import type { PersonalPlan, PlanTask } from "../planning/types";
+import type {
+  ConversationalExtractedSlots,
+  ConversationalMissingField,
+  ConversationalParseMatch,
+  ConversationalV2Intent,
+  EntityResolutionOutcome,
+  PendingClarificationOption,
+  PendingClarificationState,
+} from "./conversationalV2Types";
+
+export interface ResolveConversationalEntitiesInput {
+  parsed: ConversationalParseMatch;
+  goals: ReadonlyArray<GrowthGoal>;
+  plans: ReadonlyArray<PersonalPlan>;
+  pendingClarification?: PendingClarificationState | null;
+  nowIso?: string;
+}
+
+type MatchOutcome<T> =
+  | { status: "unique"; item: T }
+  | { status: "not_found"; message: string }
+  | { status: "ambiguous"; items: T[]; message: string }
+  | { status: "invalid_contextual_reference"; message: string };
+
+function buildClarificationId(
+  intent: ConversationalV2Intent,
+  missingField: ConversationalMissingField
+): string {
+  return `clar-${intent.toLowerCase()}-${missingField}`;
+}
+
+function buildClarificationState(params: {
+  parsed: ConversationalParseMatch;
+  missingField: ConversationalMissingField;
+  slots: ConversationalExtractedSlots;
+  options?: PendingClarificationOption[];
+  previousClarification?: PendingClarificationState | null;
+  nowIso: string;
+}): PendingClarificationState {
+  return {
+    id: buildClarificationId(params.parsed.intent, params.missingField),
+    intent: params.parsed.intent,
+    domain: params.parsed.domain,
+    originalInput: params.previousClarification?.originalInput ?? params.parsed.rawInput,
+    missingField: params.missingField,
+    partialSlots: { ...params.slots },
+    options: params.options,
+    createdAt: params.nowIso,
+    turnCount: (params.previousClarification?.turnCount ?? 0) + 1,
+  };
+}
+
+function formatOptionsList(options: ReadonlyArray<PendingClarificationOption>): string {
+  return options.map((opt) => `${opt.index}. ${opt.label}`).join("\n");
+}
+
+function matchByHint<T>(
+  items: ReadonlyArray<T>,
+  hint: string,
+  getLabel: (item: T) => string
+): T[] {
+  const normHint = normalizeText(hint);
+  if (!normHint) return [];
+
+  const exact = items.filter((item) => normalizeText(getLabel(item)) === normHint);
+  if (exact.length > 0) return exact;
+
+  const prefix = items.filter((item) => normalizeText(getLabel(item)).startsWith(normHint));
+  if (prefix.length > 0) return prefix;
+
+  const includes = items.filter((item) => {
+    const label = normalizeText(getLabel(item));
+    return label.includes(normHint) || normHint.includes(label);
+  });
+  if (includes.length > 0) return includes;
+
+  const hintTokens = normHint.split(" ").filter((t) => t.length >= 3);
+  if (hintTokens.length === 0) return [];
+
+  return items.filter((item) => {
+    const label = normalizeText(getLabel(item));
+    return hintTokens.every((token) => label.includes(token));
+  });
+}
+
+function resolveCollectionTarget<T extends { id: string }>(params: {
+  items: ReadonlyArray<T>;
+  resolvedId?: string;
+  hint?: string;
+  selectionIndex?: number;
+  contextualRef?: ConversationalExtractedSlots["contextualRef"];
+  getLabel: (item: T) => string;
+  getStatus: (item: T) => string;
+  activeStatusValue: string;
+  pausedStatusValue: string;
+  nounSingular: string;
+  nounPlural: string;
+}): MatchOutcome<T> {
+  const { items } = params;
+
+  if (params.resolvedId) {
+    const byId = items.find((item) => item.id === params.resolvedId);
+    if (byId) return { status: "unique", item: byId };
+    return {
+      status: "not_found",
+      message: `L'elemento selezionato non è più presente tra i tuoi ${params.nounPlural}.`,
+    };
+  }
+
+  if (items.length === 0) {
+    return {
+      status: "not_found",
+      message: `Non risultano ${params.nounPlural} salvati al momento.`,
+    };
+  }
+
+  if (params.contextualRef === "single_or_latest") {
+    if (items.length !== 1) {
+      return {
+        status: "invalid_contextual_reference",
+        message: `Hai indicato un solo ${params.nounSingular}, ma risultano ${items.length} ${params.nounPlural} salvati. Quale intendi esattamente?`,
+      };
+    }
+    return { status: "unique", item: items[0] };
+  }
+
+  if (params.selectionIndex !== undefined && !params.hint) {
+    const idx = params.selectionIndex - 1;
+    if (idx < 0 || idx >= items.length) {
+      return {
+        status: "invalid_contextual_reference",
+        message: `Hai indicato la posizione ${params.selectionIndex}, ma risultano solo ${items.length} ${params.nounPlural} salvati.`,
+      };
+    }
+    return { status: "unique", item: items[idx] };
+  }
+
+  if (params.hint) {
+    const matched = matchByHint(items, params.hint, params.getLabel);
+    if (matched.length === 0) {
+      return {
+        status: "not_found",
+        message: `Non ho trovato nessun ${params.nounSingular} corrispondente a "${params.hint}".`,
+      };
+    }
+    if (matched.length === 1) {
+      return { status: "unique", item: matched[0] };
+    }
+    return {
+      status: "ambiguous",
+      items: matched,
+      message: `Ho trovato più ${params.nounPlural} compatibili con "${params.hint}". Quale desideri selezionare?`,
+    };
+  }
+
+  if (params.contextualRef === "first") {
+    return { status: "unique", item: items[0] };
+  }
+
+  if (params.contextualRef === "last") {
+    return { status: "unique", item: items[items.length - 1] };
+  }
+
+  if (params.contextualRef === "active") {
+    const active = items.filter((item) => params.getStatus(item) === params.activeStatusValue);
+    if (active.length === 0) {
+      return {
+        status: "invalid_contextual_reference",
+        message: `Non ci sono ${params.nounPlural} attivi in questo momento.`,
+      };
+    }
+    if (active.length === 1) return { status: "unique", item: active[0] };
+    return {
+      status: "ambiguous",
+      items: active,
+      message: `Ci sono ${active.length} ${params.nounPlural} attivi. Quale intendi esattamente?`,
+    };
+  }
+
+  if (params.contextualRef === "paused") {
+    const paused = items.filter((item) => params.getStatus(item) === params.pausedStatusValue);
+    if (paused.length === 0) {
+      return {
+        status: "invalid_contextual_reference",
+        message: `Non ci sono ${params.nounPlural} in pausa in questo momento.`,
+      };
+    }
+    if (paused.length === 1) return { status: "unique", item: paused[0] };
+    return {
+      status: "ambiguous",
+      items: paused,
+      message: `Ci sono ${paused.length} ${params.nounPlural} in pausa. Quale intendi esattamente?`,
+    };
+  }
+
+  if (items.length === 1) {
+    return { status: "unique", item: items[0] };
+  }
+
+  return {
+    status: "ambiguous",
+    items: [...items],
+    message: `Risultano ${items.length} ${params.nounPlural} salvati. Quale vuoi selezionare?`,
+  };
+}
+
+function goalToOptions(goals: ReadonlyArray<GrowthGoal>): PendingClarificationOption[] {
+  return goals.map((g, idx) => ({
+    index: idx + 1,
+    id: g.id,
+    label: g.title,
+    kind: "goal",
+    status: g.status,
+  }));
+}
+
+function planToOptions(plans: ReadonlyArray<PersonalPlan>): PendingClarificationOption[] {
+  return plans.map((p, idx) => ({
+    index: idx + 1,
+    id: p.id,
+    label: p.title,
+    kind: "plan",
+    status: p.status,
+  }));
+}
+
+function resolveGoalStep(params: {
+  goals: ReadonlyArray<GrowthGoal>;
+  slots: ConversationalExtractedSlots;
+}):
+  | { status: "unique"; goal: GrowthGoal; step: GrowthGoalStep }
+  | { status: "not_found"; message: string }
+  | { status: "invalid_contextual_reference"; message: string }
+  | {
+      status: "ambiguous";
+      missingField: "target_goal" | "target_step";
+      options: PendingClarificationOption[];
+      message: string;
+    } {
+  const { goals, slots } = params;
+  if (goals.length === 0) {
+    return { status: "not_found", message: "Non risultano obiettivi salvati." };
+  }
+
+  // Caso: già identificato un passaggio specifico via chiarimento
+  if (slots.resolvedSubItemId) {
+    const parentGoals = slots.resolvedTargetId
+      ? goals.filter((g) => g.id === slots.resolvedTargetId)
+      : goals;
+    for (const g of parentGoals) {
+      const found = g.steps.find((s) => s.id === slots.resolvedSubItemId);
+      if (found) return { status: "unique", goal: g, step: found };
+    }
+    return {
+      status: "not_found",
+      message: "Il passaggio selezionato non è più presente nell'obiettivo.",
+    };
+  }
+
+  // Se non è indicato un obiettivo specifico ma c'è un titolo passaggio, cerca su tutti gli obiettivi
+  if (!slots.resolvedTargetId && !slots.targetGoalHint && slots.stepTitle) {
+    const pairs: Array<{ goal: GrowthGoal; step: GrowthGoalStep }> = [];
+    for (const g of goals) {
+      const matchedSteps = matchByHint(g.steps, slots.stepTitle, (s) => s.title);
+      for (const s of matchedSteps) {
+        pairs.push({ goal: g, step: s });
+      }
+    }
+    if (pairs.length === 1) {
+      return { status: "unique", goal: pairs[0].goal, step: pairs[0].step };
+    }
+    if (pairs.length > 1) {
+      return {
+        status: "ambiguous",
+        missingField: "target_step",
+        options: pairs.map((p, idx) => ({
+          index: idx + 1,
+          id: p.step.id,
+          label: `${p.step.title} (${p.goal.title})`,
+          kind: "step",
+          parentId: p.goal.id,
+        })),
+        message: `Ho trovato più passaggi compatibili con "${slots.stepTitle}". Quale vuoi aggiornare?`,
+      };
+    }
+    return {
+      status: "not_found",
+      message: `Non ho trovato nessun passaggio corrispondente a "${slots.stepTitle}" nei tuoi obiettivi.`,
+    };
+  }
+
+  const goalMatch = resolveCollectionTarget({
+    items: goals,
+    resolvedId: slots.resolvedTargetId,
+    hint: slots.targetGoalHint,
+    selectionIndex: slots.targetGoalHint ? slots.selectionIndex : undefined,
+    contextualRef: slots.targetGoalHint ? slots.contextualRef : undefined,
+    getLabel: (g) => g.title,
+    getStatus: (g) => g.status,
+    activeStatusValue: "attivo",
+    pausedStatusValue: "in_pausa",
+    nounSingular: "obiettivo",
+    nounPlural: "obiettivi",
+  });
+
+  if (goalMatch.status === "not_found" || goalMatch.status === "invalid_contextual_reference") {
+    return goalMatch;
+  }
+  if (goalMatch.status === "ambiguous") {
+    return {
+      status: "ambiguous",
+      missingField: "target_goal",
+      options: goalToOptions(goalMatch.items),
+      message: goalMatch.message,
+    };
+  }
+
+  const targetGoal = goalMatch.item;
+  if (targetGoal.steps.length === 0) {
+    return {
+      status: "not_found",
+      message: `L'obiettivo "${targetGoal.title}" non ha ancora passaggi salvati.`,
+    };
+  }
+
+  if (slots.selectionIndex !== undefined && !slots.stepTitle) {
+    const idx = slots.selectionIndex - 1;
+    if (idx < 0 || idx >= targetGoal.steps.length) {
+      return {
+        status: "invalid_contextual_reference",
+        message: `Hai indicato il passaggio ${slots.selectionIndex}, ma "${targetGoal.title}" ha solo ${targetGoal.steps.length} passaggi.`,
+      };
+    }
+    return { status: "unique", goal: targetGoal, step: targetGoal.steps[idx] };
+  }
+
+  if (slots.stepTitle) {
+    const matched = matchByHint(targetGoal.steps, slots.stepTitle, (s) => s.title);
+    if (matched.length === 0) {
+      return {
+        status: "not_found",
+        message: `Non ho trovato il passaggio "${slots.stepTitle}" nell'obiettivo "${targetGoal.title}".`,
+      };
+    }
+    if (matched.length === 1) {
+      return { status: "unique", goal: targetGoal, step: matched[0] };
+    }
+    return {
+      status: "ambiguous",
+      missingField: "target_step",
+      options: matched.map((s, idx) => ({
+        index: idx + 1,
+        id: s.id,
+        label: s.title,
+        kind: "step",
+        parentId: targetGoal.id,
+      })),
+      message: `Più passaggi di "${targetGoal.title}" corrispondono a "${slots.stepTitle}". Quale intendi?`,
+    };
+  }
+
+  if (slots.contextualRef === "first") {
+    return { status: "unique", goal: targetGoal, step: targetGoal.steps[0] };
+  }
+  if (slots.contextualRef === "last") {
+    return {
+      status: "unique",
+      goal: targetGoal,
+      step: targetGoal.steps[targetGoal.steps.length - 1],
+    };
+  }
+
+  if (targetGoal.steps.length === 1) {
+    return { status: "unique", goal: targetGoal, step: targetGoal.steps[0] };
+  }
+
+  return {
+    status: "ambiguous",
+    missingField: "target_step",
+    options: targetGoal.steps.map((s, idx) => ({
+      index: idx + 1,
+      id: s.id,
+      label: s.title,
+      kind: "step",
+      parentId: targetGoal.id,
+    })),
+    message: `L'obiettivo "${targetGoal.title}" ha ${targetGoal.steps.length} passaggi. Quale vuoi aggiornare?`,
+  };
+}
+
+function resolvePlanTask(params: {
+  plans: ReadonlyArray<PersonalPlan>;
+  slots: ConversationalExtractedSlots;
+}):
+  | { status: "unique"; plan: PersonalPlan; task: PlanTask }
+  | { status: "not_found"; message: string }
+  | { status: "invalid_contextual_reference"; message: string }
+  | {
+      status: "ambiguous";
+      missingField: "target_plan" | "target_task";
+      options: PendingClarificationOption[];
+      message: string;
+    } {
+  const { plans, slots } = params;
+  if (plans.length === 0) {
+    return { status: "not_found", message: "Non risultano piani salvati." };
+  }
+
+  if (slots.resolvedSubItemId) {
+    const parentPlans = slots.resolvedTargetId
+      ? plans.filter((p) => p.id === slots.resolvedTargetId)
+      : plans;
+    for (const p of parentPlans) {
+      const found = p.tasks.find((t) => t.id === slots.resolvedSubItemId);
+      if (found) return { status: "unique", plan: p, task: found };
+    }
+    return {
+      status: "not_found",
+      message: "L'attività selezionata non è più presente nel piano.",
+    };
+  }
+
+  if (!slots.resolvedTargetId && !slots.targetPlanHint && slots.taskTitle) {
+    const pairs: Array<{ plan: PersonalPlan; task: PlanTask }> = [];
+    for (const p of plans) {
+      const matchedTasks = matchByHint(p.tasks, slots.taskTitle, (t) => t.title);
+      for (const t of matchedTasks) {
+        pairs.push({ plan: p, task: t });
+      }
+    }
+    if (pairs.length === 1) {
+      return { status: "unique", plan: pairs[0].plan, task: pairs[0].task };
+    }
+    if (pairs.length > 1) {
+      return {
+        status: "ambiguous",
+        missingField: "target_task",
+        options: pairs.map((pair, idx) => ({
+          index: idx + 1,
+          id: pair.task.id,
+          label: `${pair.task.title} (${pair.plan.title})`,
+          kind: "task",
+          parentId: pair.plan.id,
+          status: pair.task.status,
+        })),
+        message: `Ho trovato più attività compatibili con "${slots.taskTitle}". Quale vuoi aggiornare?`,
+      };
+    }
+    return {
+      status: "not_found",
+      message: `Non ho trovato nessuna attività corrispondente a "${slots.taskTitle}" nei tuoi piani.`,
+    };
+  }
+
+  const planMatch = resolveCollectionTarget({
+    items: plans,
+    resolvedId: slots.resolvedTargetId,
+    hint: slots.targetPlanHint,
+    selectionIndex: slots.targetPlanHint ? slots.selectionIndex : undefined,
+    contextualRef: slots.targetPlanHint ? slots.contextualRef : undefined,
+    getLabel: (p) => p.title,
+    getStatus: (p) => p.status,
+    activeStatusValue: "active",
+    pausedStatusValue: "paused",
+    nounSingular: "piano",
+    nounPlural: "piani",
+  });
+
+  if (planMatch.status === "not_found" || planMatch.status === "invalid_contextual_reference") {
+    return planMatch;
+  }
+  if (planMatch.status === "ambiguous") {
+    return {
+      status: "ambiguous",
+      missingField: "target_plan",
+      options: planToOptions(planMatch.items),
+      message: planMatch.message,
+    };
+  }
+
+  const targetPlan = planMatch.item;
+  if (targetPlan.tasks.length === 0) {
+    return {
+      status: "not_found",
+      message: `Il piano "${targetPlan.title}" non contiene attività.`,
+    };
+  }
+
+  if (slots.selectionIndex !== undefined && !slots.taskTitle) {
+    const idx = slots.selectionIndex - 1;
+    if (idx < 0 || idx >= targetPlan.tasks.length) {
+      return {
+        status: "invalid_contextual_reference",
+        message: `Hai indicato l'attività ${slots.selectionIndex}, ma "${targetPlan.title}" ha solo ${targetPlan.tasks.length} attività.`,
+      };
+    }
+    return { status: "unique", plan: targetPlan, task: targetPlan.tasks[idx] };
+  }
+
+  if (slots.taskTitle) {
+    const matched = matchByHint(targetPlan.tasks, slots.taskTitle, (t) => t.title);
+    if (matched.length === 0) {
+      return {
+        status: "not_found",
+        message: `Non ho trovato l'attività "${slots.taskTitle}" nel piano "${targetPlan.title}".`,
+      };
+    }
+    if (matched.length === 1) {
+      return { status: "unique", plan: targetPlan, task: matched[0] };
+    }
+    return {
+      status: "ambiguous",
+      missingField: "target_task",
+      options: matched.map((t, idx) => ({
+        index: idx + 1,
+        id: t.id,
+        label: t.title,
+        kind: "task",
+        parentId: targetPlan.id,
+        status: t.status,
+      })),
+      message: `Più attività di "${targetPlan.title}" corrispondono a "${slots.taskTitle}". Quale intendi?`,
+    };
+  }
+
+  if (slots.contextualRef === "first") {
+    return { status: "unique", plan: targetPlan, task: targetPlan.tasks[0] };
+  }
+  if (slots.contextualRef === "last") {
+    return {
+      status: "unique",
+      plan: targetPlan,
+      task: targetPlan.tasks[targetPlan.tasks.length - 1],
+    };
+  }
+
+  if (targetPlan.tasks.length === 1) {
+    return { status: "unique", plan: targetPlan, task: targetPlan.tasks[0] };
+  }
+
+  return {
+    status: "ambiguous",
+    missingField: "target_task",
+    options: targetPlan.tasks.map((t, idx) => ({
+      index: idx + 1,
+      id: t.id,
+      label: t.title,
+      kind: "task",
+      parentId: targetPlan.id,
+      status: t.status,
+    })),
+    message: `Il piano "${targetPlan.title}" ha ${targetPlan.tasks.length} attività. Quale vuoi aggiornare?`,
+  };
+}
+
+/**
+ * Risolutore deterministico delle entità reali V2.1.
+ * Opera esclusivamente in sola lettura sugli array GrowthGoal[] e PersonalPlan[] forniti in ingresso,
+ * senza alcun effetto collaterale, scrittura o invenzione di ID/titoli.
+ */
+export function resolveConversationalEntities(
+  input: ResolveConversationalEntitiesInput
+): EntityResolutionOutcome {
+  const { parsed, goals, plans, pendingClarification } = input;
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const slots: ConversationalExtractedSlots = { ...parsed.slots };
+  const intent = parsed.intent;
+
+  // ==================== 1. INTENTI DI LETTURA ====================
+  if (
+    intent === "READ_GOALS" ||
+    intent === "READ_PLANS" ||
+    intent === "READ_PROGRESS_SUMMARY" ||
+    intent === "READ_TIMELINE" ||
+    intent === "READ_WEEKLY_REFLECTION"
+  ) {
+    if (intent === "READ_GOALS" && (slots.targetGoalHint || slots.selectionIndex !== undefined)) {
+      const match = resolveCollectionTarget({
+        items: goals,
+        hint: slots.targetGoalHint,
+        selectionIndex: slots.selectionIndex,
+        getLabel: (g) => g.title,
+        getStatus: (g) => g.status,
+        activeStatusValue: "attivo",
+        pausedStatusValue: "in_pausa",
+        nounSingular: "obiettivo",
+        nounPlural: "obiettivi",
+      });
+      if (match.status === "not_found" || match.status === "invalid_contextual_reference") {
+        return {
+          status: match.status,
+          intent,
+          domain: parsed.domain,
+          slots,
+          message: match.message,
+        };
+      }
+      if (match.status === "unique") {
+        return {
+          status: "resolved_read",
+          intent,
+          domain: parsed.domain,
+          slots,
+          target: { kind: "goal", goal: match.item },
+          message: `Obiettivo "${match.item.title}" individuato per la consultazione.`,
+        };
+      }
+    }
+
+    if (intent === "READ_PLANS" && (slots.targetPlanHint || slots.selectionIndex !== undefined)) {
+      const match = resolveCollectionTarget({
+        items: plans,
+        hint: slots.targetPlanHint,
+        selectionIndex: slots.selectionIndex,
+        getLabel: (p) => p.title,
+        getStatus: (p) => p.status,
+        activeStatusValue: "active",
+        pausedStatusValue: "paused",
+        nounSingular: "piano",
+        nounPlural: "piani",
+      });
+      if (match.status === "not_found" || match.status === "invalid_contextual_reference") {
+        return {
+          status: match.status,
+          intent,
+          domain: parsed.domain,
+          slots,
+          message: match.message,
+        };
+      }
+      if (match.status === "unique") {
+        return {
+          status: "resolved_read",
+          intent,
+          domain: parsed.domain,
+          slots,
+          target: { kind: "plan", plan: match.item },
+          message: `Piano "${match.item.title}" individuato per la consultazione.`,
+        };
+      }
+    }
+
+    return {
+      status: "resolved_read",
+      intent,
+      domain: parsed.domain,
+      slots,
+      message: `Consultazione ${intent} pronta sui dati reali correnti.`,
+    };
+  }
+
+  // ==================== 2. CREAZIONE OBIETTIVO / PIANO ====================
+  if (intent === "CREATE_GOAL") {
+    if (!slots.title?.trim()) {
+      const clarificationQuestion = "Come vuoi chiamare il nuovo obiettivo?";
+      return {
+        status: "insufficient_parameters",
+        intent,
+        domain: "goal",
+        slots,
+        missingField: "goal_title",
+        clarificationState: buildClarificationState({
+          parsed,
+          missingField: "goal_title",
+          slots,
+          previousClarification: pendingClarification,
+          nowIso,
+        }),
+        clarificationQuestion,
+        message: clarificationQuestion,
+      };
+    }
+    return {
+      status: "resolved_unique",
+      intent,
+      domain: "goal",
+      slots,
+      message: `Parametri pronti per proporre la creazione dell'obiettivo "${slots.title}".`,
+    };
+  }
+
+  if (intent === "CREATE_PLAN") {
+    if (!slots.title?.trim()) {
+      const clarificationQuestion =
+        "Qual è l'obiettivo o il tema del nuovo piano che vuoi creare?";
+      return {
+        status: "insufficient_parameters",
+        intent,
+        domain: "plan",
+        slots,
+        missingField: "plan_goal",
+        clarificationState: buildClarificationState({
+          parsed,
+          missingField: "plan_goal",
+          slots,
+          previousClarification: pendingClarification,
+          nowIso,
+        }),
+        clarificationQuestion,
+        message: clarificationQuestion,
+      };
+    }
+    return {
+      status: "resolved_unique",
+      intent,
+      domain: "plan",
+      slots,
+      message: `Parametri pronti per proporre la creazione del piano "${slots.title}".`,
+    };
+  }
+
+  // ==================== 3. PASSAGGI OBIETTIVI ====================
+  if (intent === "TOGGLE_GOAL_STEP") {
+    const stepRes = resolveGoalStep({ goals, slots });
+    if (stepRes.status === "not_found" || stepRes.status === "invalid_contextual_reference") {
+      return {
+        status: stepRes.status,
+        intent,
+        domain: "goal",
+        slots,
+        message: stepRes.message,
+      };
+    }
+    if (stepRes.status === "ambiguous") {
+      const clarificationQuestion = `${stepRes.message}\n${formatOptionsList(stepRes.options)}`;
+      return {
+        status: "ambiguous",
+        intent,
+        domain: "goal",
+        slots,
+        candidates: stepRes.options,
+        missingField: stepRes.missingField,
+        clarificationState: buildClarificationState({
+          parsed,
+          missingField: stepRes.missingField,
+          slots,
+          options: stepRes.options,
+          previousClarification: pendingClarification,
+          nowIso,
+        }),
+        clarificationQuestion,
+        message: clarificationQuestion,
+      };
+    }
+    return {
+      status: "resolved_unique",
+      intent,
+      domain: "goal",
+      slots: {
+        ...slots,
+        resolvedTargetId: stepRes.goal.id,
+        resolvedSubItemId: stepRes.step.id,
+      },
+      target: { kind: "goal_step", goal: stepRes.goal, step: stepRes.step },
+      message: `Passaggio "${stepRes.step.title}" dell'obiettivo "${stepRes.goal.title}" individuato.`,
+    };
+  }
+
+  // ==================== 4. OBIETTIVI (EDIT / STATUS / ADD_STEP / DELETE) ====================
+  if (
+    intent === "EDIT_GOAL" ||
+    intent === "SET_GOAL_STATUS" ||
+    intent === "ADD_GOAL_STEP" ||
+    intent === "DELETE_GOAL"
+  ) {
+    const goalMatch = resolveCollectionTarget({
+      items: goals,
+      resolvedId: slots.resolvedTargetId,
+      hint: slots.targetGoalHint,
+      selectionIndex: slots.selectionIndex,
+      contextualRef: slots.contextualRef,
+      getLabel: (g) => g.title,
+      getStatus: (g) => g.status,
+      activeStatusValue: "attivo",
+      pausedStatusValue: "in_pausa",
+      nounSingular: "obiettivo",
+      nounPlural: "obiettivi",
+    });
+
+    if (
+      goalMatch.status === "not_found" ||
+      goalMatch.status === "invalid_contextual_reference"
+    ) {
+      return {
+        status: goalMatch.status,
+        intent,
+        domain: "goal",
+        slots,
+        message: goalMatch.message,
+      };
+    }
+
+    if (goalMatch.status === "ambiguous") {
+      const options = goalToOptions(goalMatch.items);
+      const clarificationQuestion = `${goalMatch.message}\n${formatOptionsList(options)}`;
+      return {
+        status: "ambiguous",
+        intent,
+        domain: "goal",
+        slots,
+        candidates: options,
+        missingField: "target_goal",
+        clarificationState: buildClarificationState({
+          parsed,
+          missingField: "target_goal",
+          slots,
+          options,
+          previousClarification: pendingClarification,
+          nowIso,
+        }),
+        clarificationQuestion,
+        message: clarificationQuestion,
+      };
+    }
+
+    const goal = goalMatch.item;
+    const nextSlots: ConversationalExtractedSlots = {
+      ...slots,
+      resolvedTargetId: goal.id,
+      targetGoalHint: goal.title,
+    };
+
+    if (intent === "ADD_GOAL_STEP" && !nextSlots.stepTitle?.trim()) {
+      const clarificationQuestion = `Quale nuovo passaggio vuoi aggiungere all'obiettivo "${goal.title}"?`;
+      return {
+        status: "insufficient_parameters",
+        intent,
+        domain: "goal",
+        slots: nextSlots,
+        target: { kind: "goal", goal },
+        missingField: "step_title",
+        clarificationState: buildClarificationState({
+          parsed,
+          missingField: "step_title",
+          slots: nextSlots,
+          previousClarification: pendingClarification,
+          nowIso,
+        }),
+        clarificationQuestion,
+        message: clarificationQuestion,
+      };
+    }
+
+    if (intent === "EDIT_GOAL" && !nextSlots.newTitle?.trim() && !nextSlots.newDescription?.trim()) {
+      const clarificationQuestion = `Come vuoi modificare l'obiettivo "${goal.title}" (nuovo titolo o nuova descrizione)?`;
+      return {
+        status: "insufficient_parameters",
+        intent,
+        domain: "goal",
+        slots: nextSlots,
+        target: { kind: "goal", goal },
+        missingField: "edit_changes",
+        clarificationState: buildClarificationState({
+          parsed,
+          missingField: "edit_changes",
+          slots: nextSlots,
+          previousClarification: pendingClarification,
+          nowIso,
+        }),
+        clarificationQuestion,
+        message: clarificationQuestion,
+      };
+    }
+
+    if (intent === "SET_GOAL_STATUS" && !nextSlots.goalStatus) {
+      const clarificationQuestion = `In quale stato vuoi impostare l'obiettivo "${goal.title}" (attivo, in pausa o completato)?`;
+      return {
+        status: "insufficient_parameters",
+        intent,
+        domain: "goal",
+        slots: nextSlots,
+        target: { kind: "goal", goal },
+        missingField: "goal_status",
+        clarificationState: buildClarificationState({
+          parsed,
+          missingField: "goal_status",
+          slots: nextSlots,
+          previousClarification: pendingClarification,
+          nowIso,
+        }),
+        clarificationQuestion,
+        message: clarificationQuestion,
+      };
+    }
+
+    return {
+      status: "resolved_unique",
+      intent,
+      domain: "goal",
+      slots: nextSlots,
+      target: { kind: "goal", goal },
+      message: `Obiettivo "${goal.title}" individuato in modo univoco.`,
+    };
+  }
+
+  // ==================== 5. ATTIVITÀ DEI PIANI ====================
+  if (intent === "TRANSITION_PLAN_TASK") {
+    const taskRes = resolvePlanTask({ plans, slots });
+    if (taskRes.status === "not_found" || taskRes.status === "invalid_contextual_reference") {
+      return {
+        status: taskRes.status,
+        intent,
+        domain: "plan",
+        slots,
+        message: taskRes.message,
+      };
+    }
+    if (taskRes.status === "ambiguous") {
+      const clarificationQuestion = `${taskRes.message}\n${formatOptionsList(taskRes.options)}`;
+      return {
+        status: "ambiguous",
+        intent,
+        domain: "plan",
+        slots,
+        candidates: taskRes.options,
+        missingField: taskRes.missingField,
+        clarificationState: buildClarificationState({
+          parsed,
+          missingField: taskRes.missingField,
+          slots,
+          options: taskRes.options,
+          previousClarification: pendingClarification,
+          nowIso,
+        }),
+        clarificationQuestion,
+        message: clarificationQuestion,
+      };
+    }
+
+    const nextSlots: ConversationalExtractedSlots = {
+      ...slots,
+      resolvedTargetId: taskRes.plan.id,
+      resolvedSubItemId: taskRes.task.id,
+    };
+
+    if (!nextSlots.taskStatus) {
+      const clarificationQuestion = `In quale stato vuoi impostare l'attività "${taskRes.task.title}" del piano "${taskRes.plan.title}"?`;
+      return {
+        status: "insufficient_parameters",
+        intent,
+        domain: "plan",
+        slots: nextSlots,
+        target: { kind: "plan_task", plan: taskRes.plan, task: taskRes.task },
+        missingField: "task_status",
+        clarificationState: buildClarificationState({
+          parsed,
+          missingField: "task_status",
+          slots: nextSlots,
+          previousClarification: pendingClarification,
+          nowIso,
+        }),
+        clarificationQuestion,
+        message: clarificationQuestion,
+      };
+    }
+
+    return {
+      status: "resolved_unique",
+      intent,
+      domain: "plan",
+      slots: nextSlots,
+      target: { kind: "plan_task", plan: taskRes.plan, task: taskRes.task },
+      message: `Attività "${taskRes.task.title}" del piano "${taskRes.plan.title}" individuata.`,
+    };
+  }
+
+  // ==================== 6. PIANI (EDIT / PAUSE / RECALCULATE / DELETE) ====================
+  // Per TOGGLE_PLAN_PAUSE con più piani e senza hint esplicito, filtriamo per stato compatibile quando richiesto pause/resume
+  let planPool: ReadonlyArray<PersonalPlan> = plans;
+  if (
+    intent === "TOGGLE_PLAN_PAUSE" &&
+    !slots.resolvedTargetId &&
+    !slots.targetPlanHint &&
+    slots.selectionIndex === undefined &&
+    plans.length > 0
+  ) {
+    if (slots.planPauseAction === "pause") {
+      const pausable = plans.filter((p) => p.status === "active");
+      if (pausable.length === 0) {
+        return {
+          status: "invalid_contextual_reference",
+          intent,
+          domain: "plan",
+          slots,
+          message: "Non risultano piani attivi da mettere in pausa.",
+        };
+      }
+      planPool = pausable;
+    } else if (slots.planPauseAction === "resume") {
+      const resumable = plans.filter((p) => p.status === "paused");
+      if (resumable.length === 0) {
+        return {
+          status: "invalid_contextual_reference",
+          intent,
+          domain: "plan",
+          slots,
+          message: "Non risultano piani in pausa da riprendere.",
+        };
+      }
+      planPool = resumable;
+    }
+  }
+
+  const planMatch = resolveCollectionTarget({
+    items: planPool,
+    resolvedId: slots.resolvedTargetId,
+    hint: slots.targetPlanHint,
+    selectionIndex: slots.selectionIndex,
+    contextualRef: slots.contextualRef,
+    getLabel: (p) => p.title,
+    getStatus: (p) => p.status,
+    activeStatusValue: "active",
+    pausedStatusValue: "paused",
+    nounSingular: "piano",
+    nounPlural: "piani",
+  });
+
+  if (
+    planMatch.status === "not_found" ||
+    planMatch.status === "invalid_contextual_reference"
+  ) {
+    return {
+      status: planMatch.status,
+      intent,
+      domain: "plan",
+      slots,
+      message: planMatch.message,
+    };
+  }
+
+  if (planMatch.status === "ambiguous") {
+    const options = planToOptions(planMatch.items);
+    const clarificationQuestion = `${planMatch.message}\n${formatOptionsList(options)}`;
+    return {
+      status: "ambiguous",
+      intent,
+      domain: "plan",
+      slots,
+      candidates: options,
+      missingField: "target_plan",
+      clarificationState: buildClarificationState({
+        parsed,
+        missingField: "target_plan",
+        slots,
+        options,
+        previousClarification: pendingClarification,
+        nowIso,
+      }),
+      clarificationQuestion,
+      message: clarificationQuestion,
+    };
+  }
+
+  const plan = planMatch.item;
+  const nextSlots: ConversationalExtractedSlots = {
+    ...slots,
+    resolvedTargetId: plan.id,
+    targetPlanHint: plan.title,
+  };
+
+  if (
+    intent === "EDIT_PLAN" &&
+    !nextSlots.newTitle?.trim() &&
+    !nextSlots.newDescription?.trim() &&
+    nextSlots.dailyMinutesLimit === undefined
+  ) {
+    const clarificationQuestion = `Cosa vuoi modificare nel piano "${plan.title}" (titolo, risultato desiderato o minuti giornalieri)?`;
+    return {
+      status: "insufficient_parameters",
+      intent,
+      domain: "plan",
+      slots: nextSlots,
+      target: { kind: "plan", plan },
+      missingField: "edit_changes",
+      clarificationState: buildClarificationState({
+        parsed,
+        missingField: "edit_changes",
+        slots: nextSlots,
+        previousClarification: pendingClarification,
+        nowIso,
+      }),
+      clarificationQuestion,
+      message: clarificationQuestion,
+    };
+  }
+
+  return {
+    status: "resolved_unique",
+    intent,
+    domain: "plan",
+    slots: nextSlots,
+    target: { kind: "plan", plan },
+    message: `Piano "${plan.title}" individuato in modo univoco.`,
+  };
+}
