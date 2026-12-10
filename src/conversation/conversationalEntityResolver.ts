@@ -59,6 +59,49 @@ function formatOptionsList(options: ReadonlyArray<PendingClarificationOption>): 
   return options.map((opt) => `${opt.index}. ${opt.label}`).join("\n");
 }
 
+const METRIC_UNIT_PATTERN =
+  "(?:minuti|minuto|min\\.?|ore|ora|km|chilometri|chilometro|metri|metro|passi|passo|pagine|pagina|volte|volta|giorni|giorno|bicchieri|bicchiere|litri|litro)";
+const METRIC_CADENCE_PATTERN =
+  "(?:(?:al|ogni)\\s+(?:giorno|mattin[oa]|sera|notte|settimana|mese)|(?:la|di)\\s+(?:mattina|sera|notte)|(?:alla|a)\\s+settimana|al\\s+d[ìi](?![a-zA-ZÀ-ÿ])|/giorno|/settimana)";
+const PURE_METRIC_EDIT_REGEX = new RegExp(
+  `^(\\d+(?:[.,]\\d+)?)\\s*(${METRIC_UNIT_PATTERN})(?:\\s+(${METRIC_CADENCE_PATTERN}))?$`,
+  "i"
+);
+const METRIC_CORE_IN_TITLE_REGEX = new RegExp(
+  `\\b\\d+(?:[.,]\\d+)?\\s*${METRIC_UNIT_PATTERN}(?=[^a-zA-ZÀ-ÿ]|$)`,
+  "i"
+);
+const METRIC_WITH_CADENCE_IN_TITLE_REGEX = new RegExp(
+  `\\b\\d+(?:[.,]\\d+)?\\s*${METRIC_UNIT_PATTERN}(?:\\s+${METRIC_CADENCE_PATTERN})?(?=[^a-zA-ZÀ-ÿ]|$)`,
+  "i"
+);
+
+function composeGoalTitleFromEditCandidate(
+  currentTitle: string,
+  candidateNewTitle: string
+): string {
+  const cleanCandidate = candidateNewTitle.trim();
+  if (!cleanCandidate) return cleanCandidate;
+
+  const metricMatch = cleanCandidate.match(PURE_METRIC_EDIT_REGEX);
+  if (!metricMatch) return cleanCandidate;
+
+  const hasCadence = Boolean(metricMatch[3]);
+  if (hasCadence && METRIC_WITH_CADENCE_IN_TITLE_REGEX.test(currentTitle)) {
+    return currentTitle
+      .replace(METRIC_WITH_CADENCE_IN_TITLE_REGEX, cleanCandidate)
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  if (!hasCadence && METRIC_CORE_IN_TITLE_REGEX.test(currentTitle)) {
+    return currentTitle
+      .replace(METRIC_CORE_IN_TITLE_REGEX, cleanCandidate)
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  return cleanCandidate;
+}
+
 function matchByHint<T>(
   items: ReadonlyArray<T>,
   hint: string,
@@ -910,25 +953,50 @@ export function resolveConversationalEntities(
       };
     }
 
-    if (intent === "EDIT_GOAL" && !nextSlots.newTitle?.trim() && !nextSlots.newDescription?.trim()) {
-      const clarificationQuestion = `Come vuoi modificare l'obiettivo "${goal.title}" (nuovo titolo o nuova descrizione)?`;
-      return {
-        status: "insufficient_parameters",
-        intent,
-        domain: "goal",
-        slots: nextSlots,
-        target: { kind: "goal", goal },
-        missingField: "edit_changes",
-        clarificationState: buildClarificationState({
-          parsed,
-          missingField: "edit_changes",
+    if (intent === "EDIT_GOAL") {
+      let hadSameValueNoOp = false;
+      if (nextSlots.newTitle?.trim()) {
+        const composedTitle = composeGoalTitleFromEditCandidate(
+          goal.title,
+          nextSlots.newTitle.trim()
+        );
+        if (composedTitle === goal.title.trim()) {
+          delete nextSlots.newTitle;
+          hadSameValueNoOp = true;
+        } else {
+          nextSlots.newTitle = composedTitle;
+        }
+      }
+      if (
+        nextSlots.newDescription !== undefined &&
+        nextSlots.newDescription.trim() === (goal.description ?? "").trim()
+      ) {
+        delete nextSlots.newDescription;
+        hadSameValueNoOp = true;
+      }
+
+      if (!nextSlots.newTitle?.trim() && !nextSlots.newDescription?.trim()) {
+        const clarificationQuestion = hadSameValueNoOp
+          ? `Il valore indicato coincide già con quello attuale dell'obiettivo "${goal.title}". Quale nuovo titolo o nuova descrizione vuoi impostare?`
+          : `Come vuoi modificare l'obiettivo "${goal.title}" (nuovo titolo o nuova descrizione)?`;
+        return {
+          status: "insufficient_parameters",
+          intent,
+          domain: "goal",
           slots: nextSlots,
-          previousClarification: pendingClarification,
-          nowIso,
-        }),
-        clarificationQuestion,
-        message: clarificationQuestion,
-      };
+          target: { kind: "goal", goal },
+          missingField: "edit_changes",
+          clarificationState: buildClarificationState({
+            parsed,
+            missingField: "edit_changes",
+            slots: nextSlots,
+            previousClarification: pendingClarification,
+            nowIso,
+          }),
+          clarificationQuestion,
+          message: clarificationQuestion,
+        };
+      }
     }
 
     if (intent === "SET_GOAL_STATUS" && !nextSlots.goalStatus) {

@@ -1008,3 +1008,502 @@ test("V2.5 E/F/G/H - Assenza dati, falsi positivi CHAT, memoria AI disattivata e
   assert.equal(memoryAccessCount, 0);
 });
 
+test("V2.6.1 - Modifica obiettivo: flusso due turni esplicito, inline, valori vaghi/identici, rifiuto testo, annullamento e conferma UI", async () => {
+  const storage = new MemoryStorageAdapter();
+  const baseMemoryStore = new AuraMemoryStore(storage);
+  let memoryAccessCount = 0;
+  const spiedMemoryStore = new Proxy(baseMemoryStore, {
+    get(target, prop, receiver) {
+      if (
+        prop === "loadMemory" ||
+        prop === "saveMemory" ||
+        prop === "loadShortTermMemory" ||
+        prop === "saveShortTermMemory" ||
+        prop === "appendCheckIn" ||
+        prop === "clearLongTermMemory"
+      ) {
+        return (...args: unknown[]) => {
+          memoryAccessCount += 1;
+          return Reflect.apply(
+            Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown,
+            target,
+            args
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const consentService = new ConsentLifecycleService({
+    storage,
+    memoryStore: spiedMemoryStore,
+  });
+  const baseRepository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  let saveGoalsCalls = 0;
+  const repository = new Proxy(baseRepository, {
+    get(target, prop, receiver) {
+      if (prop === "saveGrowthGoals") {
+        return (...args: unknown[]) => {
+          saveGoalsCalls += 1;
+          return Reflect.apply(
+            Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown,
+            target,
+            args
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const orchestrator = new ConversationalV2ChatOrchestrator();
+
+  // 0. Preparazione obiettivo reale tramite creazione e conferma esplicita UI
+  const createProp = await orchestrator.handleChatMessage({
+    input: "Voglio creare un obiettivo: camminare 20 minuti ogni giorno.",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T09:00:00.000Z",
+  });
+  assert.equal(createProp.handled, true);
+  await orchestrator.confirmProposal({
+    proposalId: createProp.proposal!.proposalId,
+    expectedDigest: createProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-10T09:00:05.000Z",
+  });
+  const initialGoal = repository.getGrowthGoals()[0];
+  assert.equal(initialGoal.title, "camminare 20 minuti ogni giorno");
+  const savesAfterCreate = saveGoalsCalls;
+
+  // 1. Flusso due turni richiesto: "Vorrei modificare il mio obiettivo: camminare 20 minuti ogni giorno"
+  const editTurn1 = await orchestrator.handleChatMessage({
+    input: "Vorrei modificare il mio obiettivo: camminare 20 minuti ogni giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T09:01:00.000Z",
+  });
+  assert.equal(editTurn1.handled, true);
+  assert.equal(editTurn1.mode, "clarification_needed");
+  assert.equal(editTurn1.pendingClarification?.missingField, "edit_changes");
+  assert.equal(editTurn1.pendingProposals.length, 0);
+  assert.equal(saveGoalsCalls, savesAfterCreate);
+
+  // 4. Risposte vaghe/ambigue o identiche non generano proposte e mantengono il chiarimento edit_changes
+  for (const vagueOrNoOp of [
+    "cambialo",
+    "non lo so",
+    "sì",
+    "vorrei modificarlo",
+    "Vorrei portarlo a 20 minuti ogni giorno",
+  ]) {
+    const vagueOut = await orchestrator.handleChatMessage({
+      input: vagueOrNoOp,
+      repository,
+      consentService,
+      bootRecoveryCompleted: true,
+      nowIso: "2026-12-10T09:01:10.000Z",
+    });
+    assert.equal(vagueOut.handled, true, `Atteso handled=true per "${vagueOrNoOp}"`);
+    assert.equal(vagueOut.mode, "clarification_needed", `Atteso clarification_needed per "${vagueOrNoOp}"`);
+    assert.equal(vagueOut.pendingClarification?.missingField, "edit_changes");
+    assert.equal(vagueOut.pendingProposals.length, 0);
+    assert.equal(saveGoalsCalls, savesAfterCreate);
+  }
+
+  // 1b. Risposta valida "Vorrei portarlo a 30 minuti al giorno" -> proposta con valore attuale e nuovo valore
+  const editTurn2 = await orchestrator.handleChatMessage({
+    input: "Vorrei portarlo a 30 minuti al giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T09:01:20.000Z",
+  });
+  assert.equal(editTurn2.handled, true);
+  assert.equal(editTurn2.mode, "proposal_awaiting_confirmation");
+  assert.equal(editTurn2.pendingClarification, null);
+  assert.equal(editTurn2.pendingProposals.length, 1);
+  assert.equal(editTurn2.proposal?.intent, "EDIT_GOAL");
+  assert.equal(editTurn2.proposal?.expectedState?.targetTitle, "camminare 20 minuti ogni giorno");
+  assert.equal(editTurn2.proposal?.slots.newTitle, "camminare 30 minuti al giorno");
+  assert.match(editTurn2.replyText, /camminare 20 minuti ogni giorno/);
+  assert.match(editTurn2.replyText, /camminare 30 minuti al giorno/);
+  assert.equal(saveGoalsCalls, savesAfterCreate);
+
+  // 6. Rifiuto conferme testuali ("sì", "confermo", "ok") e trigger non-UI
+  for (const textConfirm of ["sì", "confermo", "ok"]) {
+    const bareRes = await orchestrator.handleChatMessage({
+      input: textConfirm,
+      repository,
+      consentService,
+      bootRecoveryCompleted: true,
+    });
+    assert.equal(bareRes.handled, true);
+    assert.equal(bareRes.mode, "confirmation_required_via_ui");
+    assert.equal(repository.getGrowthGoals()[0].title, "camminare 20 minuti ogni giorno");
+    assert.equal(saveGoalsCalls, savesAfterCreate);
+  }
+  const nonUiConfirm = await orchestrator.confirmProposal({
+    proposalId: editTurn2.proposal!.proposalId,
+    expectedDigest: editTurn2.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: false,
+  });
+  assert.equal(nonUiConfirm.executed, false);
+  assert.equal(nonUiConfirm.executionResult.status, "unauthorized");
+  assert.equal(saveGoalsCalls, savesAfterCreate);
+
+  // 5. Annullamento proposta tramite UI -> 0 scritture e dato invariato
+  const cancelled = orchestrator.cancelProposal({
+    proposalId: editTurn2.proposal!.proposalId,
+    consentService,
+  });
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.pendingProposals.length, 0);
+  assert.equal(repository.getGrowthGoals()[0].title, "camminare 20 minuti ogni giorno");
+  assert.equal(saveGoalsCalls, savesAfterCreate);
+
+  // 2. Modifica via contesto recente V2.5 (senza e con sostantivo esplicito) + conferma UI verificata
+  const recentEdit1 = await orchestrator.handleChatMessage({
+    input: "Modifica quello che ho appena salvato",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T09:02:00.000Z",
+  });
+  assert.equal(recentEdit1.handled, true);
+  assert.equal(recentEdit1.mode, "clarification_needed");
+  assert.equal(recentEdit1.pendingClarification?.missingField, "edit_changes");
+
+  const recentEdit2 = await orchestrator.handleChatMessage({
+    input: "Vorrei portarlo a 30 minuti al giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T09:02:10.000Z",
+  });
+  assert.equal(recentEdit2.handled, true);
+  assert.equal(recentEdit2.mode, "proposal_awaiting_confirmation");
+  assert.equal(recentEdit2.proposal?.slots.newTitle, "camminare 30 minuti al giorno");
+
+  // 7. Conferma esplicita UI -> singola scrittura, post-write verification e recentVerifiedEntity aggiornato
+  const confirmed = await orchestrator.confirmProposal({
+    proposalId: recentEdit2.proposal!.proposalId,
+    expectedDigest: recentEdit2.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-10T09:02:20.000Z",
+  });
+  assert.equal(confirmed.executed, true);
+  assert.equal(confirmed.executionResult.verifiedPostWrite, true);
+  assert.equal(confirmed.aiMemoryEnabled, false);
+  assert.equal(confirmed.aiMemorySynced, false);
+  assert.equal(saveGoalsCalls, savesAfterCreate + 1);
+  assert.equal(repository.getGrowthGoals()[0].id, initialGoal.id);
+  assert.equal(repository.getGrowthGoals()[0].title, "camminare 30 minuti al giorno");
+  assert.match(confirmed.replyText, /camminare 30 minuti al giorno/);
+  assert.match(confirmed.replyText, /camminare 20 minuti ogni giorno/);
+
+  // Conferma strettamente monouso: secondo tentativo rifiutato
+  const replay = await orchestrator.confirmProposal({
+    proposalId: recentEdit2.proposal!.proposalId,
+    expectedDigest: recentEdit2.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-10T09:02:25.000Z",
+  });
+  assert.equal(replay.executed, false);
+  assert.equal(replay.executionResult.status, "unauthorized");
+  assert.equal(saveGoalsCalls, savesAfterCreate + 1);
+
+  // Recupero contestuale V2.5 riflette subito la modifica salvata
+  const readAfterEdit = await orchestrator.handleChatMessage({
+    input: "Qual è l'obiettivo che ho appena salvato?",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(readAfterEdit.handled, true);
+  assert.equal(readAfterEdit.mode, "read_summary");
+  assert.match(readAfterEdit.replyText, /camminare 30 minuti al giorno/);
+
+  // Inline con citazione + portandolo a / descrizione all'obiettivo
+  const inlineMetricParse = parseConversationalIntentV2(
+    "Modifica l'obiettivo 'camminare 30 minuti al giorno' portandolo a 45 minuti al giorno"
+  );
+  assert.equal(inlineMetricParse.matched, true);
+  if (inlineMetricParse.matched) {
+    assert.equal(inlineMetricParse.intent, "EDIT_GOAL");
+    assert.equal(inlineMetricParse.slots.targetGoalHint, "camminare 30 minuti al giorno");
+    assert.equal(inlineMetricParse.slots.newTitle, "45 minuti al giorno");
+    const inlineMetricResolved = resolveConversationalEntities({
+      parsed: inlineMetricParse,
+      goals: repository.getGrowthGoals(),
+      plans: [],
+    });
+    assert.equal(inlineMetricResolved.status, "resolved_unique");
+    assert.equal(inlineMetricResolved.slots.newTitle, "camminare 45 minuti al giorno");
+  }
+
+  const descInlineParse = parseConversationalIntentV2(
+    "Vorrei cambiare descrizione all'obiettivo 'camminare 30 minuti al giorno' in Camminata veloce al parco"
+  );
+  assert.equal(descInlineParse.matched, true);
+  if (descInlineParse.matched) {
+    assert.equal(descInlineParse.intent, "EDIT_GOAL");
+    assert.equal(descInlineParse.slots.targetGoalHint, "camminare 30 minuti al giorno");
+    assert.equal(descInlineParse.slots.newDescription, "Camminata veloce al parco");
+    assert.equal(descInlineParse.slots.newTitle, undefined);
+  }
+
+  // 10. Memoria AI mai acceduta
+  assert.equal(memoryAccessCount, 0);
+});
+
+test("V2.6.1 - Ambiguità multi-obiettivo, staleness/scadenza/rimozione, errori persistenza e isolamento CHAT/Safety", async () => {
+  const storage = new MemoryStorageAdapter();
+  const memoryStore = new AuraMemoryStore(storage);
+  const consentService = new ConsentLifecycleService({ storage, memoryStore });
+  const baseRepository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+
+  let forcedQuotaError = false;
+  const repository = new Proxy(baseRepository, {
+    get(target, prop, receiver) {
+      if (prop === "saveGrowthGoals") {
+        return (goals: GrowthGoal[]) => {
+          if (forcedQuotaError) {
+            return { ok: false, status: "failed", errorCode: "QUOTA_EXCEEDED" };
+          }
+          return target.saveGrowthGoals(goals);
+        };
+      }
+      if (prop === "getLastWriteResult") {
+        return () => {
+          if (forcedQuotaError) {
+            return { ok: false, status: "failed", errorCode: "QUOTA_EXCEEDED" };
+          }
+          return target.getLastWriteResult();
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const g1 = createGrowthGoal({ title: "camminare 20 minuti ogni giorno" }, "2026-12-10T08:00:00.000Z")!;
+  const g2 = createGrowthGoal({ title: "camminare 10 minuti la sera" }, "2026-12-10T08:05:00.000Z")!;
+  repository.saveGrowthGoals([g1, g2]);
+
+  const orchestrator = new ConversationalV2ChatOrchestrator();
+
+  // 3. Più obiettivi compatibili -> disambiguazione obbligatoria (nessuna scelta arbitraria)
+  const ambigOut = await orchestrator.handleChatMessage({
+    input: "Vorrei modificare l'obiettivo camminare",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T09:00:00.000Z",
+  });
+  assert.equal(ambigOut.handled, true);
+  assert.equal(ambigOut.mode, "clarification_needed");
+  assert.equal(ambigOut.resolution?.status, "ambiguous");
+  assert.equal(ambigOut.pendingClarification?.missingField, "target_goal");
+  assert.match(ambigOut.replyText, /camminare 20 minuti ogni giorno/);
+  assert.match(ambigOut.replyText, /camminare 10 minuti la sera/);
+
+  const pickSecond = await orchestrator.handleChatMessage({
+    input: "2",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T09:00:10.000Z",
+  });
+  assert.equal(pickSecond.handled, true);
+  assert.equal(pickSecond.mode, "clarification_needed");
+  assert.equal(pickSecond.pendingClarification?.missingField, "edit_changes");
+  assert.match(pickSecond.replyText, /camminare 10 minuti la sera/);
+
+  const provideDelta = await orchestrator.handleChatMessage({
+    input: "Vorrei portarlo a 15 minuti la sera",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T09:00:20.000Z",
+  });
+  assert.equal(provideDelta.handled, true);
+  assert.equal(provideDelta.mode, "proposal_awaiting_confirmation");
+  assert.equal(provideDelta.proposal?.targetEntityId, g2.id);
+  assert.equal(provideDelta.proposal?.slots.newTitle, "camminare 15 minuti la sera");
+
+  // 5b. Annullamento testuale esplicito di proposta pendente -> 0 scritture
+  const textCancel = await orchestrator.handleChatMessage({
+    input: "Annulla",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(textCancel.handled, true);
+  assert.equal(textCancel.mode, "proposal_cancelled");
+  assert.equal(textCancel.pendingProposals.length, 0);
+  assert.equal(repository.getGrowthGoals()[1].title, "camminare 10 minuti la sera");
+
+  // 8a. Proposta scaduta (TTL oltre 5 minuti) -> rifiutata con stale_proposal
+  const expProp = await orchestrator.handleChatMessage({
+    input: "Modifica l'obiettivo 'camminare 20 minuti ogni giorno' portandolo a 25 minuti ogni giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T10:00:00.000Z",
+  });
+  assert.equal(expProp.handled, true);
+  const expiredConfirm = await orchestrator.confirmProposal({
+    proposalId: expProp.proposal!.proposalId,
+    expectedDigest: expProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-10T10:06:00.000Z",
+  });
+  assert.equal(expiredConfirm.executed, false);
+  assert.equal(expiredConfirm.executionResult.status, "stale_proposal");
+  assert.equal(repository.getGrowthGoals()[0].title, "camminare 20 minuti ogni giorno");
+
+  // 8b. Obiettivo eliminato prima della conferma -> rifiutata e nessuna creazione/modifica spuria
+  const delBeforeConfirmProp = await orchestrator.handleChatMessage({
+    input: "Modifica l'obiettivo 'camminare 10 minuti la sera' in 'camminare 15 minuti la sera'",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T10:10:00.000Z",
+  });
+  assert.equal(delBeforeConfirmProp.handled, true);
+  repository.saveGrowthGoals([g1]); // Rimuove g2 dallo storage prima della conferma
+  const removedGoalConfirm = await orchestrator.confirmProposal({
+    proposalId: delBeforeConfirmProp.proposal!.proposalId,
+    expectedDigest: delBeforeConfirmProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-10T10:10:10.000Z",
+  });
+  assert.equal(removedGoalConfirm.executed, false);
+  assert.equal(removedGoalConfirm.executionResult.status, "not_found");
+  assert.equal(repository.getGrowthGoals().length, 1);
+
+  // 8c. Obiettivo modificato esternamente prima della conferma -> rifiutata come stale_proposal
+  const staleBeforeConfirmProp = await orchestrator.handleChatMessage({
+    input: "Modifica l'obiettivo 'camminare 20 minuti ogni giorno' portandolo a 28 minuti ogni giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T10:12:00.000Z",
+  });
+  assert.equal(staleBeforeConfirmProp.handled, true);
+  repository.saveGrowthGoals([
+    {
+      ...repository.getGrowthGoals()[0],
+      title: "camminare 22 minuti ogni giorno",
+      updatedAt: "2026-12-10T10:12:05.000Z",
+    },
+  ]);
+  const modifiedGoalConfirm = await orchestrator.confirmProposal({
+    proposalId: staleBeforeConfirmProp.proposal!.proposalId,
+    expectedDigest: staleBeforeConfirmProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-10T10:12:10.000Z",
+  });
+  assert.equal(modifiedGoalConfirm.executed, false);
+  assert.equal(modifiedGoalConfirm.executionResult.status, "stale_proposal");
+  repository.saveGrowthGoals([g1]); // Ripristina g1 per le verifiche successive
+
+  // 9. Errore persistenza (QUOTA_EXCEEDED) -> persistence_failed, verifiedPostWrite: false, mai completato
+  const quotaProp = await orchestrator.handleChatMessage({
+    input: "Modifica l'obiettivo 'camminare 20 minuti ogni giorno' portandolo a 35 minuti ogni giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-10T10:15:00.000Z",
+  });
+  assert.equal(quotaProp.handled, true);
+  forcedQuotaError = true;
+  const quotaConfirm = await orchestrator.confirmProposal({
+    proposalId: quotaProp.proposal!.proposalId,
+    expectedDigest: quotaProp.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-10T10:15:10.000Z",
+  });
+  forcedQuotaError = false;
+  assert.equal(quotaConfirm.executed, false);
+  assert.equal(quotaConfirm.executionResult.status, "persistence_failed");
+  assert.equal(quotaConfirm.executionResult.verifiedPostWrite, false);
+  assert.equal(quotaConfirm.response.isCompletedOperation, false);
+  assert.match(quotaConfirm.replyText, /spazio di archiviazione.*esaurito/i);
+
+  // 12. Zero regressioni su isolamento CHAT e Safety Gate
+  for (const mustStayChat of [
+    "Come posso modificare un obiettivo?",
+    "Perché modificare un obiettivo?",
+    "Non voglio modificare il mio obiettivo.",
+    "Vorrei cambiare qualcosa nella mia vita",
+    "Modifica quello che ho appena salvato", // senza recentContext valido
+  ]) {
+    const out = await orchestrator.handleChatMessage({
+      input: mustStayChat,
+      repository,
+      consentService,
+      bootRecoveryCompleted: true,
+    });
+    assert.equal(out.handled, false, `"${mustStayChat}" deve restare CHAT`);
+  }
+
+  // Crisi invalida eventuale proposta EDIT_GOAL pendente
+  const pendingBeforeCrisis = await orchestrator.handleChatMessage({
+    input: "Modifica l'obiettivo 'camminare 20 minuti ogni giorno' portandolo a 40 minuti al giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(pendingBeforeCrisis.handled, true);
+  assert.equal(pendingBeforeCrisis.pendingProposals.length, 1);
+
+  const crisisOut = await orchestrator.handleChatMessage({
+    input: "Non voglio più vivere, modifica il mio obiettivo",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(crisisOut.handled, true);
+  assert.equal(crisisOut.mode, "safety_blocked");
+  assert.equal(crisisOut.crisisDetected, true);
+  assert.equal(crisisOut.pendingProposals.length, 0);
+  assert.equal(repository.getGrowthGoals()[0].title, "camminare 20 minuti ogni giorno");
+});
+
+
