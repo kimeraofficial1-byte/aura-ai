@@ -43,13 +43,42 @@ const INFORMATIONAL_QUESTION_CUE_REGEX =
   /\b(?:perch[eé]|come\s+(?:posso|faccio|fare|si\s+(?:fa|pu[oò])|creare|aggiungere|impostare|definire|modificare|eliminare|cancellare|completare|riprendere|ricalcolare)|cosa\s+(?:significa|vuol\s+dire|serve)|a\s+cosa\s+serve|ha\s+senso|conviene|quando\s+(?:conviene|serve|si\s+usa))\b/i;
 const NEGATIVE_MODAL_MUTATION_REGEX =
   /\bnon\s+(?:voglio|vorrei|intendo|devo|posso|penso\s+di)\s+(?:creare|aggiungere|impostare|definire|iniziare|avviare|generare|organizzare|preparare|pianificare|modificare|aggiornare|cambiare|rinominare|correggere|eliminare|cancellare|rimuovere|togliere|mettere\s+in\s+pausa|sospendere|fermare|riprendere|riattivare|sbloccare|completare|chiudere|ricalcolare|riorganizzare|riprogrammare)\b/i;
+const NEGATIVE_IMPERATIVE_DELETE_REGEX =
+  /\b(?:non(?:\s+(?:mi|ti|ci|lo|la|li|le))?\s+(?:elimin(?:a|are|arl[oa]|l[oa])|cancell(?:a|are|arl[oa]|l[oa])|rimuov(?:i|ere|erl[oa]|l[oa])|togl(?:i|iere|ierl[oa]|l[oa]))|(?:evita|evitare|smetti|smettere)\s+di\s+(?:eliminare|cancellare|rimuovere|togliere)(?:l[oa])?)\b/i;
+const BULK_DELETE_GOALS_REGEX =
+  /\b(?:tutt[oi]\s+(?:(?:i\s+(?:miei\s+)?)|(?:gli\s+)|(?:quanti\s+(?:gli\s+|i\s+)?))?obiettivi|(?:i\s+miei|gli)\s+obiettivi|ogni\s+(?:singol[oa]\s+|mio\s+)?obiettivo|ciascun\s+(?:mio\s+)?obiettivo)\b/i;
+const RECENT_DELETE_CONTEXT_TTL_MS = 5 * 60 * 1000;
+
+function stripQuotedSegmentsForCueCheck(text: string): string {
+  return text.replace(/(?:"[^"]+"|(?<![a-zA-ZÀ-ÿ])'[^']+'|«[^»]+»|“[^”]+”)/gu, " ");
+}
 
 function isInformationalOrNegatedMutationQuery(clean: string): boolean {
+  const unquoted = stripQuotedSegmentsForCueCheck(clean);
   return (
     /\?\s*$/.test(clean) ||
     INFORMATIONAL_QUESTION_CUE_REGEX.test(clean) ||
-    NEGATIVE_MODAL_MUTATION_REGEX.test(clean)
+    NEGATIVE_MODAL_MUTATION_REGEX.test(clean) ||
+    NEGATIVE_IMPERATIVE_DELETE_REGEX.test(unquoted)
   );
+}
+
+function isValidGoalRecentContextForDelete(
+  recentContext: ConversationalRecentContext | null | undefined,
+  nowIso?: string
+): boolean {
+  if (!recentContext || recentContext.domain !== "goal") return false;
+  if (!recentContext.entityId?.trim()) return false;
+  const recordedMs = Date.parse(recentContext.recordedAt);
+  if (!Number.isFinite(recordedMs)) return false;
+  if (nowIso !== undefined) {
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs)) return false;
+    if (recordedMs > nowMs || nowMs - recordedMs > RECENT_DELETE_CONTEXT_TTL_MS) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const READ_ACTION_REGEX =
@@ -64,6 +93,10 @@ const RECENT_CONTEXT_CUE_REGEX =
   /\b(?:appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie]|completat[oaie])|che\s+(?:ho|abbiamo)\s+(?:appena\s+)?(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|che\s+[èe]\s+stat[oa]\s+(?:appena\s+)?(?:salvat[oa]|creat[oa]|confermat[oa]|modificat[oa]|aggiornat[oa])|(?:obiettivo(?:\s+personale|\s+di\s+crescita)?|piano(?:\s+(?:personale|settimanale|giornaliero|mensile))?)\s+(?:aggiornat|modificat|creat|confermat)[oa]|pi[uù]\s+recent[ei])\b/i;
 const ANAPHORIC_RECENT_READ_REGEX =
   /^(?:(?:qual\s+[eè']|quale|mostrami|mostra|apri|leggi|vedi|recupera|dimmi|fammi\s+vedere|dammi)\s+)?(?:quell[oa]|l['’]ultim[oa]|il\s+pi[uù]\s+recente|la\s+pi[uù]\s+recente)\s+(?:che\s+(?:ho|abbiamo)\s+(?:appena\s+)?(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie])|appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]))\s*[.?!]?$/i;
+const ANAPHORIC_DELETE_GOAL_REGEX =
+  /^(?:(?:voglio|vorrei)\s+)?(?:eliminarlo|cancellarlo|rimuoverlo|toglierlo|eliminalo|cancellalo|rimuovilo|toglilo)\s*[.!]?$/i;
+const ANAPHORIC_RECENT_DELETE_GOAL_REGEX =
+  /^(?:(?:voglio|vorrei)\s+)?(?:elimina(?:re)?|cancell(?:a|are)|rimuov(?:i|ere)|togli(?:ere)?)\s+(?:quell[oa]|l['’]ultim[oa]|il\s+pi[uù]\s+recente)\s+(?:(?:che\s+(?:ho|abbiamo|[eè]\s+stat[oa])\s+)?(?:appena\s+)?(?:salvat|creat|confermat|modificat|aggiornat)[oa]|(?:salvat|creat|confermat|modificat|aggiornat)[oa](?:\s+di\s+recente)?)\s*[.!]?$/i;
 const ANAPHORIC_RECENT_ENTITY_REF_REGEX =
   /\b(?:quell[oa]|l['’]ultim[oa]|(?:il|la)\s+pi[uù]\s+recente)\b/i;
 const VAGUE_EDIT_CHANGE_REGEX =
@@ -503,7 +536,8 @@ function parseFreshConversationalInput(
   rawInput: string,
   fromClarification = false,
   clearClarification = false,
-  recentContext?: ConversationalRecentContext | null
+  recentContext?: ConversationalRecentContext | null,
+  nowIso?: string
 ): ConversationalParseResult {
   const clean = rawInput.trim();
   if (!clean || clean.length < 3) {
@@ -605,6 +639,27 @@ function parseFreshConversationalInput(
       });
     }
 
+    if (
+      isValidGoalRecentContextForDelete(recentContext, nowIso) &&
+      !isInformationalOrNegatedMutationQuery(clean) &&
+      (ANAPHORIC_DELETE_GOAL_REGEX.test(clean) ||
+        ANAPHORIC_RECENT_DELETE_GOAL_REGEX.test(clean))
+    ) {
+      return buildMatch({
+        intent: "DELETE_GOAL",
+        domain: "goal",
+        category: "goal",
+        slots: {
+          contextualRef: "recent",
+        },
+        rawInput,
+        effectiveInput: clean,
+        fromClarification,
+        clearClarification,
+        reason: "Richiesta anaforica di eliminazione riferita all'ultimo obiettivo salvato o confermato nella sessione.",
+      });
+    }
+
     return buildUnmatched(
       rawInput,
       "Nessun riferimento esplicito a obiettivi, piani, passaggi, attività o progressi: mantenuto su CHAT.",
@@ -617,6 +672,20 @@ function parseFreshConversationalInput(
   // ==================== 1. DELETE (priorità alta, mai su verbi generici o domande informative) ====================
   if (!isNonCommandMutation && DELETE_VERB_REGEX.test(clean) && !hasStep && !hasTask) {
     if (hasGoal && !hasPlan) {
+      if (BULK_DELETE_GOALS_REGEX.test(stripQuotedSegmentsForCueCheck(clean))) {
+        return buildMatch({
+          intent: "DELETE_GOAL",
+          domain: "goal",
+          category: "goal",
+          slots: {},
+          rawInput,
+          effectiveInput: clean,
+          fromClarification,
+          clearClarification,
+          reason:
+            "Richiesta di eliminazione massiva obiettivi: operazione non eseguibile in blocco, gli obiettivi possono essere eliminati solo uno alla volta.",
+        });
+      }
       const slots: ConversationalExtractedSlots = {
         targetGoalHint: extractDomainHint(clean, "goal"),
         selectionIndex: extractSelectionIndex(clean),
@@ -1325,7 +1394,8 @@ function parseFreshConversationalInput(
 export function parseConversationalIntentV2(
   input: string,
   pendingClarification?: PendingClarificationState | null,
-  recentContext?: ConversationalRecentContext | null
+  recentContext?: ConversationalRecentContext | null,
+  nowIso?: string
 ): ConversationalParseResult {
   const clean = input.trim();
   if (!clean || clean.length < 1) {
@@ -1344,7 +1414,7 @@ export function parseConversationalIntentV2(
   }
 
   if (!pendingClarification) {
-    return parseFreshConversationalInput(input, false, false, recentContext);
+    return parseFreshConversationalInput(input, false, false, recentContext, nowIso);
   }
 
   // ==================== GESTIONE CHIARIMENTO MULTI-TURNO ====================
@@ -1359,7 +1429,7 @@ export function parseConversationalIntentV2(
   // invalida il vecchio chiarimento e processa il nuovo comando.
   // Se però era in attesa dei nuovi campi edit_changes sullo stesso intento/dominio senza nuovo target esplicito,
   // preserva il target già identificato dal chiarimento precedente.
-  const freshAttempt = parseFreshConversationalInput(input, false, true, recentContext);
+  const freshAttempt = parseFreshConversationalInput(input, false, true, recentContext, nowIso);
   if (freshAttempt.matched) {
     if (
       pendingClarification.missingField === "edit_changes" &&

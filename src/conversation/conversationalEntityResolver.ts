@@ -102,16 +102,68 @@ function composeGoalTitleFromEditCandidate(
   return cleanCandidate;
 }
 
+const BULK_DELETE_GOALS_RESOLVER_REGEX =
+  /\b(?:tutt[oi]\s+(?:(?:i\s+(?:miei\s+)?)|(?:gli\s+)|(?:quanti\s+(?:gli\s+|i\s+)?))?obiettivi|(?:i\s+miei|gli)\s+obiettivi|ogni\s+(?:singol[oa]\s+|mio\s+)?obiettivo|ciascun\s+(?:mio\s+)?obiettivo)\b/i;
+const RECENT_DELETE_CONTEXT_TTL_MS = 5 * 60 * 1000;
+
+function stripQuotedSegmentsForCueCheck(text: string): string {
+  return text.replace(/(?:"[^"]+"|(?<![a-zA-ZÀ-ÿ])'[^']+'|«[^»]+»|“[^”]+”)/gu, " ");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isRecentDeleteContextExpired(
+  recentContext: ConversationalRecentContext | null | undefined,
+  nowIso: string
+): boolean {
+  if (!recentContext || recentContext.domain !== "goal") return false;
+  if (!recentContext.entityId?.trim()) return true;
+  const recordedMs = Date.parse(recentContext.recordedAt);
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(recordedMs) || !Number.isFinite(nowMs)) return true;
+  return recordedMs > nowMs || nowMs - recordedMs > RECENT_DELETE_CONTEXT_TTL_MS;
+}
+
 function matchByHint<T>(
   items: ReadonlyArray<T>,
   hint: string,
-  getLabel: (item: T) => string
+  getLabel: (item: T) => string,
+  options?: { strictDelete?: boolean }
 ): T[] {
   const normHint = normalizeText(hint);
   if (!normHint) return [];
 
   const exact = items.filter((item) => normalizeText(getLabel(item)) === normHint);
   if (exact.length > 0) return exact;
+
+  if (options?.strictDelete) {
+    if (normHint.length >= 3) {
+      const safePrefix = items.filter((item) =>
+        normalizeText(getLabel(item)).startsWith(`${normHint} `)
+      );
+      if (safePrefix.length > 0) return safePrefix;
+
+      const wordBoundedRegex = new RegExp(`(?:^| )${escapeRegExp(normHint)}(?:$| )`);
+      const oneWayIncludes = items.filter((item) =>
+        wordBoundedRegex.test(normalizeText(getLabel(item)))
+      );
+      if (oneWayIncludes.length > 0) return oneWayIncludes;
+    }
+
+    const hintTokens = normHint.split(" ").filter((t) => t.length >= 3);
+    if (hintTokens.length === 0) return [];
+
+    return items.filter((item) => {
+      const labelTokens = new Set(
+        normalizeText(getLabel(item))
+          .split(" ")
+          .filter(Boolean)
+      );
+      return hintTokens.every((token) => labelTokens.has(token));
+    });
+  }
 
   const prefix = items.filter((item) => normalizeText(getLabel(item)).startsWith(normHint));
   if (prefix.length > 0) return prefix;
@@ -170,6 +222,9 @@ function resolveCollectionTarget<
   hint?: string;
   selectionIndex?: number;
   contextualRef?: ConversationalExtractedSlots["contextualRef"];
+  requireExplicitRecentContext?: boolean;
+  recentContextExpired?: boolean;
+  strictDeleteMatch?: boolean;
   getLabel: (item: T) => string;
   getStatus: (item: T) => string;
   activeStatusValue: string;
@@ -217,7 +272,9 @@ function resolveCollectionTarget<
   }
 
   if (params.hint) {
-    const matched = matchByHint(items, params.hint, params.getLabel);
+    const matched = matchByHint(items, params.hint, params.getLabel, {
+      strictDelete: params.strictDeleteMatch,
+    });
     if (matched.length === 0) {
       return {
         status: "not_found",
@@ -238,6 +295,22 @@ function resolveCollectionTarget<
     if (params.recentEntityId) {
       const recentMatch = items.find((item) => item.id === params.recentEntityId);
       if (recentMatch) return { status: "unique", item: recentMatch };
+    }
+    if (params.requireExplicitRecentContext) {
+      if (items.length >= 2) {
+        return {
+          status: "ambiguous",
+          items: [...items],
+          message: `Non ho un riferimento recente univoco valido per l'eliminazione e risultano ${items.length} ${params.nounPlural} salvati. Quale vuoi eliminare esattamente?`,
+        };
+      }
+      if (params.recentContextExpired) {
+        return {
+          status: "invalid_contextual_reference",
+          message:
+            "Il riferimento recente non è più valido o è scaduto. Specifica esplicitamente quale obiettivo desideri eliminare.",
+        };
+      }
     }
     return { status: "unique", item: pickMostRecentItem(items) };
   }
@@ -874,13 +947,43 @@ export function resolveConversationalEntities(
     intent === "ADD_GOAL_STEP" ||
     intent === "DELETE_GOAL"
   ) {
+    if (
+      intent === "DELETE_GOAL" &&
+      !slots.resolvedTargetId &&
+      !slots.targetGoalHint &&
+      slots.selectionIndex === undefined &&
+      BULK_DELETE_GOALS_RESOLVER_REGEX.test(
+        stripQuotedSegmentsForCueCheck(parsed.effectiveInput || parsed.rawInput)
+      )
+    ) {
+      return {
+        status: "invalid_contextual_reference",
+        intent,
+        domain: "goal",
+        slots,
+        message:
+          "Non è possibile eliminare più obiettivi in una sola volta. Gli obiettivi possono essere eliminati solo uno alla volta: indica quale obiettivo specifico desideri rimuovere.",
+      };
+    }
+
+    const isDeleteGoal = intent === "DELETE_GOAL";
+    const deleteRecentExpired =
+      isDeleteGoal && isRecentDeleteContextExpired(recentContext, nowIso);
+    const validRecentGoalId =
+      recentContext?.domain === "goal" && !deleteRecentExpired
+        ? recentContext.entityId
+        : undefined;
+
     const goalMatch = resolveCollectionTarget({
       items: goals,
       resolvedId: slots.resolvedTargetId,
-      recentEntityId: recentContext?.domain === "goal" ? recentContext.entityId : undefined,
+      recentEntityId: validRecentGoalId,
       hint: slots.targetGoalHint,
       selectionIndex: slots.selectionIndex,
       contextualRef: slots.contextualRef,
+      requireExplicitRecentContext: isDeleteGoal,
+      recentContextExpired: deleteRecentExpired,
+      strictDeleteMatch: isDeleteGoal,
       getLabel: (g) => g.title,
       getStatus: (g) => g.status,
       activeStatusValue: "attivo",

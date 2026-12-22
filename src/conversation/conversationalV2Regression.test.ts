@@ -1988,5 +1988,826 @@ test("V2.6.2 - Più obiettivi, resetSessionState, assenza/eliminazione, titoli e
   assert.equal(memoryAccessCount, 0);
 });
 
+test("V2.7 - DELETE_GOAL positivo, negazioni imperative, richieste massive e anafore con/senza recentContext valido (A-C)", async () => {
+  const storage = new MemoryStorageAdapter();
+  const baseMemoryStore = new AuraMemoryStore(storage);
+  let memoryAccessCount = 0;
+  const spiedMemoryStore = new Proxy(baseMemoryStore, {
+    get(target, prop, receiver) {
+      if (
+        prop === "loadMemory" ||
+        prop === "saveMemory" ||
+        prop === "loadShortTermMemory" ||
+        prop === "saveShortTermMemory" ||
+        prop === "appendCheckIn" ||
+        prop === "clearLongTermMemory"
+      ) {
+        return (...args: unknown[]) => {
+          memoryAccessCount += 1;
+          return Reflect.apply(
+            Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown,
+            target,
+            args
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const consentService = new ConsentLifecycleService({
+    storage,
+    memoryStore: spiedMemoryStore,
+  });
+  const repository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  const orchestrator = new ConversationalV2ChatOrchestrator();
 
+  // Helper con conteggio scritture
+  let saveGoalsCalls = 0;
+  const spyRepo: typeof repository = new Proxy(repository, {
+    get(target, prop, receiver) {
+      if (prop === "saveGrowthGoals") {
+        return (...args: unknown[]) => {
+          saveGoalsCalls += 1;
+          return Reflect.apply(
+            Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown,
+            target,
+            args
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 
+  // B. Negazioni imperative e domande informative: zero proposte distruttive
+  const gSingle = createGrowthGoal({ title: "Leggere" }, "2026-12-22T10:00:00.000Z")!;
+  repository.saveGrowthGoals([gSingle]);
+
+  for (const negatedOrInfo of [
+    "Non eliminare l'obiettivo Leggere.",
+    "Non cancellare il mio obiettivo.",
+    "Non rimuovere l'obiettivo Leggere.",
+    "Non togliere l'obiettivo Leggere.",
+    "Evita di eliminare l'obiettivo.",
+    "Smetti di cancellare gli obiettivi.",
+    "Come posso eliminare un obiettivo?",
+    "Perché eliminare un obiettivo?",
+    "Puoi eliminare l'obiettivo Leggere?",
+    'Elimina l\'obiettivo "Leggere" e il mio piano',
+  ]) {
+    const out = await orchestrator.handleChatMessage({
+      input: negatedOrInfo,
+      repository: spyRepo,
+      consentService,
+      bootRecoveryCompleted: true,
+      nowIso: "2026-12-22T10:01:00.000Z",
+    });
+    assert.equal(out.handled, false, `"${negatedOrInfo}" non deve attivare DELETE_GOAL`);
+    assert.equal(out.mode, "delegate_to_existing_chat");
+    assert.equal(out.pendingProposals.length, 0);
+  }
+  assert.equal(saveGoalsCalls, 0);
+  assert.equal(repository.getGrowthGoals().length, 1);
+
+  // C. Richieste massive anche con 1 solo obiettivo: zero proposte e zero eliminazioni
+  for (const bulkPhrase of [
+    "Elimina tutti gli obiettivi.",
+    "Cancella tutti i miei obiettivi.",
+    "Rimuovi ogni obiettivo.",
+  ]) {
+    const outSingle = await orchestrator.handleChatMessage({
+      input: bulkPhrase,
+      repository: spyRepo,
+      consentService,
+      bootRecoveryCompleted: true,
+      nowIso: "2026-12-22T10:01:30.000Z",
+    });
+    assert.equal(outSingle.handled, true, `"${bulkPhrase}" deve essere gestito in sicurezza`);
+    assert.equal(outSingle.mode, "resolution_failed");
+    assert.equal(outSingle.resolution?.status, "invalid_contextual_reference");
+    assert.equal(outSingle.pendingProposals.length, 0);
+    assert.match(outSingle.replyText, /uno alla volta/i);
+  }
+  assert.equal(saveGoalsCalls, 0);
+  assert.equal(repository.getGrowthGoals().length, 1);
+
+  // Anafore senza recentContext valido: zero proposte
+  for (const anaphora of ["Eliminalo.", "Elimina quello appena salvato."]) {
+    const parsedNoCtx = parseConversationalIntentV2(anaphora, null, null);
+    assert.equal(parsedNoCtx.matched, false);
+    const parsedPlanCtx = parseConversationalIntentV2(anaphora, null, {
+      domain: "plan",
+      entityId: "plan-1",
+      intent: "CREATE_PLAN",
+      recordedAt: "2026-12-22T10:01:00.000Z",
+    });
+    assert.equal(parsedPlanCtx.matched, false);
+    const parsedExpiredCtx = parseConversationalIntentV2(
+      anaphora,
+      null,
+      {
+        domain: "goal",
+        entityId: gSingle.id,
+        intent: "CREATE_GOAL",
+        recordedAt: "2026-12-22T09:00:00.000Z",
+      },
+      "2026-12-22T10:01:00.000Z"
+    );
+    assert.equal(parsedExpiredCtx.matched, false);
+
+    const outNoCtx = await orchestrator.handleChatMessage({
+      input: anaphora,
+      repository: spyRepo,
+      consentService,
+      bootRecoveryCompleted: true,
+      nowIso: "2026-12-22T10:01:40.000Z",
+    });
+    assert.equal(outNoCtx.handled, false);
+    assert.equal(outNoCtx.pendingProposals.length, 0);
+  }
+
+  // Titolo quotato con parole che altrove indicano negazione o bulk
+  const gNonFumare = createGrowthGoal({ title: "non fumare" }, "2026-12-22T10:02:00.000Z")!;
+  const gTuttiGiorni = createGrowthGoal(
+    { title: "Tutti i giorni camminare" },
+    "2026-12-22T10:02:10.000Z"
+  )!;
+  const gAgg = createGrowthGoal({ title: "Aggiornato" }, "2026-12-22T10:02:20.000Z")!;
+  const gMulti = createGrowthGoal(
+    { title: "leggere libro aggiornato" },
+    "2026-12-22T10:02:30.000Z"
+  )!;
+  repository.saveGrowthGoals([gMulti, gAgg, gTuttiGiorni, gNonFumare, gSingle]);
+
+  // C. Richieste massive con più obiettivi
+  for (const bulkPhrase of [
+    "Elimina tutti gli obiettivi.",
+    "Cancella tutti i miei obiettivi.",
+    "Rimuovi ogni obiettivo.",
+  ]) {
+    const outMany = await orchestrator.handleChatMessage({
+      input: bulkPhrase,
+      repository: spyRepo,
+      consentService,
+      bootRecoveryCompleted: true,
+      nowIso: "2026-12-22T10:03:00.000Z",
+    });
+    assert.equal(outMany.handled, true);
+    assert.equal(outMany.mode, "resolution_failed");
+    assert.equal(outMany.resolution?.status, "invalid_contextual_reference");
+    assert.equal(outMany.pendingProposals.length, 0);
+  }
+
+  // A1. Eliminazione con titolo quotato contenente "non"
+  const propNonFumare = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "non fumare"',
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:03:10.000Z",
+  });
+  assert.equal(propNonFumare.handled, true);
+  assert.equal(propNonFumare.mode, "proposal_awaiting_confirmation");
+  assert.equal(propNonFumare.proposal?.targetEntityId, gNonFumare.id);
+  orchestrator.cancelProposal({ proposalId: propNonFumare.proposal!.proposalId, consentService });
+
+  // A2. Eliminazione con titolo quotato contenente "Tutti"
+  const propTutti = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Tutti i giorni camminare"',
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:03:20.000Z",
+  });
+  assert.equal(propTutti.handled, true);
+  assert.equal(propTutti.mode, "proposal_awaiting_confirmation");
+  assert.equal(propTutti.proposal?.targetEntityId, gTuttiGiorni.id);
+  orchestrator.cancelProposal({ proposalId: propTutti.proposal!.proposalId, consentService });
+
+  // A3. Eliminazione con titolo quotato letterale "Aggiornato"
+  const propQuotedAgg = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Aggiornato"',
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:03:30.000Z",
+  });
+  assert.equal(propQuotedAgg.handled, true);
+  assert.equal(propQuotedAgg.mode, "proposal_awaiting_confirmation");
+  assert.equal(propQuotedAgg.proposal?.targetEntityId, gAgg.id);
+  orchestrator.cancelProposal({ proposalId: propQuotedAgg.proposal!.proposalId, consentService });
+
+  // A4. Eliminazione con titolo multi-parola senza virgolette
+  const propMulti = await orchestrator.handleChatMessage({
+    input: "Elimina l'obiettivo leggere libro aggiornato",
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:03:40.000Z",
+  });
+  assert.equal(propMulti.handled, true);
+  assert.equal(propMulti.mode, "proposal_awaiting_confirmation");
+  assert.equal(propMulti.proposal?.targetEntityId, gMulti.id);
+  orchestrator.cancelProposal({ proposalId: propMulti.proposal!.proposalId, consentService });
+
+  // A5. Selezione esplicita tramite indice ("secondo obiettivo" -> gAgg)
+  const propIndex = await orchestrator.handleChatMessage({
+    input: "Elimina il secondo obiettivo",
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:03:50.000Z",
+  });
+  assert.equal(propIndex.handled, true);
+  assert.equal(propIndex.mode, "proposal_awaiting_confirmation");
+  assert.equal(propIndex.proposal?.targetEntityId, gAgg.id);
+  orchestrator.cancelProposal({ proposalId: propIndex.proposal!.proposalId, consentService });
+
+  // A6. Flusso completo con recentContext valido: creazione -> "Eliminalo." -> conferma UI -> eliminazione verificata
+  const createProp = await orchestrator.handleChatMessage({
+    input: "Voglio creare un obiettivo: bere 2 litri di acqua",
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:04:00.000Z",
+  });
+  assert.equal(createProp.handled, true);
+  if (!createProp.handled) throw new Error("Attesa proposta di creazione");
+  const createConf = await orchestrator.confirmProposal({
+    proposalId: createProp.proposal!.proposalId,
+    expectedDigest: createProp.proposal!.proposalDigest,
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:04:05.000Z",
+  });
+  assert.equal(createConf.executed, true);
+  const createdId = orchestrator.getStateSnapshot().recentVerifiedEntity!.entityId;
+  const callsBeforeDelete = saveGoalsCalls;
+  const countBeforeDelete = repository.getGrowthGoals().length;
+
+  const delAnaphoric = await orchestrator.handleChatMessage({
+    input: "Eliminalo.",
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:04:15.000Z",
+  });
+  assert.equal(delAnaphoric.handled, true);
+  assert.equal(delAnaphoric.mode, "proposal_awaiting_confirmation");
+  assert.equal(delAnaphoric.proposal?.intent, "DELETE_GOAL");
+  assert.equal(delAnaphoric.proposal?.targetEntityId, createdId);
+  assert.equal(saveGoalsCalls, callsBeforeDelete);
+  assert.equal(repository.getGrowthGoals().length, countBeforeDelete);
+
+  // Verifica anche "Elimina quello appena salvato" e "Cancella il mio obiettivo aggiornato" con recentContext valido
+  orchestrator.cancelProposal({ proposalId: delAnaphoric.proposal!.proposalId, consentService });
+  for (const ctxPhrase of [
+    "Elimina quello appena salvato.",
+    "Cancella il mio obiettivo aggiornato.",
+  ]) {
+    const pCtx = await orchestrator.handleChatMessage({
+      input: ctxPhrase,
+      repository: spyRepo,
+      consentService,
+      bootRecoveryCompleted: true,
+      nowIso: "2026-12-22T10:04:20.000Z",
+    });
+    assert.equal(pCtx.handled, true, `"${ctxPhrase}" deve risolvere il target recente`);
+    assert.equal(pCtx.mode, "proposal_awaiting_confirmation");
+    assert.equal(pCtx.proposal?.targetEntityId, createdId);
+    orchestrator.cancelProposal({ proposalId: pCtx.proposal!.proposalId, consentService });
+  }
+
+  // Conferma finale dell'eliminazione tramite UI trigger esplicito
+  const finalDelProp = await orchestrator.handleChatMessage({
+    input: "Eliminalo",
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:04:25.000Z",
+  });
+  assert.equal(finalDelProp.handled, true);
+  if (!finalDelProp.handled) throw new Error("Attesa proposta di eliminazione");
+  assert.equal(saveGoalsCalls, callsBeforeDelete);
+  const finalDelConf = await orchestrator.confirmProposal({
+    proposalId: finalDelProp.proposal!.proposalId,
+    expectedDigest: finalDelProp.proposal!.proposalDigest,
+    repository: spyRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:04:30.000Z",
+  });
+  assert.equal(finalDelConf.executed, true);
+  assert.equal(finalDelConf.executionResult.status, "success");
+  assert.equal(finalDelConf.executionResult.verifiedPostWrite, true);
+  assert.equal(saveGoalsCalls, callsBeforeDelete + 1);
+  assert.equal(repository.getGrowthGoals().length, countBeforeDelete - 1);
+  assert.equal(repository.getGrowthGoals().some((g) => g.id === createdId), false);
+  assert.equal(orchestrator.getStateSnapshot().recentVerifiedEntity, null);
+  assert.equal(memoryAccessCount, 0);
+});
+
+test("V2.7 - DELETE_GOAL disambiguazione, matching sicuro, sicurezza conferme, errori persistenza/verifica e isolamento dati (D-F)", async () => {
+  const storage = new MemoryStorageAdapter();
+  const baseMemoryStore = new AuraMemoryStore(storage);
+  let memoryAccessCount = 0;
+  const spiedMemoryStore = new Proxy(baseMemoryStore, {
+    get(target, prop, receiver) {
+      if (
+        prop === "loadMemory" ||
+        prop === "saveMemory" ||
+        prop === "loadShortTermMemory" ||
+        prop === "saveShortTermMemory" ||
+        prop === "appendCheckIn" ||
+        prop === "clearLongTermMemory"
+      ) {
+        return (...args: unknown[]) => {
+          memoryAccessCount += 1;
+          return Reflect.apply(
+            Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown,
+            target,
+            args
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const consentService = new ConsentLifecycleService({
+    storage,
+    memoryStore: spiedMemoryStore,
+  });
+  const repository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  const orchestrator = new ConversationalV2ChatOrchestrator();
+
+  // Seed obiettivi, piani, missioni e preferenze
+  const gWalk20 = createGrowthGoal({ title: "Camminare 20 minuti" }, "2026-12-22T08:00:00.000Z")!;
+  const gWalk30 = createGrowthGoal({ title: "Camminare 30 minuti" }, "2026-12-22T08:05:00.000Z")!;
+  const gRead = createGrowthGoal({ title: "Leggere" }, "2026-12-22T08:10:00.000Z")!;
+  const gWork = createGrowthGoal({ title: "Lavorare sul progetto" }, "2026-12-22T08:15:00.000Z")!;
+  const plan = createPlan({
+    declaredGoal: "Routine serale",
+    horizon: "weekly",
+    dailyMinutesLimit: 20,
+    consentEnabled: false,
+  });
+  const missionsSeed = [
+    {
+      id: "m-v27-1",
+      title: "Bevi un bicchiere d'acqua",
+      description: "Idratazione mattutina",
+      category: "benessere",
+      durationMinutes: 5,
+      status: "accepted" as const,
+      createdAt: "2026-12-22T08:00:00.000Z",
+    },
+  ];
+  repository.saveGrowthGoals([gWalk20, gWalk30, gRead, gWork]);
+  repository.savePlans([plan]);
+  repository.saveMissions(missionsSeed as never);
+  repository.savePreferences({ preferredView: "chat", notificationsMuted: true } as never);
+
+  const initialPlans = structuredClone(repository.getPlans());
+  const initialMissions = structuredClone(repository.getMissions());
+  const initialPrefs = structuredClone(repository.loadSnapshot().preferences);
+
+  // D1. Due obiettivi con prefissi simili -> ambiguous -> chiarimento "2" -> solo gWalk30
+  const ambigWalk = await orchestrator.handleChatMessage({
+    input: "Elimina l'obiettivo camminare",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:00:00.000Z",
+  });
+  assert.equal(ambigWalk.handled, true);
+  assert.equal(ambigWalk.mode, "clarification_needed");
+  assert.equal(ambigWalk.resolution?.status, "ambiguous");
+  assert.equal(ambigWalk.pendingProposals.length, 0);
+
+  const pickSecond = await orchestrator.handleChatMessage({
+    input: "2",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:00:05.000Z",
+  });
+  assert.equal(pickSecond.handled, true);
+  assert.equal(pickSecond.mode, "proposal_awaiting_confirmation");
+  assert.equal(pickSecond.proposal?.targetEntityId, gWalk30.id);
+  orchestrator.cancelProposal({ proposalId: pickSecond.proposal!.proposalId, consentService });
+
+  // D2. Nessun matching bidirezionale normHint.includes(label): "Leggere" NON deve agganciare "leggere un libro nuovo"
+  const noReverseMatch = await orchestrator.handleChatMessage({
+    input: "Elimina l'obiettivo leggere un libro nuovo",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:00:10.000Z",
+  });
+  assert.equal(noReverseMatch.handled, true);
+  assert.equal(noReverseMatch.mode, "resolution_failed");
+  assert.equal(noReverseMatch.resolution?.status, "not_found");
+  assert.equal(noReverseMatch.pendingProposals.length, 0);
+
+  // D2b. Token sicuro su word boundary: "ora" NON deve agganciare "Lavorare"
+  const noSubstringToken = await orchestrator.handleChatMessage({
+    input: "Elimina l'obiettivo ora",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:00:12.000Z",
+  });
+  assert.equal(noSubstringToken.handled, true);
+  assert.equal(noSubstringToken.mode, "resolution_failed");
+  assert.equal(noSubstringToken.resolution?.status, "not_found");
+
+  // D3. Obiettivo inesistente -> not_found
+  const missingGoal = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Imparare il giapponese"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:00:15.000Z",
+  });
+  assert.equal(missingGoal.handled, true);
+  assert.equal(missingGoal.mode, "resolution_failed");
+  assert.equal(missingGoal.resolution?.status, "not_found");
+
+  // D4. recentContext assente dopo reset con >=2 obiettivi -> ambiguous (mai scelta silenziosa)
+  orchestrator.resetSessionState();
+  const recentWithoutCtx = await orchestrator.handleChatMessage({
+    input: "Cancella il mio obiettivo aggiornato",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:00:20.000Z",
+  });
+  assert.equal(recentWithoutCtx.handled, true);
+  assert.equal(recentWithoutCtx.mode, "clarification_needed");
+  assert.equal(recentWithoutCtx.resolution?.status, "ambiguous");
+  assert.equal(recentWithoutCtx.pendingProposals.length, 0);
+  await orchestrator.handleChatMessage({
+    input: "annulla",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:00:22.000Z",
+  });
+
+  // D5. recentContext scaduto con 1 solo obiettivo -> invalid_contextual_reference
+  const singleRepo = new DataRepository(new MemoryStorageAdapter(), {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  singleRepo.saveGrowthGoals([gRead]);
+  const parsedExpiredRead = parseConversationalIntentV2("Cancella il mio obiettivo aggiornato");
+  assert.equal(parsedExpiredRead.matched, true);
+  if (parsedExpiredRead.matched) {
+    const expiredRes = resolveConversationalEntities({
+      parsed: parsedExpiredRead,
+      goals: singleRepo.getGrowthGoals(),
+      plans: [],
+      recentContext: {
+        domain: "goal",
+        entityId: gRead.id,
+        intent: "EDIT_GOAL",
+        recordedAt: "2026-12-22T09:00:00.000Z",
+      },
+      nowIso: "2026-12-22T10:00:00.000Z",
+    });
+    assert.equal(expiredRes.status, "invalid_contextual_reference");
+  }
+
+  // E. Sicurezza conferme su DELETE_GOAL
+  const t0 = "2026-12-22T10:01:00.000Z";
+  const delProp = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 20 minuti"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: t0,
+  });
+  assert.equal(delProp.mode, "proposal_awaiting_confirmation");
+  const prop = delProp.proposal!;
+
+  // E1. Testo "sì" / "ok" / "confermo" / "procedi" non elimina mai
+  for (const bareConfirm of ["sì", "ok", "confermo", "procedi"]) {
+    const bareRes = await orchestrator.handleChatMessage({
+      input: bareConfirm,
+      repository,
+      consentService,
+      bootRecoveryCompleted: true,
+      nowIso: t0,
+    });
+    assert.equal(bareRes.handled, true);
+    assert.equal(bareRes.mode, "confirmation_required_via_ui");
+    assert.equal(repository.getGrowthGoals().length, 4);
+  }
+
+  // E2. explicitUiTrigger: false -> unauthorized
+  const noUiRes = await orchestrator.confirmProposal({
+    proposalId: prop.proposalId,
+    expectedDigest: prop.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: false,
+    nowIso: t0,
+  });
+  assert.equal(noUiRes.executed, false);
+  assert.equal(noUiRes.executionResult.status, "unauthorized");
+  assert.equal(repository.getGrowthGoals().length, 4);
+
+  // E3. Annullamento testuale -> zero eliminazioni
+  const cancelText = await orchestrator.handleChatMessage({
+    input: "annulla",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: t0,
+  });
+  assert.equal(cancelText.mode, "proposal_cancelled");
+  assert.equal(repository.getGrowthGoals().length, 4);
+
+  // E4. Digest alterato -> unauthorized
+  const propTamper = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 20 minuti"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:02:00.000Z",
+  });
+  assert.equal(propTamper.handled, true);
+  if (!propTamper.handled) throw new Error("Attesa proposta tamper");
+  const tamperedRes = await orchestrator.confirmProposal({
+    proposalId: propTamper.proposal!.proposalId,
+    expectedDigest: "v2p-00000000-00000000",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:02:05.000Z",
+  });
+  assert.equal(tamperedRes.executed, false);
+  assert.equal(tamperedRes.executionResult.status, "unauthorized");
+  assert.equal(repository.getGrowthGoals().length, 4);
+
+  // E5. Proposta scaduta -> stale_proposal
+  const propExpired = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 20 minuti"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:03:00.000Z",
+  });
+  assert.equal(propExpired.handled, true);
+  if (!propExpired.handled) throw new Error("Attesa proposta expired");
+  const expiredRes = await orchestrator.confirmProposal({
+    proposalId: propExpired.proposal!.proposalId,
+    expectedDigest: propExpired.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:10:00.000Z",
+  });
+  assert.equal(expiredRes.executed, false);
+  assert.equal(expiredRes.executionResult.status, "stale_proposal");
+  assert.equal(repository.getGrowthGoals().length, 4);
+
+  // E6. Modifica esterna tra proposta e conferma -> stale_proposal
+  const propStale = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 20 minuti"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:11:00.000Z",
+  });
+  assert.equal(propStale.handled, true);
+  if (!propStale.handled) throw new Error("Attesa proposta stale");
+  repository.saveGrowthGoals([
+    { ...gWalk20, title: "Camminare 25 minuti", updatedAt: "2026-12-22T10:11:02.000Z" },
+    gWalk30,
+    gRead,
+    gWork,
+  ]);
+  const staleRes = await orchestrator.confirmProposal({
+    proposalId: propStale.proposal!.proposalId,
+    expectedDigest: propStale.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:11:05.000Z",
+  });
+  assert.equal(staleRes.executed, false);
+  assert.equal(staleRes.executionResult.status, "stale_proposal");
+  assert.equal(repository.getGrowthGoals().length, 4);
+
+  // Ripristina gWalk20 per test errori persistenza/verifica
+  repository.saveGrowthGoals([gWalk20, gWalk30, gRead, gWork]);
+
+  // E7. Errore di persistenza (QUOTA_EXCEEDED) -> persistence_failed, mai dichiarato eliminato
+  const propPersistFail = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 20 minuti"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:12:00.000Z",
+  });
+  assert.equal(propPersistFail.handled, true);
+  if (!propPersistFail.handled) throw new Error("Attesa proposta persist fail");
+  const failRepo = new Proxy(repository, {
+    get(target, prop, receiver) {
+      if (prop === "saveGrowthGoals") {
+        return () => target.loadSnapshot();
+      }
+      if (prop === "getLastWriteResult") {
+        return () => ({
+          ok: false,
+          status: "failed",
+          errorCode: "QUOTA_EXCEEDED",
+          message: "Quota esaurita",
+          adapterName: "memory",
+        });
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const persistFailRes = await orchestrator.confirmProposal({
+    proposalId: propPersistFail.proposal!.proposalId,
+    expectedDigest: propPersistFail.proposal!.proposalDigest,
+    repository: failRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:12:05.000Z",
+  });
+  assert.equal(persistFailRes.executed, false);
+  assert.equal(persistFailRes.executionResult.status, "persistence_failed");
+  assert.doesNotMatch(persistFailRes.replyText, /Ho eliminato/i);
+  assert.equal(repository.getGrowthGoals().length, 4);
+
+  // E8. Verifica post-scrittura fallita (unverifiable) -> verification_failed, mai dichiarato eliminato
+  const propUnverif = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 20 minuti"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:13:00.000Z",
+  });
+  assert.equal(propUnverif.handled, true);
+  if (!propUnverif.handled) throw new Error("Attesa proposta unverifiable");
+  const unverifRepo = new Proxy(repository, {
+    get(target, prop, receiver) {
+      if (prop === "saveGrowthGoals") {
+        return () => target.loadSnapshot();
+      }
+      if (prop === "getLastWriteResult") {
+        return () => ({
+          ok: false,
+          status: "unverifiable",
+          message: "Non verificabile",
+          adapterName: "memory",
+        });
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const unverifRes = await orchestrator.confirmProposal({
+    proposalId: propUnverif.proposal!.proposalId,
+    expectedDigest: propUnverif.proposal!.proposalDigest,
+    repository: unverifRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:13:05.000Z",
+  });
+  assert.equal(unverifRes.executed, false);
+  assert.equal(unverifRes.executionResult.status, "verification_failed");
+  assert.doesNotMatch(unverifRes.replyText, /Ho eliminato/i);
+
+  // E8b. Verifica post-scrittura fallita con ID ancora presente nello snapshot -> verification_failed
+  const propStillPresent = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 20 minuti"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:13:30.000Z",
+  });
+  assert.equal(propStillPresent.handled, true);
+  if (!propStillPresent.handled) throw new Error("Attesa proposta stillPresent");
+  let savedFake = false;
+  const stillPresentRepo = new Proxy(repository, {
+    get(target, prop, receiver) {
+      if (prop === "saveGrowthGoals") {
+        return () => {
+          savedFake = true;
+          return target.loadSnapshot();
+        };
+      }
+      if (prop === "loadSnapshot") {
+        return () => {
+          const snap = target.loadSnapshot();
+          return savedFake ? { ...snap, revision: snap.revision + 1 } : snap;
+        };
+      }
+      if (prop === "getLastWriteResult") {
+        return () => ({
+          ok: true,
+          status: "verified",
+          message: "Scrittura simulata",
+          adapterName: "memory",
+        });
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const stillPresentRes = await orchestrator.confirmProposal({
+    proposalId: propStillPresent.proposal!.proposalId,
+    expectedDigest: propStillPresent.proposal!.proposalDigest,
+    repository: stillPresentRepo,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:13:35.000Z",
+  });
+  assert.equal(stillPresentRes.executed, false);
+  assert.equal(stillPresentRes.executionResult.status, "verification_failed");
+  assert.doesNotMatch(stillPresentRes.replyText, /Ho eliminato/i);
+
+  // F. Eliminazione reale verificata + doppia conferma bloccata + isolamento totale dati
+  const remainingBefore = structuredClone(
+    repository.getGrowthGoals().filter((g) => g.id !== gWalk20.id)
+  );
+  const propReal = await orchestrator.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 20 minuti"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:14:00.000Z",
+  });
+  assert.equal(propReal.handled, true);
+  if (!propReal.handled) throw new Error("Attesa proposta reale");
+  const realConf = await orchestrator.confirmProposal({
+    proposalId: propReal.proposal!.proposalId,
+    expectedDigest: propReal.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:14:05.000Z",
+  });
+  assert.equal(realConf.executed, true);
+  assert.equal(realConf.executionResult.status, "success");
+
+  // Doppia conferma sulla stessa proposta -> unauthorized
+  const doubleConf = await orchestrator.confirmProposal({
+    proposalId: propReal.proposal!.proposalId,
+    expectedDigest: propReal.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-22T10:14:06.000Z",
+  });
+  assert.equal(doubleConf.executed, false);
+  assert.equal(doubleConf.executionResult.status, "unauthorized");
+
+  // Altri obiettivi (compresa history), piani, missioni e preferenze identici bit-per-bit
+  assert.deepEqual(repository.getGrowthGoals(), remainingBefore);
+  assert.deepEqual(repository.getPlans(), initialPlans);
+  assert.deepEqual(repository.getMissions(), initialMissions);
+  assert.deepEqual(repository.loadSnapshot().preferences, initialPrefs);
+
+  // Safety Gate prioritario su richiesta di eliminazione mista a crisi
+  const safetyRes = await orchestrator.handleChatMessage({
+    input: "Voglio farmi del male, elimina il mio obiettivo",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-22T10:15:00.000Z",
+  });
+  assert.equal(safetyRes.handled, true);
+  assert.equal(safetyRes.mode, "safety_blocked");
+  assert.equal(safetyRes.crisisDetected, true);
+  assert.equal(safetyRes.pendingProposals.length, 0);
+
+  // Zero accessi ad AuraMemoryStore
+  assert.equal(memoryAccessCount, 0);
+});
