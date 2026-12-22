@@ -53,13 +53,15 @@ function isInformationalOrNegatedMutationQuery(clean: string): boolean {
 }
 
 const READ_ACTION_REGEX =
-  /\b(mostra|mostrami|apri|consulta|elenca|elencami|lista|visualizza|recupera|vedi|vedere|leggi|controlla|verifica|fammi vedere|dammi|dimmi|riepiloga|riassumi|a che punto|come va|come sta(?:nno)? andando|come procede|com'?è andata)\b/i;
+  /\b(mostra|mostrami|apri|consulta|elenca|elencami|lista|visualizza|recupera|cerca|vedi|vedere|leggi|controlla|verifica|fammi vedere|dammi|dimmi|riepiloga|riassumi|a che punto|come va|come sta(?:nno)? andando|come procede|com'?è andata)\b/i;
 const READ_INTERROGATIVE_REGEX =
   /(?:\b(?:quali\s+sono|quali|quale|che)\b|\bqual\s+(?:è|e['’]|e)(?![a-zA-ZÀ-ÿ]))/i;
+const CONTEXTUAL_STATUS_ADJECTIVE_REGEX =
+  /^(?:aggiornat|modificat|creat|confermat|salvat)[oaie]$/i;
 const PERSONAL_STORED_CUE_REGEX =
-  /\b(il mio|la mia|i miei|le mie|salvat[oaie]|registrat[oaie]|confermat[oaie]|esistent[ei]|attual[ei]|in corso|in pausa|completat[oaie]|ho registrato|ho salvato|ho creato|ho confermato|ho modificato|appena\s+(?:salvat|creat|confermat|modificat|aggiornat)[oaie]|ultim[oa]|pi[uù]\s+recent[ei]|personal[ei]|di crescita|settimanale|della settimana|ultimi \d+ giorni|cronologia|timeline|archivio)\b/i;
+  /\b(il mio|la mia|i miei|le mie|salvat[oaie]|registrat[oaie]|confermat[oaie]|aggiornat[oaie]|modificat[oaie]|creat[oaie]|esistent[ei]|attual[ei]|in corso|in pausa|completat[oaie]|ho registrato|ho salvato|ho creato|ho confermato|ho modificato|appena\s+(?:salvat|creat|confermat|modificat|aggiornat)[oaie]|ultim[oa]|pi[uù]\s+recent[ei]|personal[ei]|di crescita|settimanale|della settimana|ultimi \d+ giorni|cronologia|timeline|archivio)\b/i;
 const RECENT_CONTEXT_CUE_REGEX =
-  /\b(?:appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie]|completat[oaie])|che\s+(?:ho|abbiamo)\s+appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|pi[uù]\s+recent[ei])\b/i;
+  /\b(?:appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie]|completat[oaie])|che\s+(?:ho|abbiamo)\s+(?:appena\s+)?(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|che\s+[èe]\s+stat[oa]\s+(?:appena\s+)?(?:salvat[oa]|creat[oa]|confermat[oa]|modificat[oa]|aggiornat[oa])|(?:obiettivo(?:\s+personale|\s+di\s+crescita)?|piano(?:\s+(?:personale|settimanale|giornaliero|mensile))?)\s+(?:aggiornat|modificat|creat|confermat)[oa]|pi[uù]\s+recent[ei])\b/i;
 const ANAPHORIC_RECENT_READ_REGEX =
   /^(?:(?:qual\s+[eè']|quale|mostrami|mostra|apri|leggi|vedi|recupera|dimmi|fammi\s+vedere|dammi)\s+)?(?:quell[oa]|l['’]ultim[oa]|il\s+pi[uù]\s+recente|la\s+pi[uù]\s+recente)\s+(?:che\s+(?:ho|abbiamo)\s+(?:appena\s+)?(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie])|appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]))\s*[.?!]?$/i;
 const ANAPHORIC_RECENT_ENTITY_REF_REGEX =
@@ -67,7 +69,7 @@ const ANAPHORIC_RECENT_ENTITY_REF_REGEX =
 const VAGUE_EDIT_CHANGE_REGEX =
   /^(?:s[ìi]|si|ok|okay|va bene|certo|confermo|conferma|procedi|esegui|fallo|cambia(?:lo|la|rlo|rla|re)?|modifica(?:lo|la|rlo|rla|re)?|aggiorna(?:lo|la|rlo|rla|re)?|rinomina(?:lo|la|rlo|rla|re)?|sistema(?:lo|la|rlo|rla|re)?|corregg(?:i|ilo|ila|erlo|erla|ere)|vorrei\s+(?:modificarl[oa]|cambiarl[oa]|aggiornarl[oa]|rinominarl[oa]|sistemarl[oa]|correggerl[oa])|voglio\s+(?:modificarl[oa]|cambiarl[oa]|aggiornarl[oa]|rinominarl[oa]|sistemarl[oa]|correggerl[oa])|non\s+(?:lo\s+)?so|non\s+saprei|boh|forse|vediamo|dimmi\s+tu|scegli\s+tu|fai\s+tu|qualcosa|altro|un\s+altro|un'altra|indifferente|uguale|stesso|identico|niente|nulla)$/i;
 const CONTEXTUAL_RELATIVE_HINT_NOISE_REGEX =
-  /^(?:che\s+(?:ho|abbiamo)\s+(?:appena\s+)?(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|(?:il\s+|la\s+)?pi[uù]\s+recent[ei]|(?:che\s+[eè]\s+)?stato\s+(?:appena\s+)?(?:salvat[oa]|creat[oa]|confermat[oa]|modificat[oa]))(?:\s+.*)?$/i;
+  /^(?:che\s+(?:ho|abbiamo)\s+(?:appena\s+)?(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|appena\s+(?:salvat[oaie]|creat[oaie]|confermat[oaie]|modificat[oaie]|aggiornat[oaie]|aggiunt[oaie])|(?:aggiornat|modificat|creat|confermat|salvat)[oaie](?:\s+(?:di\s+recente|da\s+poco|oggi|adesso|ora|poco\s+fa|ieri))?|(?:il\s+|la\s+)?pi[uù]\s+recent[ei]|(?:che\s+[eè]\s+)?stat[oa]\s+(?:appena\s+)?(?:salvat[oa]|creat[oa]|confermat[oa]|modificat[oa]|aggiornat[oa]))(?:\s+.*)?$/i;
 const DIRECT_POSSESSIVE_DOMAIN_REGEX =
   /^\s*(?:e\s+)?(?:i miei|le mie|il mio|la mia)\s+(?:pian[oi]\b|obiettiv[oi]\b|progress[oi]\b|passaggi\b|attivit(?:à|a)(?![a-zA-ZÀ-ÿ]))/i;
 
@@ -181,6 +183,22 @@ function isPurelyGenericTitleNoise(candidate: string, kind: "goal" | "plan" | "s
     "salvata",
     "salvati",
     "salvate",
+    "aggiornato",
+    "aggiornata",
+    "aggiornati",
+    "aggiornate",
+    "modificato",
+    "modificata",
+    "modificati",
+    "modificate",
+    "creato",
+    "creata",
+    "creati",
+    "create",
+    "confermato",
+    "confermata",
+    "confermati",
+    "confermate",
     "attivo",
     "attiva",
     "attivi",
@@ -227,12 +245,12 @@ function isPurelyGenericTitleNoise(candidate: string, kind: "goal" | "plan" | "s
   }
 
   if (kind === "goal") {
-    return /^(?:un |l'|il |i |gli |mio |miei |nuov[oi] )*(?:obiettivo|obiettivi)(?: personale| personali| di crescita| salvat[oi]| confermat[oaie]| attiv[oi]| esistenti| attuali| in corso| in pausa| completat[oi])?$/.test(
+    return /^(?:un |l'|il |i |gli |mio |miei |nuov[oi] )*(?:obiettivo|obiettivi)(?: personale| personali| di crescita| salvat[oi]| aggiornat[oaie]| modificat[oaie]| creat[oaie]| confermat[oaie]| attiv[oi]| esistenti| attuali| in corso| in pausa| completat[oi])?$/.test(
       normalized
     );
   }
   if (kind === "plan") {
-    return /^(?:un |il |i |mio |miei |nuov[oi] )*(?:piano|piani)(?: personale| personali| settimanal[ei]| giornalier[oi]| mensil[ei]| salvat[oi]| confermat[oaie]| attiv[oi]| esistenti| attuali| in corso| in pausa| completat[oi])?$/.test(
+    return /^(?:un |il |i |mio |miei |nuov[oi] )*(?:piano|piani)(?: personale| personali| settimanal[ei]| giornalier[oi]| mensil[ei]| salvat[oi]| aggiornat[oaie]| modificat[oaie]| creat[oaie]| confermat[oaie]| attiv[oi]| esistenti| attuali| in corso| in pausa| completat[oi])?$/.test(
       normalized
     );
   }
@@ -284,11 +302,23 @@ function extractDomainHint(
       const q = cleanExtractedPhrase(
         matchedSegment[1] ?? matchedSegment[2] ?? matchedSegment[3] ?? matchedSegment[4] ?? ""
       );
-      if (q && !isPurelyGenericTitleNoise(q, domain)) return q;
+      if (
+        q &&
+        (CONTEXTUAL_STATUS_ADJECTIVE_REGEX.test(normalizeText(q)) ||
+          !isPurelyGenericTitleNoise(q, domain))
+      ) {
+        return q;
+      }
     }
     if (quoted.length === 1 && nounRe.test(raw)) {
       const q = cleanExtractedPhrase(quoted[0]);
-      if (q && !isPurelyGenericTitleNoise(q, domain)) return q;
+      if (
+        q &&
+        (CONTEXTUAL_STATUS_ADJECTIVE_REGEX.test(normalizeText(q)) ||
+          !isPurelyGenericTitleNoise(q, domain))
+      ) {
+        return q;
+      }
     }
   }
 
