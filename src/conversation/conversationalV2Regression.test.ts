@@ -2811,3 +2811,552 @@ test("V2.7 - DELETE_GOAL disambiguazione, matching sicuro, sicurezza conferme, e
   // Zero accessi ad AuraMemoryStore
   assert.equal(memoryAccessCount, 0);
 });
+
+test("V2.8 - Parser EDIT_GOAL quantitativo: varianti, clausole conservative, nessun numero isolato e EDIT_PLAN invariato", () => {
+  // Richiesta inline quantitativa
+  const pInline = parseConversationalIntentV2(
+    "Vorrei modificare il mio obiettivo: leggere 20 pagine al giorno"
+  );
+  assert.equal(pInline.matched, true);
+  assert.equal(pInline.intent, "EDIT_GOAL");
+  assert.equal(pInline.domain, "goal");
+  assert.equal(pInline.slots.targetGoalHint, "leggere 20 pagine al giorno");
+
+  // Varianti dirette con range e senza numero isolato come targetGoalHint
+  const pRangeTarget = parseConversationalIntentV2(
+    "Vorrei cambiare il mio obiettivo da 10 a 20 pagine al giorno"
+  );
+  assert.equal(pRangeTarget.matched, true);
+  assert.equal(pRangeTarget.intent, "EDIT_GOAL");
+  assert.equal(pRangeTarget.slots.newTitle, "20 pagine al giorno");
+  assert.notEqual(pRangeTarget.slots.targetGoalHint, "10");
+  assert.equal(pRangeTarget.slots.targetGoalHint, undefined);
+
+  const pRangePreserve = parseConversationalIntentV2(
+    "Cambiare il valore da 10 a 20 mantenendo lo stesso obiettivo"
+  );
+  assert.equal(pRangePreserve.matched, true);
+  assert.equal(pRangePreserve.intent, "EDIT_GOAL");
+  assert.equal(pRangePreserve.slots.newTitle, "20");
+  assert.notEqual(pRangePreserve.slots.targetGoalHint, "10");
+
+  // Follow-up in chiarimento edit_changes: deve estrarre la quantità e preservare resolvedTargetId
+  const pendingEditGoal = {
+    id: "clar-v28-edit-goal",
+    intent: "EDIT_GOAL" as const,
+    domain: "goal" as const,
+    originalInput: 'Modifica l\'obiettivo "leggere 10 pagine al giorno"',
+    missingField: "edit_changes" as const,
+    partialSlots: { resolvedTargetId: "goal-read-10", targetGoalHint: "leggere 10 pagine al giorno" },
+    createdAt: "2026-12-23T09:00:00.000Z",
+    turnCount: 1,
+  };
+
+  const variants: Array<{ input: string; expectedNewTitle: string }> = [
+    {
+      input: "Voglio cambiare la quantità da 10 a 20 pagine al giorno, mantenendo lo stesso obiettivo",
+      expectedNewTitle: "20 pagine al giorno",
+    },
+    {
+      input: "Cambiare da 10 a 20 pagine al giorno",
+      expectedNewTitle: "20 pagine al giorno",
+    },
+    {
+      input: "Modificare la quantità a 20 pagine al giorno",
+      expectedNewTitle: "20 pagine al giorno",
+    },
+    {
+      input: "Aumentare a 20 pagine al giorno",
+      expectedNewTitle: "20 pagine al giorno",
+    },
+    {
+      input: "Ridurre a 5 pagine al giorno",
+      expectedNewTitle: "5 pagine al giorno",
+    },
+    {
+      input: "Diminuire a 5 pagine al giorno",
+      expectedNewTitle: "5 pagine al giorno",
+    },
+    {
+      input: "Incrementare a 20 pagine al giorno",
+      expectedNewTitle: "20 pagine al giorno",
+    },
+    {
+      input: "Portare a 20 pagine",
+      expectedNewTitle: "20 pagine",
+    },
+    {
+      input: "Aggiornare il valore a 20",
+      expectedNewTitle: "20",
+    },
+    {
+      input: "Cambiare il valore da 10 a 20 mantenendo lo stesso obiettivo",
+      expectedNewTitle: "20",
+    },
+  ];
+
+  for (const v of variants) {
+    const parsed = parseConversationalIntentV2(v.input, pendingEditGoal);
+    assert.equal(parsed.matched, true, `Atteso match per "${v.input}"`);
+    assert.equal(parsed.intent, "EDIT_GOAL", `Atteso EDIT_GOAL per "${v.input}"`);
+    assert.equal(parsed.slots.resolvedTargetId, "goal-read-10", `resolvedTargetId perso per "${v.input}"`);
+    assert.equal(parsed.slots.newTitle, v.expectedNewTitle, `newTitle errato per "${v.input}"`);
+    assert.notEqual(parsed.slots.targetGoalHint, "10", `targetGoalHint numerico per "${v.input}"`);
+  }
+
+  // Clausola conservativa isolata: non deve sovrascrivere il titolo
+  const pConservativeOnly = parseConversationalIntentV2(
+    "Mantenere lo stesso obiettivo",
+    pendingEditGoal
+  );
+  assert.equal(pConservativeOnly.matched, true);
+  assert.equal(pConservativeOnly.intent, "EDIT_GOAL");
+  assert.equal(pConservativeOnly.slots.resolvedTargetId, "goal-read-10");
+  assert.equal(pConservativeOnly.slots.newTitle, undefined);
+  assert.equal(pConservativeOnly.slots.newDescription, undefined);
+
+  // EDIT_PLAN chiarimento invariato
+  const pendingEditPlan = {
+    id: "clar-v28-edit-plan",
+    intent: "EDIT_PLAN" as const,
+    domain: "plan" as const,
+    originalInput: "Modifica il mio piano",
+    missingField: "edit_changes" as const,
+    partialSlots: { resolvedTargetId: "plan-1" },
+    createdAt: "2026-12-23T09:00:00.000Z",
+    turnCount: 1,
+  };
+  const pPlanFollowUp = parseConversationalIntentV2("25 minuti al giorno", pendingEditPlan);
+  assert.equal(pPlanFollowUp.matched, true);
+  assert.equal(pPlanFollowUp.intent, "EDIT_PLAN");
+  assert.equal(pPlanFollowUp.slots.resolvedTargetId, "plan-1");
+  assert.equal(pPlanFollowUp.slots.dailyMinutesLimit, 25);
+});
+
+test("V2.8 - Resolver EDIT_GOAL quantitativo: diretto, ambiguità, no-op, exact match e mismatch valore attuale", () => {
+  const gRead10 = createGrowthGoal(
+    { title: "leggere 10 pagine al giorno" },
+    "2026-12-23T08:00:00.000Z"
+  )!;
+  const gRead15 = createGrowthGoal(
+    { title: "leggere 15 pagine al giorno" },
+    "2026-12-23T08:05:00.000Z"
+  )!;
+  const gRead20 = createGrowthGoal(
+    { title: "leggere 20 pagine al giorno" },
+    "2026-12-23T08:10:00.000Z"
+  )!;
+  const gWater = createGrowthGoal(
+    { title: "bere acqua" },
+    "2026-12-23T08:15:00.000Z"
+  )!;
+
+  // A. Singolo obiettivo affine: propone aggiornamento quantitativo sullo stesso id
+  const pDirect = parseConversationalIntentV2(
+    "Vorrei modificare il mio obiettivo: leggere 20 pagine al giorno"
+  );
+  assert.equal(pDirect.matched, true);
+  if (!pDirect.matched) throw new Error("Atteso match pDirect");
+  const rDirect = resolveConversationalEntities({
+    parsed: pDirect,
+    goals: [gRead10, gWater],
+    plans: [],
+  });
+  assert.equal(rDirect.status, "resolved_unique");
+  assert.equal(rDirect.target?.kind, "goal");
+  if (rDirect.target?.kind !== "goal") throw new Error("Atteso target goal");
+  assert.equal(rDirect.target.goal.id, gRead10.id);
+  assert.equal(rDirect.slots.newTitle, "leggere 20 pagine al giorno");
+
+  // D. Multi-obiettivo affine: deve restituire ambiguous (mai selezionare indice 0)
+  const rAmbig = resolveConversationalEntities({
+    parsed: pDirect,
+    goals: [gRead10, gRead15, gWater],
+    plans: [],
+  });
+  assert.equal(rAmbig.status, "ambiguous");
+  assert.equal(rAmbig.missingField, "target_goal");
+  assert.equal(rAmbig.candidates?.length, 2);
+
+  // E1. Exact match ha sempre precedenza e impedisce proposta no-op
+  const pExact10 = parseConversationalIntentV2(
+    "Vorrei modificare il mio obiettivo: leggere 10 pagine al giorno"
+  );
+  assert.equal(pExact10.matched, true);
+  if (!pExact10.matched) throw new Error("Atteso match pExact10");
+  const rNoOp = resolveConversationalEntities({
+    parsed: pExact10,
+    goals: [gRead10],
+    plans: [],
+  });
+  assert.equal(rNoOp.status, "insufficient_parameters");
+  assert.equal(rNoOp.missingField, "edit_changes");
+
+  // E2. Exact match con obiettivi multipli ("10" e "20") sceglie "20" come match esatto, non propone modifica su "10"
+  const rExactOverQuant = resolveConversationalEntities({
+    parsed: pDirect,
+    goals: [gRead10, gRead20],
+    plans: [],
+  });
+  assert.equal(rExactOverQuant.status, "insufficient_parameters");
+  assert.equal(rExactOverQuant.missingField, "edit_changes");
+  assert.equal(rExactOverQuant.target?.kind, "goal");
+  if (rExactOverQuant.target?.kind !== "goal") throw new Error("Atteso target goal exact");
+  assert.equal(rExactOverQuant.target.goal.id, gRead20.id);
+
+  // C. Mismatch "da 15 a 20" su obiettivo con valore attuale 10 -> chiarimento, mai applicare 20
+  const pendingRead10 = {
+    id: "clar-v28-read-10",
+    intent: "EDIT_GOAL" as const,
+    domain: "goal" as const,
+    originalInput: 'Modifica l\'obiettivo "leggere 10 pagine al giorno"',
+    missingField: "edit_changes" as const,
+    partialSlots: { resolvedTargetId: gRead10.id, targetGoalHint: gRead10.title },
+    createdAt: "2026-12-23T09:00:00.000Z",
+    turnCount: 1,
+  };
+  const pMismatch = parseConversationalIntentV2(
+    "Cambiare da 15 a 20 pagine al giorno",
+    pendingRead10
+  );
+  assert.equal(pMismatch.matched, true);
+  if (!pMismatch.matched) throw new Error("Atteso match pMismatch");
+  const rMismatch = resolveConversationalEntities({
+    parsed: pMismatch,
+    goals: [gRead10],
+    plans: [],
+  });
+  assert.equal(rMismatch.status, "insufficient_parameters");
+  assert.equal(rMismatch.missingField, "edit_changes");
+  assert.equal(rMismatch.slots.resolvedTargetId, gRead10.id);
+  assert.equal(rMismatch.slots.newTitle, undefined);
+  assert.match(rMismatch.message, /15.*10|10.*15/s);
+
+  // No-op su range identico "da 10 a 10"
+  const pSameRange = parseConversationalIntentV2(
+    "Cambiare da 10 a 10 pagine al giorno",
+    pendingRead10
+  );
+  assert.equal(pSameRange.matched, true);
+  if (!pSameRange.matched) throw new Error("Atteso match pSameRange");
+  const rSameRange = resolveConversationalEntities({
+    parsed: pSameRange,
+    goals: [gRead10],
+    plans: [],
+  });
+  assert.equal(rSameRange.status, "insufficient_parameters");
+  assert.equal(rSameRange.missingField, "edit_changes");
+
+  // Varianti dirette composte sul goal target ("20" nudo -> "leggere 20 pagine al giorno")
+  const pBare20 = parseConversationalIntentV2(
+    "Cambiare il valore da 10 a 20 mantenendo lo stesso obiettivo",
+    pendingRead10
+  );
+  assert.equal(pBare20.matched, true);
+  if (!pBare20.matched) throw new Error("Atteso match pBare20");
+  const rBare20 = resolveConversationalEntities({
+    parsed: pBare20,
+    goals: [gRead10],
+    plans: [],
+  });
+  assert.equal(rBare20.status, "resolved_unique");
+  assert.equal(rBare20.slots.newTitle, "leggere 20 pagine al giorno");
+
+  // Riduzione numerica ("5 pagine al giorno" -> "leggere 5 pagine al giorno")
+  const pReduce = parseConversationalIntentV2("Ridurre a 5 pagine al giorno", pendingRead10);
+  assert.equal(pReduce.matched, true);
+  if (!pReduce.matched) throw new Error("Atteso match pReduce");
+  const rReduce = resolveConversationalEntities({
+    parsed: pReduce,
+    goals: [gRead10],
+    plans: [],
+  });
+  assert.equal(rReduce.status, "resolved_unique");
+  assert.equal(rReduce.slots.newTitle, "leggere 5 pagine al giorno");
+});
+
+test("V2.8 - End-to-end EDIT_GOAL quantitativo: flusso Android, chiarimento, metadata preservati, sicurezza e isolamento (1-10)", async () => {
+  const storage = new MemoryStorageAdapter();
+  const baseMemoryStore = new AuraMemoryStore(storage);
+  let memoryAccessCount = 0;
+  const spiedMemoryStore = new Proxy(baseMemoryStore, {
+    get(target, prop, receiver) {
+      if (
+        prop === "loadMemory" ||
+        prop === "saveMemory" ||
+        prop === "loadShortTermMemory" ||
+        prop === "saveShortTermMemory" ||
+        prop === "appendCheckIn" ||
+        prop === "clearLongTermMemory"
+      ) {
+        return (...args: unknown[]) => {
+          memoryAccessCount += 1;
+          return Reflect.apply(
+            Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown,
+            target,
+            args
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const consentService = new ConsentLifecycleService({
+    storage,
+    memoryStore: spiedMemoryStore,
+  });
+  const baseRepository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  let saveGoalsCalls = 0;
+  const repository = new Proxy(baseRepository, {
+    get(target, prop, receiver) {
+      if (prop === "saveGrowthGoals") {
+        return (...args: unknown[]) => {
+          saveGoalsCalls += 1;
+          return Reflect.apply(
+            Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown,
+            target,
+            args
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const orchestrator = new ConversationalV2ChatOrchestrator();
+
+  // Seed obiettivo con steps, status non di default e history preesistente
+  const baseGoal = createGrowthGoal(
+    { title: "leggere 10 pagine al giorno", description: "Lettura serale" },
+    "2026-12-20T08:00:00.000Z"
+  )!;
+  const goalWithStep = addGrowthGoalStep(baseGoal, "Tenere il libro sul comodino", "2026-12-20T08:05:00.000Z");
+  const seededGoal: GrowthGoal = { ...goalWithStep, status: "in_pausa" };
+  const otherGoal = createGrowthGoal({ title: "Bere 2 litri d'acqua" }, "2026-12-20T08:10:00.000Z")!;
+  const plan = createPlan({
+    declaredGoal: "Studio",
+    horizon: "weekly",
+    dailyMinutesLimit: 30,
+    consentEnabled: false,
+  });
+  const missionsSeed = [
+    {
+      id: "m-v28-1",
+      title: "Pausa respiro",
+      description: "Respiro consapevole",
+      category: "calma",
+      durationMinutes: 5,
+      status: "accepted" as const,
+      createdAt: "2026-12-20T08:00:00.000Z",
+    },
+  ];
+  baseRepository.saveGrowthGoals([seededGoal, otherGoal]);
+  baseRepository.savePlans([plan]);
+  baseRepository.saveMissions(missionsSeed as never);
+  baseRepository.savePreferences({ preferredView: "chat", notificationsMuted: false } as never);
+
+  const initialOtherGoal = structuredClone(
+    baseRepository.getGrowthGoals().find((g) => g.id === otherGoal.id)!
+  );
+  const initialPlans = structuredClone(baseRepository.getPlans());
+  const initialMissions = structuredClone(baseRepository.getMissions());
+  const initialPrefs = structuredClone(baseRepository.loadSnapshot().preferences);
+  const initialHistoryLen = seededGoal.history.length;
+  const initialSteps = structuredClone(seededGoal.steps);
+
+  // 1. Modifica diretta quantitativa -> proposta immediata, 0 scritture
+  const directRes = await orchestrator.handleChatMessage({
+    input: "Vorrei modificare il mio obiettivo: leggere 20 pagine al giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:00:00.000Z",
+  });
+  assert.equal(directRes.handled, true);
+  if (!directRes.handled) throw new Error("Attesa risposta gestita V2.8 diretta");
+  assert.equal(directRes.mode, "proposal_awaiting_confirmation");
+  assert.equal(directRes.proposal?.targetEntityId, seededGoal.id);
+  assert.equal(saveGoalsCalls, 0);
+
+  // 2. Testo "sì" in chat rifiutato
+  const chatYes = await orchestrator.handleChatMessage({
+    input: "sì",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:00:05.000Z",
+  });
+  assert.equal(chatYes.handled, true);
+  assert.equal(chatYes.mode, "confirmation_required_via_ui");
+  assert.equal(saveGoalsCalls, 0);
+
+  // 3. explicitUiTrigger: false rifiutato
+  const noUiTrigger = await orchestrator.confirmProposal({
+    proposalId: directRes.proposal!.proposalId,
+    expectedDigest: directRes.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: false,
+    nowIso: "2026-12-23T10:00:06.000Z",
+  });
+  assert.equal(noUiTrigger.executed, false);
+  assert.equal(saveGoalsCalls, 0);
+
+  // 4. Digest alterato rifiutato
+  const badDigest = await orchestrator.confirmProposal({
+    proposalId: directRes.proposal!.proposalId,
+    expectedDigest: "digest-alterato",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-23T10:00:07.000Z",
+  });
+  assert.equal(badDigest.executed, false);
+  assert.equal(saveGoalsCalls, 0);
+
+  // 5. Proposta scaduta rifiutata
+  const expiredRes = await orchestrator.confirmProposal({
+    proposalId: directRes.proposal!.proposalId,
+    expectedDigest: directRes.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-23T12:00:00.000Z",
+  });
+  assert.equal(expiredRes.executed, false);
+  assert.equal(saveGoalsCalls, 0);
+
+  // 6. Modifica esterna -> stale_proposal
+  const propStale = await orchestrator.handleChatMessage({
+    input: "Vorrei modificare il mio obiettivo: leggere 20 pagine al giorno",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:01:00.000Z",
+  });
+  assert.equal(propStale.handled, true);
+  if (!propStale.handled) throw new Error("Attesa proposta stale");
+  baseRepository.saveGrowthGoals([
+    { ...seededGoal, updatedAt: "2026-12-23T10:01:02.000Z" },
+    otherGoal,
+  ]);
+  const staleConf = await orchestrator.confirmProposal({
+    proposalId: propStale.proposal!.proposalId,
+    expectedDigest: propStale.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-23T10:01:05.000Z",
+  });
+  assert.equal(staleConf.executed, false);
+  assert.equal(staleConf.executionResult.status, "stale_proposal");
+  assert.equal(saveGoalsCalls, 0);
+
+  // 7. Flusso di chiarimento a due turni (loop reale Android risolto)
+  const turn1 = await orchestrator.handleChatMessage({
+    input: 'Modifica l\'obiettivo "leggere 10 pagine al giorno"',
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:02:00.000Z",
+  });
+  assert.equal(turn1.handled, true);
+  assert.equal(turn1.mode, "clarification_needed");
+  assert.equal(turn1.pendingClarification?.missingField, "edit_changes");
+  assert.equal(saveGoalsCalls, 0);
+
+  const turn2Conservative = await orchestrator.handleChatMessage({
+    input: "Mantenere lo stesso obiettivo",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:02:05.000Z",
+  });
+  assert.equal(turn2Conservative.handled, true);
+  assert.equal(turn2Conservative.mode, "clarification_needed");
+  assert.equal(turn2Conservative.pendingProposals.length, 0);
+  assert.equal(saveGoalsCalls, 0);
+
+  const turn3Quant = await orchestrator.handleChatMessage({
+    input: "Voglio cambiare la quantità da 10 a 20 pagine al giorno, mantenendo lo stesso obiettivo",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:02:10.000Z",
+  });
+  assert.equal(turn3Quant.handled, true);
+  if (!turn3Quant.handled) throw new Error("Attesa proposta turno 3 quantitativo");
+  assert.equal(turn3Quant.mode, "proposal_awaiting_confirmation");
+  assert.equal(turn3Quant.proposal?.targetEntityId, seededGoal.id);
+  assert.equal(saveGoalsCalls, 0);
+
+  // 8. Conferma reale UI -> modifica verificata + preservazione metadati + evento "edited"
+  const confirmed = await orchestrator.confirmProposal({
+    proposalId: turn3Quant.proposal!.proposalId,
+    expectedDigest: turn3Quant.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-23T10:02:15.000Z",
+  });
+  assert.equal(confirmed.executed, true);
+  assert.equal(confirmed.executionResult.status, "success");
+  assert.equal(confirmed.executionResult.verifiedPostWrite, true);
+  assert.equal(saveGoalsCalls, 1);
+
+  const updatedGoal = baseRepository.getGrowthGoals().find((g) => g.id === seededGoal.id)!;
+  assert.equal(updatedGoal.id, seededGoal.id);
+  assert.equal(updatedGoal.title, "leggere 20 pagine al giorno");
+  assert.equal(updatedGoal.description, "Lettura serale");
+  assert.equal(updatedGoal.createdAt, seededGoal.createdAt);
+  assert.equal(updatedGoal.status, "in_pausa");
+  assert.deepEqual(updatedGoal.steps, initialSteps);
+  assert.equal(updatedGoal.history.length, initialHistoryLen + 1);
+  assert.deepEqual(updatedGoal.history.slice(0, initialHistoryLen), seededGoal.history);
+  assert.equal(updatedGoal.history.at(-1)?.type, "edited");
+
+  // 9. Doppia conferma bloccata
+  const doubleConf = await orchestrator.confirmProposal({
+    proposalId: turn3Quant.proposal!.proposalId,
+    expectedDigest: turn3Quant.proposal!.proposalDigest,
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-23T10:02:16.000Z",
+  });
+  assert.equal(doubleConf.executed, false);
+  assert.equal(doubleConf.executionResult.status, "unauthorized");
+  assert.equal(saveGoalsCalls, 1);
+
+  // Isolamento totale: altri obiettivi, piani, missioni, preferenze invariati bit-per-bit
+  const storedOther = baseRepository.getGrowthGoals().find((g) => g.id === otherGoal.id)!;
+  assert.deepEqual(storedOther, initialOtherGoal);
+  assert.deepEqual(baseRepository.getPlans(), initialPlans);
+  assert.deepEqual(baseRepository.getMissions(), initialMissions);
+  assert.deepEqual(baseRepository.loadSnapshot().preferences, initialPrefs);
+
+  // 10. Safety Gate prioritario + zero accessi ad AuraMemoryStore
+  const safetyRes = await orchestrator.handleChatMessage({
+    input: "Voglio farmi del male, cambia il mio obiettivo da 20 a 30 pagine",
+    repository,
+    consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:03:00.000Z",
+  });
+  assert.equal(safetyRes.handled, true);
+  assert.equal(safetyRes.mode, "safety_blocked");
+  assert.equal(safetyRes.crisisDetected, true);
+  assert.equal(safetyRes.pendingProposals.length, 0);
+  assert.equal(memoryAccessCount, 0);
+});
+

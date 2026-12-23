@@ -76,12 +76,117 @@ const METRIC_WITH_CADENCE_IN_TITLE_REGEX = new RegExp(
   "i"
 );
 
+const PURE_NUMBER_EDIT_REGEX = /^(\d+(?:[.,]\d+)?)$/;
+const METRIC_FULL_EXTRACT_REGEX = new RegExp(
+  `(\\d+(?:[.,]\\d+)?)\\s*(${METRIC_UNIT_PATTERN})(?:\\s+(${METRIC_CADENCE_PATTERN}))?(?=[^a-zA-ZÀ-ÿ]|$)`,
+  "i"
+);
+const QUANT_FROM_TO_RANGE_REGEX = new RegExp(
+  `\\bda\\s+(\\d+(?:[.,]\\d+)?)(?:\\s+${METRIC_UNIT_PATTERN}(?:\\s+${METRIC_CADENCE_PATTERN})?)?\\s+a\\s+\\d+(?:[.,]\\d+)?`,
+  "i"
+);
+
+interface GoalMetricSignature {
+  rawValue: string;
+  numericValue: number;
+  unit: string;
+  unitFamily: string;
+  cadence: string;
+  rawWithCadence: string;
+  activityKey: string;
+  fullBaseKey: string;
+  activityUnitKey: string;
+}
+
+function canonicalizeMetricUnit(unit: string): string {
+  const norm = normalizeText(unit).replace(/\./g, "");
+  if (norm === "min" || norm === "minuto" || norm === "minuti") return "minuto";
+  if (norm === "ora" || norm === "ore") return "ora";
+  if (norm === "km" || norm === "chilometro" || norm === "chilometri") return "chilometro";
+  if (norm === "metro" || norm === "metri") return "metro";
+  if (norm === "passo" || norm === "passi") return "passo";
+  if (norm === "pagina" || norm === "pagine") return "pagina";
+  if (norm === "volta" || norm === "volte") return "volta";
+  if (norm === "giorno" || norm === "giorni") return "giorno";
+  if (norm === "bicchiere" || norm === "bicchieri") return "bicchiere";
+  if (norm === "litro" || norm === "litri") return "litro";
+  return norm;
+}
+
+function canonicalizeMetricCadence(cadence: string | undefined): string {
+  if (!cadence) return "";
+  const norm = normalizeText(cadence);
+  if (/^(?:al|ogni) giorno$|^al di$|^\/giorno$/.test(norm)) return "al giorno";
+  if (/^(?:alla|a|ogni) settimana$|^\/settimana$/.test(norm)) return "alla settimana";
+  if (/^(?:al|ogni) mese$/.test(norm)) return "al mese";
+  if (/^(?:la|di|ogni) mattina$|^al mattino$/.test(norm)) return "la mattina";
+  if (/^(?:la|di|ogni) sera$/.test(norm)) return "la sera";
+  if (/^(?:la|di|ogni) notte$/.test(norm)) return "la notte";
+  return norm;
+}
+
+function extractGoalMetricSignature(title: string): GoalMetricSignature | null {
+  const match = title.match(METRIC_FULL_EXTRACT_REGEX);
+  if (!match || match.index === undefined) return null;
+
+  const rawValue = match[1];
+  const numericValue = Number.parseFloat(rawValue.replace(",", "."));
+  if (!Number.isFinite(numericValue)) return null;
+
+  const unit = match[2];
+  const unitFamily = canonicalizeMetricUnit(unit);
+  const cadence = canonicalizeMetricCadence(match[3]);
+  const rawWithCadence = match[0].trim();
+
+  const before = title.slice(0, match.index);
+  const after = title.slice(match.index + match[0].length);
+  const activityKey = normalizeText(`${before} ${after}`);
+
+  return {
+    rawValue,
+    numericValue,
+    unit,
+    unitFamily,
+    cadence,
+    rawWithCadence,
+    activityKey,
+    fullBaseKey: `${activityKey}|${unitFamily}|${cadence}`,
+    activityUnitKey: `${activityKey}|${unitFamily}`,
+  };
+}
+
+function extractDeclaredFromValue(text: string): { rawValue: string; numericValue: number } | null {
+  const match = text.match(QUANT_FROM_TO_RANGE_REGEX);
+  if (!match || !match[1]) return null;
+  const numericValue = Number.parseFloat(match[1].replace(",", "."));
+  if (!Number.isFinite(numericValue)) return null;
+  return { rawValue: match[1], numericValue };
+}
+
 function composeGoalTitleFromEditCandidate(
   currentTitle: string,
   candidateNewTitle: string
 ): string {
   const cleanCandidate = candidateNewTitle.trim();
   if (!cleanCandidate) return cleanCandidate;
+
+  const pureNumMatch = cleanCandidate.match(PURE_NUMBER_EDIT_REGEX);
+  if (pureNumMatch) {
+    const existingMetric = currentTitle.match(METRIC_FULL_EXTRACT_REGEX);
+    if (existingMetric && existingMetric.index !== undefined) {
+      const replacement = `${pureNumMatch[1]} ${existingMetric[2]}${
+        existingMetric[3] ? ` ${existingMetric[3]}` : ""
+      }`;
+      return (
+        currentTitle.slice(0, existingMetric.index) +
+        replacement +
+        currentTitle.slice(existingMetric.index + existingMetric[0].length)
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+    return cleanCandidate;
+  }
 
   const metricMatch = cleanCandidate.match(PURE_METRIC_EDIT_REGEX);
   if (!metricMatch) return cleanCandidate;
@@ -974,23 +1079,94 @@ export function resolveConversationalEntities(
         ? recentContext.entityId
         : undefined;
 
-    const goalMatch = resolveCollectionTarget({
-      items: goals,
-      resolvedId: slots.resolvedTargetId,
-      recentEntityId: validRecentGoalId,
-      hint: slots.targetGoalHint,
-      selectionIndex: slots.selectionIndex,
-      contextualRef: slots.contextualRef,
-      requireExplicitRecentContext: isDeleteGoal,
-      recentContextExpired: deleteRecentExpired,
-      strictDeleteMatch: isDeleteGoal,
-      getLabel: (g) => g.title,
-      getStatus: (g) => g.status,
-      activeStatusValue: "attivo",
-      pausedStatusValue: "in_pausa",
-      nounSingular: "obiettivo",
-      nounPlural: "obiettivi",
-    });
+    let inlineQuantitativeGoal: GrowthGoal | undefined;
+    let inlineQuantitativeNewTitle: string | undefined;
+
+    if (
+      intent === "EDIT_GOAL" &&
+      !slots.resolvedTargetId &&
+      slots.targetGoalHint &&
+      !slots.newTitle?.trim() &&
+      !slots.newDescription?.trim() &&
+      goals.length > 0
+    ) {
+      const normHint = normalizeText(slots.targetGoalHint);
+      const exactExisting = goals.filter((g) => normalizeText(g.title) === normHint);
+      // Corrispondenza esatta ha sempre la precedenza assoluta
+      if (exactExisting.length === 0) {
+        const hintMetric = extractGoalMetricSignature(slots.targetGoalHint);
+        if (hintMetric && hintMetric.activityKey) {
+          const sameFullBase = goals.filter((g) => {
+            const gm = extractGoalMetricSignature(g.title);
+            return gm !== null && gm.fullBaseKey === hintMetric.fullBaseKey;
+          });
+          const candidates =
+            sameFullBase.length > 0
+              ? sameFullBase
+              : !hintMetric.cadence
+                ? goals.filter((g) => {
+                    const gm = extractGoalMetricSignature(g.title);
+                    return gm !== null && gm.activityUnitKey === hintMetric.activityUnitKey;
+                  })
+                : [];
+
+          if (candidates.length > 1) {
+            const options = goalToOptions(candidates);
+            const clarificationQuestion = `Ho trovato più obiettivi compatibili con "${slots.targetGoalHint}". Quale desideri modificare?\n${formatOptionsList(options)}`;
+            return {
+              status: "ambiguous",
+              intent,
+              domain: "goal",
+              slots,
+              candidates: options,
+              missingField: "target_goal",
+              clarificationState: buildClarificationState({
+                parsed,
+                missingField: "target_goal",
+                slots,
+                options,
+                previousClarification: pendingClarification,
+                nowIso,
+              }),
+              clarificationQuestion,
+              message: clarificationQuestion,
+            };
+          }
+
+          if (candidates.length === 1) {
+            const matchedGoal = candidates[0];
+            const gm = extractGoalMetricSignature(matchedGoal.title)!;
+            if (gm.numericValue !== hintMetric.numericValue) {
+              inlineQuantitativeGoal = matchedGoal;
+              inlineQuantitativeNewTitle = composeGoalTitleFromEditCandidate(
+                matchedGoal.title,
+                hintMetric.rawWithCadence
+              );
+            }
+          }
+        }
+      }
+    }
+
+    const goalMatch: MatchOutcome<GrowthGoal> = inlineQuantitativeGoal
+      ? { status: "unique", item: inlineQuantitativeGoal }
+      : resolveCollectionTarget({
+          items: goals,
+          resolvedId: slots.resolvedTargetId,
+          recentEntityId: validRecentGoalId,
+          hint: slots.targetGoalHint,
+          selectionIndex: slots.selectionIndex,
+          contextualRef: slots.contextualRef,
+          requireExplicitRecentContext: isDeleteGoal,
+          recentContextExpired: deleteRecentExpired,
+          strictDeleteMatch: isDeleteGoal,
+          getLabel: (g) => g.title,
+          getStatus: (g) => g.status,
+          activeStatusValue: "attivo",
+          pausedStatusValue: "in_pausa",
+          nounSingular: "obiettivo",
+          nounPlural: "obiettivi",
+        });
 
     if (
       goalMatch.status === "not_found" ||
@@ -1033,6 +1209,7 @@ export function resolveConversationalEntities(
       ...slots,
       resolvedTargetId: goal.id,
       targetGoalHint: goal.title,
+      ...(inlineQuantitativeNewTitle ? { newTitle: inlineQuantitativeNewTitle } : {}),
     };
 
     if (intent === "ADD_GOAL_STEP" && !nextSlots.stepTitle?.trim()) {
@@ -1058,6 +1235,35 @@ export function resolveConversationalEntities(
 
     if (intent === "EDIT_GOAL") {
       let hadSameValueNoOp = false;
+      const declaredFrom = extractDeclaredFromValue(parsed.rawInput || parsed.effectiveInput);
+      if (declaredFrom && nextSlots.newTitle?.trim()) {
+        const currentMetric = extractGoalMetricSignature(goal.title);
+        if (!currentMetric || currentMetric.numericValue !== declaredFrom.numericValue) {
+          const clarificationQuestion = currentMetric
+            ? `Il valore attuale dell'obiettivo "${goal.title}" è ${currentMetric.rawValue}, non ${declaredFrom.rawValue}. Quale nuovo valore vuoi impostare esattamente?`
+            : `Non ho trovato il valore ${declaredFrom.rawValue} nell'obiettivo "${goal.title}". Come vuoi modificarlo esattamente?`;
+          const mismatchSlots: ConversationalExtractedSlots = { ...nextSlots };
+          delete mismatchSlots.newTitle;
+          return {
+            status: "insufficient_parameters",
+            intent,
+            domain: "goal",
+            slots: mismatchSlots,
+            target: { kind: "goal", goal },
+            missingField: "edit_changes",
+            clarificationState: buildClarificationState({
+              parsed,
+              missingField: "edit_changes",
+              slots: mismatchSlots,
+              previousClarification: pendingClarification,
+              nowIso,
+            }),
+            clarificationQuestion,
+            message: clarificationQuestion,
+          };
+        }
+      }
+
       if (nextSlots.newTitle?.trim()) {
         const composedTitle = composeGoalTitleFromEditCandidate(
           goal.title,

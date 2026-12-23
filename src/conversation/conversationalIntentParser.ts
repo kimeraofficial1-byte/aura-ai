@@ -303,14 +303,110 @@ function isVagueEditChangeValue(candidate: string): boolean {
   return VAGUE_EDIT_CHANGE_REGEX.test(normalized);
 }
 
+const GOAL_METRIC_UNIT_SOURCE =
+  "(?:minuti|minuto|min\\.?|ore|ora|km|chilometri|chilometro|metri|metro|passi|passo|pagine|pagina|volte|volta|giorni|giorno|bicchieri|bicchiere|litri|litro)";
+const GOAL_METRIC_CADENCE_SOURCE =
+  "(?:(?:al|ogni)\\s+(?:giorno|mattin[oa]|sera|notte|settimana|mese)|(?:la|di)\\s+(?:mattina|sera|notte)|(?:alla|a)\\s+settimana|al\\s+d[ìi](?![a-zA-ZÀ-ÿ])|/giorno|/settimana)";
+const QUANT_METRIC_VALUE_SOURCE = `(\\d+(?:[.,]\\d+)?(?:\\s+${GOAL_METRIC_UNIT_SOURCE}(?:\\s+${GOAL_METRIC_CADENCE_SOURCE})?)?)`;
+const QUANT_EDIT_VERB_SOURCE =
+  "(?:aumenta(?:re|rlo|rla|lo|la)?|ridu(?:rre|rlo|rla|ci|cilo|cila|cerlo|cerla)|diminui(?:sci|scilo|scila|re|rlo|rla)|incrementa(?:re|rlo|rla|lo|la)?|alza(?:re|rlo|rla|lo|la)?|abbassa(?:re|rlo|rla|lo|la)?|port(?:a|are|arlo|arla|alo|ala|iamolo)|cambi(?:a|are|arlo|arla|alo|ala|iamolo)|modific(?:a|are|arlo|arla|alo|ala)|aggiorn(?:a|are|arlo|arla|alo|ala)|impost(?:a|are|arlo|arla|alo|ala)|passa(?:re)?)";
+const QUANT_RANGE_EDIT_REGEX = new RegExp(
+  `\\bda\\s+\\d+(?:[.,]\\d+)?(?:\\s+${GOAL_METRIC_UNIT_SOURCE}(?:\\s+${GOAL_METRIC_CADENCE_SOURCE})?)?\\s+a\\s+${QUANT_METRIC_VALUE_SOURCE}(?=[\\s.,;!]|$)`,
+  "i"
+);
+const QUANT_VERB_TARGET_EDIT_REGEX = new RegExp(
+  `\\b${QUANT_EDIT_VERB_SOURCE}(?:\\s+(?:la\\s+quantit[àa]|il\\s+valore|il\\s+numero|l['’]?obiettivo|il\\s+mio\\s+obiettivo|lo|la))?\\s+(?:a|in)\\s+${QUANT_METRIC_VALUE_SOURCE}(?=[\\s.,;!]|$)`,
+  "i"
+);
+const QUANT_BARE_VALUE_REGEX = new RegExp(
+  `^(?:(?:a|in)\\s+)?${QUANT_METRIC_VALUE_SOURCE}$`,
+  "i"
+);
+const CONSERVATIVE_EDIT_TAIL_REGEX =
+  /(?:,\s*|\s+)(?:mantenendo|lasciando|conservando|tenendo|senza\s+(?:cambiare|modificare))\s+(?:lo\s+stesso\s+obiettivo|la\s+stessa\s+attivit[àa]|il\s+titolo(?:\s+esistente)?|il\s+resto|uguale\s+il\s+resto|tutto\s+il\s+resto|il\s+nome(?:\s+dell['’]obiettivo)?)\b.*$/i;
+const STANDALONE_CONSERVATIVE_CLAUSE_REGEX =
+  /^(?:(?:vorrei|voglio)\s+)?(?:mantenendo|mantenere|lasciando|lasciare|conservando|conservare|tenendo|tenere)\s+(?:lo\s+stesso\s+obiettivo|la\s+stessa\s+attivit[àa]|il\s+titolo(?:\s+esistente)?|il\s+nome(?:\s+dell['’]obiettivo)?)\s*[.!]?$/i;
+
+function stripConservativeEditTail(raw: string): string {
+  const cleaned = cleanExtractedPhrase(raw);
+  if (!cleaned || STANDALONE_CONSERVATIVE_CLAUSE_REGEX.test(cleaned)) return "";
+  return cleanExtractedPhrase(cleaned.replace(CONSERVATIVE_EDIT_TAIL_REGEX, ""));
+}
+
+function isPositiveMetricValue(candidate: string): boolean {
+  const numMatch = candidate.match(/^(\d+(?:[.,]\d+)?)/);
+  if (!numMatch) return false;
+  const val = Number.parseFloat(numMatch[1].replace(",", "."));
+  return Number.isFinite(val) && val > 0;
+}
+
+function isNumericOnlyOrGenericGoalHint(candidate: string): boolean {
+  const cleaned = cleanExtractedPhrase(candidate);
+  if (!cleaned) return true;
+  if (/^\d+(?:[.,]\d+)?$/.test(cleaned)) return true;
+  if (/^(?:da\s+\d|la\s+quantit[àa]|quantit[àa]|il\s+valore|valore|il\s+numero|numero)$/i.test(cleaned)) {
+    return true;
+  }
+  return isPurelyGenericTitleNoise(cleaned, "goal");
+}
+
+function extractQuantitativeGoalEditValue(raw: string): string | undefined {
+  const stripped = stripConservativeEditTail(raw);
+  if (!stripped) return undefined;
+
+  const rangeMatch = stripped.match(QUANT_RANGE_EDIT_REGEX);
+  if (rangeMatch && rangeMatch[1]) {
+    const val = cleanExtractedPhrase(rangeMatch[1]);
+    if (isPositiveMetricValue(val)) return val;
+  }
+
+  const verbMatch = stripped.match(QUANT_VERB_TARGET_EDIT_REGEX);
+  if (verbMatch && verbMatch[1]) {
+    const val = cleanExtractedPhrase(verbMatch[1]);
+    if (isPositiveMetricValue(val)) return val;
+  }
+
+  return undefined;
+}
+
+function extractGoalHintBeforeQuantitativeClause(raw: string): string | undefined {
+  const stripped = stripConservativeEditTail(raw);
+  if (!stripped) return undefined;
+  const clauseIdx = stripped.search(
+    new RegExp(
+      `(?:\\bda\\s+\\d+(?:[.,]\\d+)?(?:\\s+${GOAL_METRIC_UNIT_SOURCE}(?:\\s+${GOAL_METRIC_CADENCE_SOURCE})?)?\\s+a\\s+\\d+|\\b(?:portandol[oa]|cambiandol[oa]|aggiornandol[oa]|aumentandol[oa]|riducendol[oa]|impostandol[oa])\\s+(?:a|in)\\s+\\d+|\\b(?:la\\s+quantit[àa]|il\\s+valore|il\\s+numero)\\s+(?:da|a|in)\\s+\\d+)`,
+      "i"
+    )
+  );
+  if (clauseIdx <= 0) return undefined;
+  const prefix = stripped.slice(0, clauseIdx).trim();
+  const afterNoun = prefix.match(
+    /\bobiettiv[oi](?:\s+personale|\s+di\s+crescita)?(?:\s+(?:chiamat[oa]|intitolat[oa]|dal\s+titolo))?\s*[:\-–]?\s+(.+)$/i
+  );
+  if (!afterNoun || !afterNoun[1]) return undefined;
+  const candidate = stripLeadingArticleAndPreposition(afterNoun[1]);
+  if (!candidate || isNumericOnlyOrGenericGoalHint(candidate)) return undefined;
+  return candidate;
+}
+
 function stripEditValueWrappers(raw: string): string {
-  const withoutLeadModal = cleanExtractedPhrase(raw).replace(
+  const withoutTail = stripConservativeEditTail(raw);
+  if (!withoutTail) return "";
+  const quantRange = withoutTail.match(QUANT_RANGE_EDIT_REGEX);
+  if (quantRange && quantRange[1] && isPositiveMetricValue(quantRange[1])) {
+    return cleanExtractedPhrase(quantRange[1]);
+  }
+  const quantVerb = withoutTail.match(QUANT_VERB_TARGET_EDIT_REGEX);
+  if (quantVerb && quantVerb[1] && isPositiveMetricValue(quantVerb[1])) {
+    return cleanExtractedPhrase(quantVerb[1]);
+  }
+  const withoutLeadModal = cleanExtractedPhrase(withoutTail).replace(
     /^(?:vorrei|voglio|preferirei|pensavo di|proviamo a)\s+/i,
     ""
   );
   const withoutActionVerb = withoutLeadModal
     .replace(
-      /^(?:port(?:a|alo|ala|arlo|arla|are|iamolo)\s+(?:a|in)|cambi(?:a|alo|ala|arlo|arla|are|iamolo)(?:\s+(?:il\s+titolo|lo))?\s+(?:in|a|con)|rinomin(?:a|alo|ala|arlo|arla|are)(?:\s+in)?|modific(?:a|alo|ala|arlo|arla|are)(?:\s+(?:il\s+titolo))?\s+(?:in|a|con)|aggiorn(?:a|alo|ala|arlo|arla|are)(?:\s+(?:in|a|con))|impost(?:a|alo|ala|arlo|arla|are)(?:\s+(?:a|in|come))|chiam(?:a|alo|ala|arlo|arla)(?:\s+in)?|fall[oa]\s+diventare|(?:il\s+)?(?:nuovo\s+)?titolo(?:\s+(?:è|e(?![a-zA-ZÀ-ÿ])))?\s*[:\-]?)\s+/i,
+      /^(?:port(?:a|alo|ala|arlo|arla|are|iamolo)\s+(?:a|in)|aument(?:a|alo|ala|arlo|arla|are)\s+(?:a|in)|ridu(?:rre|rlo|rla|ci|cilo|cila|cerlo|cerla)\s+(?:a|in)|diminui(?:sci|scilo|scila|rlo|rla|re)\s+(?:a|in)|increment(?:a|alo|ala|arlo|arla|are)\s+(?:a|in)|alz(?:a|alo|ala|arlo|arla|are)\s+(?:a|in)|abbass(?:a|alo|ala|arlo|arla|are)\s+(?:a|in)|cambi(?:a|alo|ala|arlo|arla|are|iamolo)(?:\s+(?:il\s+titolo|la\s+quantit[àa]|il\s+valore|il\s+numero|lo))?\s+(?:in|a|con)|rinomin(?:a|alo|ala|arlo|arla|are)(?:\s+in)?|modific(?:a|alo|ala|arlo|arla|are)(?:\s+(?:il\s+titolo|la\s+quantit[àa]|il\s+valore|il\s+numero))?\s+(?:in|a|con)|aggiorn(?:a|alo|ala|arlo|arla|are)(?:\s+(?:la\s+quantit[àa]|il\s+valore|il\s+numero))?\s+(?:in|a|con)|impost(?:a|alo|ala|arlo|arla|are)(?:\s+(?:a|in|come))|chiam(?:a|alo|ala|arlo|arla)(?:\s+in)?|fall[oa]\s+diventare|(?:il\s+)?(?:nuovo\s+)?(?:titolo|valore|quantit[àa])(?:\s+(?:è|e(?![a-zA-ZÀ-ÿ])))?\s*[:\-]?)\s+/i,
       ""
     )
     .replace(/^a\s+(?=\d)/i, "");
@@ -1070,31 +1166,56 @@ function parseFreshConversationalInput(
             }
           }
         }
-      } else if (
-        renameNoTargetMatch &&
-        !/^(?:corso|pausa)\b/i.test(cleanExtractedPhrase(renameNoTargetMatch[1]))
-      ) {
-        const nextTitle = cleanExtractedPhrase(renameNoTargetMatch[1]);
-        if (
-          nextTitle &&
-          !isPurelyGenericTitleNoise(nextTitle, "goal") &&
-          !isVagueEditChangeValue(nextTitle)
-        ) {
-          slots.newTitle = nextTitle;
-        }
-      } else if (renameMatch) {
-        const hint = stripLeadingArticleAndPreposition(renameMatch[1]);
-        const nextTitle = cleanExtractedPhrase(renameMatch[2]);
-        if (hint && !isPurelyGenericTitleNoise(hint, "goal")) slots.targetGoalHint = hint;
-        if (
-          nextTitle &&
-          !isPurelyGenericTitleNoise(nextTitle, "goal") &&
-          !isVagueEditChangeValue(nextTitle)
-        ) {
-          slots.newTitle = nextTitle;
-        }
       } else {
-        slots.targetGoalHint = extractDomainHint(clean, "goal");
+        const cleanNoTail = stripConservativeEditTail(clean);
+        const isQuantRange = QUANT_RANGE_EDIT_REGEX.test(cleanNoTail);
+        const quantNewValue = extractQuantitativeGoalEditValue(clean);
+        const explicitTargetBeforeQuant = quantNewValue
+          ? extractGoalHintBeforeQuantitativeClause(clean)
+          : undefined;
+
+        if (quantNewValue && (isQuantRange || !renameNoTargetMatch)) {
+          const hintFromRename =
+            !isQuantRange && renameMatch ? stripLeadingArticleAndPreposition(renameMatch[1]) : undefined;
+          const chosenHint =
+            explicitTargetBeforeQuant ??
+            (hintFromRename && !isNumericOnlyOrGenericGoalHint(hintFromRename)
+              ? hintFromRename
+              : undefined);
+          if (chosenHint) {
+            slots.targetGoalHint = chosenHint;
+          }
+          slots.newTitle = quantNewValue;
+        } else if (
+          renameNoTargetMatch &&
+          !/^(?:corso|pausa)\b/i.test(cleanExtractedPhrase(renameNoTargetMatch[1]))
+        ) {
+          const nextTitle = cleanExtractedPhrase(
+            stripConservativeEditTail(renameNoTargetMatch[1])
+          );
+          if (
+            nextTitle &&
+            !isPurelyGenericTitleNoise(nextTitle, "goal") &&
+            !isVagueEditChangeValue(nextTitle)
+          ) {
+            slots.newTitle = nextTitle;
+          }
+        } else if (renameMatch) {
+          const hint = stripLeadingArticleAndPreposition(renameMatch[1]);
+          const nextTitle = cleanExtractedPhrase(stripConservativeEditTail(renameMatch[2]));
+          if (hint && !isNumericOnlyOrGenericGoalHint(hint)) {
+            slots.targetGoalHint = hint;
+          }
+          if (
+            nextTitle &&
+            !isPurelyGenericTitleNoise(nextTitle, "goal") &&
+            !isVagueEditChangeValue(nextTitle)
+          ) {
+            slots.newTitle = nextTitle;
+          }
+        } else {
+          slots.targetGoalHint = extractDomainHint(clean, "goal");
+        }
       }
 
       return buildMatch({
@@ -1431,27 +1552,41 @@ export function parseConversationalIntentV2(
   // preserva il target già identificato dal chiarimento precedente.
   const freshAttempt = parseFreshConversationalInput(input, false, true, recentContext, nowIso);
   if (freshAttempt.matched) {
-    if (
+    const isSameEditChangesClarification =
       pendingClarification.missingField === "edit_changes" &&
       freshAttempt.intent === pendingClarification.intent &&
-      freshAttempt.domain === pendingClarification.domain &&
-      !freshAttempt.slots.targetGoalHint &&
-      !freshAttempt.slots.targetPlanHint &&
-      !freshAttempt.slots.resolvedTargetId &&
-      !freshAttempt.slots.selectionIndex &&
-      !freshAttempt.slots.contextualRef &&
-      pendingClarification.partialSlots.resolvedTargetId
-    ) {
-      return {
-        ...freshAttempt,
-        slots: {
-          ...pendingClarification.partialSlots,
-          ...freshAttempt.slots,
-        },
-        fromClarification: true,
-      };
+      freshAttempt.domain === pendingClarification.domain;
+    const hasEffectiveEditChange =
+      Boolean(freshAttempt.slots.newTitle?.trim()) ||
+      Boolean(freshAttempt.slots.newDescription?.trim()) ||
+      freshAttempt.slots.dailyMinutesLimit !== undefined;
+
+    if (isSameEditChangesClarification) {
+      if (hasEffectiveEditChange) {
+        if (
+          !freshAttempt.slots.targetGoalHint &&
+          !freshAttempt.slots.targetPlanHint &&
+          !freshAttempt.slots.resolvedTargetId &&
+          !freshAttempt.slots.selectionIndex &&
+          !freshAttempt.slots.contextualRef &&
+          pendingClarification.partialSlots.resolvedTargetId
+        ) {
+          return {
+            ...freshAttempt,
+            slots: {
+              ...pendingClarification.partialSlots,
+              ...freshAttempt.slots,
+            },
+            fromClarification: true,
+          };
+        }
+        return freshAttempt;
+      }
+      // freshAttempt non contiene modifiche effettive (newTitle/newDescription/dailyMinutesLimit):
+      // prosegue nel ramo dedicato edit_changes preservando resolvedTargetId e contesto.
+    } else {
+      return freshAttempt;
     }
-    return freshAttempt;
   }
 
   if (isLikelyTopicChangeOrChatDuringClarification(clean)) {
@@ -1547,14 +1682,32 @@ export function parseConversationalIntentV2(
         mergedSlots.newDescription = nextDesc;
       }
     } else if (minutes === undefined || pendingClarification.domain !== "plan") {
-      const nextTitle = stripEditValueWrappers(clean);
-      const kind = pendingClarification.domain === "plan" ? "plan" : "goal";
-      if (
-        nextTitle &&
-        !isPurelyGenericTitleNoise(nextTitle, kind) &&
-        !isVagueEditChangeValue(nextTitle)
-      ) {
-        mergedSlots.newTitle = nextTitle;
+      if (pendingClarification.domain === "goal") {
+        const strippedTail = stripConservativeEditTail(clean);
+        const quantVal = extractQuantitativeGoalEditValue(clean);
+        const bareVal = strippedTail.match(QUANT_BARE_VALUE_REGEX);
+        const candidate =
+          quantVal ??
+          (bareVal && bareVal[1] && isPositiveMetricValue(bareVal[1])
+            ? cleanExtractedPhrase(bareVal[1])
+            : stripEditValueWrappers(clean));
+        if (
+          candidate &&
+          !isPurelyGenericTitleNoise(candidate, "goal") &&
+          !isVagueEditChangeValue(candidate) &&
+          !STANDALONE_CONSERVATIVE_CLAUSE_REGEX.test(candidate)
+        ) {
+          mergedSlots.newTitle = candidate;
+        }
+      } else {
+        const nextTitle = stripEditValueWrappers(clean);
+        if (
+          nextTitle &&
+          !isPurelyGenericTitleNoise(nextTitle, "plan") &&
+          !isVagueEditChangeValue(nextTitle)
+        ) {
+          mergedSlots.newTitle = nextTitle;
+        }
       }
     }
     return buildMatch({
