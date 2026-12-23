@@ -39,11 +39,29 @@ export type ConversationalContextualRef =
   | "active"
   | "paused";
 
+export const OPERATIONAL_RECENT_REF_STORAGE_KEY = "aura_operational_recent_ref_v1";
+export const OPERATIONAL_RECENT_REF_SCHEMA_VERSION = 1 as const;
+
+export interface PersistedOperationalRecentRef {
+  schemaVersion: typeof OPERATIONAL_RECENT_REF_SCHEMA_VERSION;
+  domain: "goal" | "plan";
+  entityId: string;
+  recordedAt: string;
+}
+
+export interface RecentOperationalRefStoragePort {
+  load(): string | null;
+  save(serialized: string): void;
+  clear(): void;
+}
+
 export interface ConversationalRecentContext {
   domain: "goal" | "plan";
   entityId: string;
   intent: ConversationalV2Intent;
   recordedAt: string;
+  /** Flag esclusivamente runtime: indica un riferimento ripristinato dopo riavvio. */
+  restoredFromPersistence?: boolean;
 }
 
 export interface ConversationalExtractedSlots {

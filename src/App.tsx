@@ -31,6 +31,10 @@ import {
   ConversationalV2ChatOrchestrator,
   type ConversationalV2PendingProposalEntry,
 } from "./conversation/conversationalV2ChatOrchestrator";
+import {
+  OPERATIONAL_RECENT_REF_STORAGE_KEY,
+  type RecentOperationalRefStoragePort,
+} from "./conversation/conversationalV2Types";
 import { ConversationalV2ProposalCard } from "./conversation/ConversationalV2ProposalCard";
 import { CognitiveCoordinator } from "./cognitive/cognitiveCoordinator";
 import {
@@ -1102,6 +1106,35 @@ export async function executeAppOperationalDeletion(params: {
   }
 }
 
+function createLocalRecentOperationalRefStorage(): RecentOperationalRefStoragePort {
+  return {
+    load() {
+      try {
+        if (typeof window === "undefined" || !window.localStorage) return null;
+        return window.localStorage.getItem(OPERATIONAL_RECENT_REF_STORAGE_KEY);
+      } catch {
+        return null;
+      }
+    },
+    save(serialized: string) {
+      try {
+        if (typeof window === "undefined" || !window.localStorage) return;
+        window.localStorage.setItem(OPERATIONAL_RECENT_REF_STORAGE_KEY, serialized);
+      } catch {
+        // Fail-closed: nessun impatto sui dati operativi primari.
+      }
+    },
+    clear() {
+      try {
+        if (typeof window === "undefined" || !window.localStorage) return;
+        window.localStorage.removeItem(OPERATIONAL_RECENT_REF_STORAGE_KEY);
+      } catch {
+        // Fail-closed: nessun impatto sui dati operativi primari.
+      }
+    },
+  };
+}
+
 export default function App() {
   const memoryStore = useMemo(() => new AuraMemoryStore(), []);
   const experienceGraph = useMemo(() => new ExperienceGraphEngine(), []);
@@ -1144,7 +1177,17 @@ export default function App() {
   );
   const [pendingCognitiveAction, setPendingCognitiveAction] =
     useState<PendingCognitiveAction | null>(null);
-  const v2ChatOrchestrator = useMemo(() => new ConversationalV2ChatOrchestrator(), []);
+  const recentOperationalRefStorage = useMemo(
+    () => createLocalRecentOperationalRefStorage(),
+    []
+  );
+  const v2ChatOrchestrator = useMemo(
+    () =>
+      new ConversationalV2ChatOrchestrator(undefined, {
+        recentRefStorage: recentOperationalRefStorage,
+      }),
+    [recentOperationalRefStorage]
+  );
   const [v2PendingProposals, setV2PendingProposals] = useState<
     ConversationalV2PendingProposalEntry[]
   >([]);
@@ -1276,6 +1319,11 @@ export default function App() {
           gateNow.status !== "protection_corrupted";
         bootRecoveryCompletedRef.current = ready;
         setBootRecoveryCompleted(ready);
+        if (ready && !deletingOperationalRef.current) {
+          v2ChatOrchestrator.hydrateRecentVerifiedEntity(dataRepository, {
+            bootRecoveryCompleted: true,
+          });
+        }
       },
     });
     bootRecoveryPromiseRef.current = bootPromise;
@@ -1799,6 +1847,11 @@ export default function App() {
       bootRecoveryCompletedRef.current = ready;
       if (isMountedRef.current) {
         setBootRecoveryCompleted(ready);
+      }
+      if (ready && !deletingOperationalRef.current) {
+        v2ChatOrchestrator.hydrateRecentVerifiedEntity(dataRepository, {
+          bootRecoveryCompleted: true,
+        });
       }
       return ready;
     }

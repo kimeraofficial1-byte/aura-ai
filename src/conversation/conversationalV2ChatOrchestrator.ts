@@ -23,12 +23,77 @@ import {
   buildProposalConfirmationResponse,
   type ConversationalV2Response,
 } from "./conversationalV2ResponseBuilder";
-import type {
-  ConversationalRecentContext,
-  ConversationalV2Intent,
-  EntityResolutionOutcome,
-  PendingClarificationState,
+import {
+  OPERATIONAL_RECENT_REF_SCHEMA_VERSION,
+  type ConversationalRecentContext,
+  type ConversationalV2Intent,
+  type EntityResolutionOutcome,
+  type PendingClarificationState,
+  type PersistedOperationalRecentRef,
+  type RecentOperationalRefStoragePort,
 } from "./conversationalV2Types";
+
+const PERSISTED_RECENT_REF_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SAFE_ENTITY_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/;
+const ALLOWED_PERSISTED_REF_KEYS = new Set([
+  "schemaVersion",
+  "domain",
+  "entityId",
+  "recordedAt",
+]);
+
+function parseAndValidatePersistedRecentRef(
+  raw: string | null,
+  nowIso: string
+): PersistedOperationalRecentRef | null {
+  if (!raw || typeof raw !== "string") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (
+    keys.length !== ALLOWED_PERSISTED_REF_KEYS.size ||
+    !keys.every((k) => ALLOWED_PERSISTED_REF_KEYS.has(k))
+  ) {
+    return null;
+  }
+  if (record.schemaVersion !== OPERATIONAL_RECENT_REF_SCHEMA_VERSION) {
+    return null;
+  }
+  if (record.domain !== "goal" && record.domain !== "plan") {
+    return null;
+  }
+  if (
+    typeof record.entityId !== "string" ||
+    !SAFE_ENTITY_ID_REGEX.test(record.entityId)
+  ) {
+    return null;
+  }
+  if (typeof record.recordedAt !== "string") {
+    return null;
+  }
+  const recordedMs = Date.parse(record.recordedAt);
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(recordedMs) || !Number.isFinite(nowMs)) {
+    return null;
+  }
+  if (recordedMs > nowMs || nowMs - recordedMs > PERSISTED_RECENT_REF_TTL_MS) {
+    return null;
+  }
+  return {
+    schemaVersion: OPERATIONAL_RECENT_REF_SCHEMA_VERSION,
+    domain: record.domain,
+    entityId: record.entityId,
+    recordedAt: record.recordedAt,
+  };
+}
 
 const BARE_TEXT_CONFIRMATION_REGEX =
   /^(?:s[ìi]|si|ok|okay|va bene|certo|confermo|conferma|procedi|esegui|fallo|accetto|d'accordo)[.!]?$/i;
@@ -201,14 +266,112 @@ function isBootGateBlockingWrites(repository: OperationalRepositoryPort): boolea
  */
 export class ConversationalV2ChatOrchestrator {
   private readonly executionEngine: ConversationalExecutionEngine;
+  private readonly recentRefStorage?: RecentOperationalRefStoragePort;
   private pendingClarification: PendingClarificationState | null = null;
   private pendingProposals: ConversationalV2PendingProposalEntry[] = [];
   private readonly consumedOrInvalidatedProposalIds = new Set<string>();
   private readonly inFlightProposalIds = new Set<string>();
   private recentVerifiedEntity: ConversationalRecentContext | null = null;
 
-  constructor(executionEngine?: ConversationalExecutionEngine) {
+  constructor(
+    executionEngine?: ConversationalExecutionEngine,
+    options?: { recentRefStorage?: RecentOperationalRefStoragePort }
+  ) {
     this.executionEngine = executionEngine ?? new ConversationalExecutionEngine();
+    this.recentRefStorage = options?.recentRefStorage;
+  }
+
+  private persistRecentRef(ctx: ConversationalRecentContext): void {
+    if (!this.recentRefStorage) return;
+    const payload: PersistedOperationalRecentRef = {
+      schemaVersion: OPERATIONAL_RECENT_REF_SCHEMA_VERSION,
+      domain: ctx.domain,
+      entityId: ctx.entityId,
+      recordedAt: ctx.recordedAt,
+    };
+    try {
+      this.recentRefStorage.save(JSON.stringify(payload));
+    } catch {
+      // Fail-closed: la persistenza del puntatore opzionale non deve mai interrompere o compromettere i dati operativi.
+    }
+  }
+
+  private clearRecentRef(): void {
+    this.recentVerifiedEntity = null;
+    if (!this.recentRefStorage) return;
+    try {
+      this.recentRefStorage.clear();
+    } catch {
+      // Ignora errori di rimozione storage locale.
+    }
+  }
+
+  hydrateRecentVerifiedEntity(
+    repository: OperationalRepositoryPort,
+    params?: { bootRecoveryCompleted?: boolean; nowIso?: string }
+  ): ConversationalRecentContext | null {
+    if (!this.recentRefStorage || params?.bootRecoveryCompleted !== true) {
+      return null;
+    }
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    let raw: string | null = null;
+    try {
+      raw = this.recentRefStorage.load();
+    } catch {
+      this.clearRecentRef();
+      return null;
+    }
+    if (!raw) {
+      this.recentVerifiedEntity = null;
+      return null;
+    }
+
+    const validated = parseAndValidatePersistedRecentRef(raw, nowIso);
+    if (!validated) {
+      this.clearRecentRef();
+      return null;
+    }
+
+    try {
+      const storage = repository.getStorageStatus();
+      const gate = repository.getBootProtectionGateReport();
+      if (
+        !storage.available ||
+        gate.status === "protection_unknown" ||
+        gate.status === "protection_unavailable" ||
+        gate.status === "protection_corrupted"
+      ) {
+        return null;
+      }
+      if (
+        gate.status === "blocked_by_tombstone" ||
+        gate.status === "blocked_by_guard"
+      ) {
+        this.clearRecentRef();
+        return null;
+      }
+      const snapshot = repository.loadSnapshot();
+      const exists =
+        validated.domain === "goal"
+          ? snapshot.growthGoals.some((g) => g.id === validated.entityId)
+          : snapshot.plans.some((p) => p.id === validated.entityId);
+      if (!exists) {
+        this.clearRecentRef();
+        return null;
+      }
+      const hydrated: ConversationalRecentContext = {
+        domain: validated.domain,
+        entityId: validated.entityId,
+        intent: validated.domain === "plan" ? "READ_PLANS" : "READ_GOALS",
+        recordedAt: validated.recordedAt,
+        restoredFromPersistence: true,
+      };
+      this.recentVerifiedEntity = hydrated;
+      return { ...hydrated };
+    } catch {
+      this.clearRecentRef();
+      return null;
+    }
   }
 
   getStateSnapshot(): ConversationalV2OrchestratorSnapshot {
@@ -228,7 +391,7 @@ export class ConversationalV2ChatOrchestrator {
     this.pendingClarification = null;
     this.pendingProposals = [];
     this.inFlightProposalIds.clear();
-    this.recentVerifiedEntity = null;
+    this.clearRecentRef();
   }
 
   private invalidatePendingProposalsOnSafety(): void {
@@ -237,7 +400,7 @@ export class ConversationalV2ChatOrchestrator {
     }
     this.pendingProposals = [];
     this.pendingClarification = null;
-    this.recentVerifiedEntity = null;
+    this.clearRecentRef();
   }
 
   private pruneStaleRecentEntity(repository: OperationalRepositoryPort): void {
@@ -259,10 +422,10 @@ export class ConversationalV2ChatOrchestrator {
           ? snapshot.growthGoals.some((g) => g.id === this.recentVerifiedEntity!.entityId)
           : snapshot.plans.some((p) => p.id === this.recentVerifiedEntity!.entityId);
       if (!stillPresent) {
-        this.recentVerifiedEntity = null;
+        this.clearRecentRef();
       }
     } catch {
-      this.recentVerifiedEntity = null;
+      this.clearRecentRef();
     }
   }
 
@@ -364,15 +527,68 @@ export class ConversationalV2ChatOrchestrator {
     }
 
     // 4. Riconoscimento deterministico dell'intento V2.1 (solo dopo Safety Gate positivo)
+    const nowIso = params.nowIso ?? new Date().toISOString();
     if (params.bootRecoveryCompleted) {
       this.pruneStaleRecentEntity(params.repository);
     }
     const activeRecentContext = this.recentVerifiedEntity;
-    const parsed = parseConversationalIntentV2(
+    let parsed = parseConversationalIntentV2(
       cleanInput,
       this.pendingClarification,
-      activeRecentContext
+      activeRecentContext,
+      nowIso
     );
+    let recentContextForResolution: ConversationalRecentContext | null = activeRecentContext;
+
+    // Un riferimento ripristinato dopo riavvio NON può mai autorizzare o abilitare eliminazioni anaforiche.
+    if (
+      activeRecentContext?.restoredFromPersistence === true &&
+      parsed.matched &&
+      (parsed.intent === "DELETE_GOAL" || parsed.intent === "DELETE_PLAN")
+    ) {
+      recentContextForResolution = null;
+      const safeWithoutRecent = parseConversationalIntentV2(
+        cleanInput,
+        this.pendingClarification,
+        null,
+        nowIso
+      );
+      if (!safeWithoutRecent.matched) {
+        parsed = safeWithoutRecent;
+      } else {
+        const hasExplicitTarget =
+          Boolean(safeWithoutRecent.slots.targetGoalHint?.trim()) ||
+          Boolean(safeWithoutRecent.slots.targetPlanHint?.trim()) ||
+          safeWithoutRecent.slots.selectionIndex !== undefined ||
+          Boolean(safeWithoutRecent.slots.resolvedTargetId?.trim());
+        const isRecencyRef =
+          safeWithoutRecent.slots.contextualRef === "recent" ||
+          safeWithoutRecent.slots.contextualRef === "last" ||
+          safeWithoutRecent.slots.contextualRef === "single_or_latest";
+        if (
+          (safeWithoutRecent.intent === "DELETE_GOAL" ||
+            safeWithoutRecent.intent === "DELETE_PLAN") &&
+          isRecencyRef &&
+          !hasExplicitTarget
+        ) {
+          this.pendingClarification = null;
+          const noun =
+            safeWithoutRecent.intent === "DELETE_PLAN" ? "piano" : "obiettivo";
+          const replyText = `Per sicurezza non posso eliminare un ${noun} basandomi su un riferimento ripristinato da una sessione precedente. Specifica esplicitamente quale ${noun} vuoi eliminare.`;
+          return {
+            handled: true,
+            mode: "resolution_failed",
+            replyText,
+            pendingClarification: null,
+            pendingProposals: [...this.pendingProposals],
+            aiMemoryEnabled: consentInfo.aiMemoryEnabled,
+            aiMemorySynced: false,
+          };
+        }
+        parsed = safeWithoutRecent;
+      }
+    }
+
     if (!parsed.matched) {
       if (parsed.clearClarification) {
         this.pendingClarification = null;
@@ -401,7 +617,6 @@ export class ConversationalV2ChatOrchestrator {
     }
 
     // 5. Verifica completamento boot recovery e stato protezioni prima di operare sui dati
-    const nowIso = params.nowIso ?? new Date().toISOString();
     let effectiveBootReady = params.bootRecoveryCompleted;
     if (!effectiveBootReady && params.ensureBootRecoveryReady) {
       effectiveBootReady = await params.ensureBootRecoveryReady();
@@ -458,7 +673,8 @@ export class ConversationalV2ChatOrchestrator {
           ? snapshot.growthGoals.some((g) => g.id === this.recentVerifiedEntity!.entityId)
           : snapshot.plans.some((p) => p.id === this.recentVerifiedEntity!.entityId);
       if (!stillExists) {
-        this.recentVerifiedEntity = null;
+        this.clearRecentRef();
+        recentContextForResolution = null;
       }
     }
     const resolution = resolveConversationalEntities({
@@ -466,7 +682,7 @@ export class ConversationalV2ChatOrchestrator {
       goals: snapshot.growthGoals,
       plans: snapshot.plans,
       pendingClarification: this.pendingClarification,
-      recentContext: this.recentVerifiedEntity,
+      recentContext: recentContextForResolution,
       nowIso,
     });
 
@@ -809,7 +1025,7 @@ export class ConversationalV2ChatOrchestrator {
         );
       }
 
-      // Aggiornamento contesto recente di sola sessione (solo RAM) dopo scrittura verificata
+      // Aggiornamento contesto recente (RAM + puntatore operativo minimale persistito) dopo scrittura verificata
       if (
         executionResult.ok === true &&
         executionResult.status === "success" &&
@@ -823,27 +1039,31 @@ export class ConversationalV2ChatOrchestrator {
             entityId: ent.goal.id,
             intent: executionResult.intent,
             recordedAt: nowIso,
+            restoredFromPersistence: false,
           };
+          this.persistRecentRef(this.recentVerifiedEntity);
         } else if (ent.kind === "plan" || ent.kind === "plan_task") {
           this.recentVerifiedEntity = {
             domain: "plan",
             entityId: ent.plan.id,
             intent: executionResult.intent,
             recordedAt: nowIso,
+            restoredFromPersistence: false,
           };
+          this.persistRecentRef(this.recentVerifiedEntity);
         } else if (ent.kind === "deleted_goal") {
           if (
             this.recentVerifiedEntity?.domain === "goal" &&
             this.recentVerifiedEntity.entityId === ent.deletedGoalId
           ) {
-            this.recentVerifiedEntity = null;
+            this.clearRecentRef();
           }
         } else if (ent.kind === "deleted_plan") {
           if (
             this.recentVerifiedEntity?.domain === "plan" &&
             this.recentVerifiedEntity.entityId === ent.deletedPlanId
           ) {
-            this.recentVerifiedEntity = null;
+            this.clearRecentRef();
           }
         }
       }

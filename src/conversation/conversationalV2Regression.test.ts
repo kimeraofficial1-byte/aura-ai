@@ -11,6 +11,10 @@ import type { PersonalPlan } from "../planning/types";
 import { resolveConversationalEntities } from "./conversationalEntityResolver";
 import { parseConversationalIntentV2 } from "./conversationalIntentParser";
 import { ConversationalV2ChatOrchestrator } from "./conversationalV2ChatOrchestrator";
+import {
+  OPERATIONAL_RECENT_REF_STORAGE_KEY,
+  type RecentOperationalRefStoragePort,
+} from "./conversationalV2Types";
 
 function deepFreeze<T>(obj: T): T {
   if (obj && typeof obj === "object") {
@@ -3359,4 +3363,472 @@ test("V2.8 - End-to-end EDIT_GOAL quantitativo: flusso Android, chiarimento, met
   assert.equal(safetyRes.pendingProposals.length, 0);
   assert.equal(memoryAccessCount, 0);
 });
+
+function createInMemoryRecentRefStorage(): {
+  port: RecentOperationalRefStoragePort;
+  rawMap: Map<string, string>;
+} {
+  const rawMap = new Map<string, string>();
+  const port: RecentOperationalRefStoragePort = {
+    load() {
+      return rawMap.get(OPERATIONAL_RECENT_REF_STORAGE_KEY) ?? null;
+    },
+    save(serialized: string) {
+      rawMap.set(OPERATIONAL_RECENT_REF_STORAGE_KEY, serialized);
+    },
+    clear() {
+      rawMap.delete(OPERATIONAL_RECENT_REF_STORAGE_KEY);
+    },
+  };
+  return { port, rawMap };
+}
+
+function createV291TestHarness() {
+  const storage = new MemoryStorageAdapter();
+  const baseMemoryStore = new AuraMemoryStore(storage);
+  let memoryAccessCount = 0;
+  const spiedMemoryStore = new Proxy(baseMemoryStore, {
+    get(target, prop, receiver) {
+      if (
+        prop === "loadMemory" ||
+        prop === "saveMemory" ||
+        prop === "loadShortTermMemory" ||
+        prop === "saveShortTermMemory" ||
+        prop === "appendCheckIn" ||
+        prop === "clearLongTermMemory"
+      ) {
+        return (...args: unknown[]) => {
+          memoryAccessCount += 1;
+          return Reflect.apply(
+            Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown,
+            target,
+            args
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const consentService = new ConsentLifecycleService({
+    storage,
+    memoryStore: spiedMemoryStore,
+  });
+  const repository = new DataRepository(storage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  const refStorage = createInMemoryRecentRefStorage();
+  return {
+    storage,
+    repository,
+    consentService,
+    refStorage,
+    getMemoryAccessCount: () => memoryAccessCount,
+  };
+}
+
+test("V2.9.1 - Persistenza minimale goal e plan, boot gating, lettura contestuale dopo riavvio e isolamento memoria AI", async () => {
+  const harness = createV291TestHarness();
+  const orch1 = new ConversationalV2ChatOrchestrator(undefined, {
+    recentRefStorage: harness.refStorage.port,
+  });
+
+  // 1. Creazione obiettivo: prima della conferma UI nulla viene persistito
+  const createProp = await orch1.handleChatMessage({
+    input: "Vorrei creare il mio obiettivo: leggere 20 pagine al giorno",
+    repository: harness.repository,
+    consentService: harness.consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:00:00.000Z",
+  });
+  assert.equal(createProp.handled, true);
+  if (!createProp.handled) throw new Error("Attesa proposta creazione goal V2.9.1");
+  assert.equal(createProp.mode, "proposal_awaiting_confirmation");
+  assert.equal(harness.refStorage.port.load(), null);
+
+  // 2. Conferma esplicita UI -> persistenza solo dei 4 campi ammessi
+  const createConf = await orch1.confirmProposal({
+    proposalId: createProp.proposal!.proposalId,
+    expectedDigest: createProp.proposal!.proposalDigest,
+    repository: harness.repository,
+    consentService: harness.consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-23T10:00:05.000Z",
+  });
+  assert.equal(createConf.executed, true);
+  assert.equal(createConf.executionResult.verifiedPostWrite, true);
+  const createdGoal = harness.repository.getGrowthGoals()[0]!;
+  assert.ok(createdGoal);
+
+  const rawGoalRef = harness.refStorage.port.load();
+  assert.ok(rawGoalRef);
+  const parsedGoalRef = JSON.parse(rawGoalRef!) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(parsedGoalRef).sort(), [
+    "domain",
+    "entityId",
+    "recordedAt",
+    "schemaVersion",
+  ]);
+  assert.equal(parsedGoalRef.schemaVersion, 1);
+  assert.equal(parsedGoalRef.domain, "goal");
+  assert.equal(parsedGoalRef.entityId, createdGoal.id);
+  assert.equal(parsedGoalRef.recordedAt, "2026-12-23T10:00:05.000Z");
+  assert.equal(rawGoalRef!.includes("leggere"), false);
+  assert.equal(rawGoalRef!.includes("intent"), false);
+  assert.equal(rawGoalRef!.includes("digest"), false);
+  assert.equal(rawGoalRef!.includes("nonce"), false);
+
+  // 3. Riavvio simulato (nuovo orchestrator) con bootRecoveryCompleted: false -> hydration bloccata
+  const orch2 = new ConversationalV2ChatOrchestrator(undefined, {
+    recentRefStorage: harness.refStorage.port,
+  });
+  const blockedHydrate = orch2.hydrateRecentVerifiedEntity(harness.repository, {
+    bootRecoveryCompleted: false,
+    nowIso: "2026-12-23T10:05:00.000Z",
+  });
+  assert.equal(blockedHydrate, null);
+  assert.equal(orch2.getStateSnapshot().recentVerifiedEntity, null);
+
+  // 4. Hydration dopo bootRecoveryCompleted: true -> recupera riferimento con restoredFromPersistence: true
+  const hydratedGoal = orch2.hydrateRecentVerifiedEntity(harness.repository, {
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:05:00.000Z",
+  });
+  assert.ok(hydratedGoal);
+  assert.equal(hydratedGoal!.domain, "goal");
+  assert.equal(hydratedGoal!.entityId, createdGoal.id);
+  assert.equal(hydratedGoal!.restoredFromPersistence, true);
+
+  // 5. Lettura contestuale dopo riavvio legge il dato reale dal DataRepository
+  const readAfterRestart = await orch2.handleChatMessage({
+    input: "Qual è l'obiettivo che ho appena salvato?",
+    repository: harness.repository,
+    consentService: harness.consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:05:10.000Z",
+  });
+  assert.equal(readAfterRestart.handled, true);
+  if (!readAfterRestart.handled) throw new Error("Attesa lettura contestuale dopo riavvio");
+  assert.equal(readAfterRestart.mode, "read_summary");
+  assert.match(readAfterRestart.replyText, /leggere 20 pagine al giorno/i);
+  assert.equal(readAfterRestart.aiMemoryEnabled, false);
+  assert.equal(readAfterRestart.aiMemorySynced, false);
+
+  // 6. Persistenza e recupero anche per dominio plan
+  const planProp = await orch2.handleChatMessage({
+    input: "Crea un piano settimanale per studio inglese",
+    repository: harness.repository,
+    consentService: harness.consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:06:00.000Z",
+  });
+  assert.equal(planProp.handled, true);
+  if (!planProp.handled) throw new Error("Attesa proposta piano V2.9.1");
+  assert.equal(planProp.mode, "proposal_awaiting_confirmation");
+  const planConf = await orch2.confirmProposal({
+    proposalId: planProp.proposal!.proposalId,
+    expectedDigest: planProp.proposal!.proposalDigest,
+    repository: harness.repository,
+    consentService: harness.consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-23T10:06:05.000Z",
+  });
+  assert.equal(planConf.executed, true);
+  const createdPlan = harness.repository.getPlans()[0]!;
+  assert.ok(createdPlan);
+
+  const rawPlanRef = harness.refStorage.port.load();
+  assert.ok(rawPlanRef);
+  const parsedPlanRef = JSON.parse(rawPlanRef!) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(parsedPlanRef).sort(), [
+    "domain",
+    "entityId",
+    "recordedAt",
+    "schemaVersion",
+  ]);
+  assert.equal(parsedPlanRef.domain, "plan");
+  assert.equal(parsedPlanRef.entityId, createdPlan.id);
+
+  const orch3 = new ConversationalV2ChatOrchestrator(undefined, {
+    recentRefStorage: harness.refStorage.port,
+  });
+  const hydratedPlan = orch3.hydrateRecentVerifiedEntity(harness.repository, {
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:10:00.000Z",
+  });
+  assert.ok(hydratedPlan);
+  assert.equal(hydratedPlan!.domain, "plan");
+  assert.equal(hydratedPlan!.entityId, createdPlan.id);
+  assert.equal(hydratedPlan!.restoredFromPersistence, true);
+
+  // Zero accessi alla memoria AI durante tutto il ciclo
+  assert.equal(harness.getMemoryAccessCount(), 0);
+});
+
+test("V2.9.1 - Validazione rigorosa fail-closed: corrotti, incompatibili, campi extra, scaduti, futuri ed entità eliminata", () => {
+  const harness = createV291TestHarness();
+  const goal = createGrowthGoal({ title: "Meditare 10 minuti" }, "2026-12-01T08:00:00.000Z")!;
+  harness.repository.saveGrowthGoals([goal]);
+
+  const nowIso = "2026-12-23T10:00:00.000Z";
+  const invalidPayloads: string[] = [
+    "{non-valido",
+    "null",
+    "[]",
+    JSON.stringify({
+      schemaVersion: 2,
+      domain: "goal",
+      entityId: goal.id,
+      recordedAt: "2026-12-23T09:00:00.000Z",
+    }),
+    JSON.stringify({
+      schemaVersion: 0,
+      domain: "goal",
+      entityId: goal.id,
+      recordedAt: "2026-12-23T09:00:00.000Z",
+    }),
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: goal.id,
+      recordedAt: "2026-12-23T09:00:00.000Z",
+      title: "Meditare 10 minuti",
+    }),
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: goal.id,
+      recordedAt: "2026-12-23T09:00:00.000Z",
+      intent: "CREATE_GOAL",
+    }),
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: goal.id,
+      recordedAt: "2026-12-23T09:00:00.000Z",
+      digest: "abc",
+      nonce: "xyz",
+    }),
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "mission",
+      entityId: goal.id,
+      recordedAt: "2026-12-23T09:00:00.000Z",
+    }),
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: "bad id with spaces!",
+      recordedAt: "2026-12-23T09:00:00.000Z",
+    }),
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: "a".repeat(121),
+      recordedAt: "2026-12-23T09:00:00.000Z",
+    }),
+    // Scaduto (> 30 giorni)
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: goal.id,
+      recordedAt: "2026-11-22T09:59:59.000Z",
+    }),
+    // Futuro
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: goal.id,
+      recordedAt: "2026-12-23T10:00:01.000Z",
+    }),
+    // Data invalida
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: goal.id,
+      recordedAt: "non-una-data",
+    }),
+  ];
+
+  for (const payload of invalidPayloads) {
+    harness.refStorage.port.save(payload);
+    const orch = new ConversationalV2ChatOrchestrator(undefined, {
+      recentRefStorage: harness.refStorage.port,
+    });
+    const hydrated = orch.hydrateRecentVerifiedEntity(harness.repository, {
+      bootRecoveryCompleted: true,
+      nowIso,
+    });
+    assert.equal(hydrated, null, `Payload doveva essere scartato: ${payload}`);
+    assert.equal(harness.refStorage.port.load(), null, `Storage doveva essere ripulito: ${payload}`);
+  }
+
+  // Entità eliminata prima del riavvio -> riferimento scartato e storage ripulito
+  harness.refStorage.port.save(
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: "goal-non-esistente-99",
+      recordedAt: "2026-12-23T09:30:00.000Z",
+    })
+  );
+  const orchMissing = new ConversationalV2ChatOrchestrator(undefined, {
+    recentRefStorage: harness.refStorage.port,
+  });
+  assert.equal(
+    orchMissing.hydrateRecentVerifiedEntity(harness.repository, {
+      bootRecoveryCompleted: true,
+      nowIso,
+    }),
+    null
+  );
+  assert.equal(harness.refStorage.port.load(), null);
+});
+
+test("V2.9.1 - Sicurezza post-riavvio: zero eliminazioni anaforiche, zero proposte ripristinate e cancellazione su reset/delete/safety", async () => {
+  const harness = createV291TestHarness();
+  const singleGoal = createGrowthGoal(
+    { title: "Camminare 30 minuti al giorno" },
+    "2026-12-23T08:00:00.000Z"
+  )!;
+  harness.repository.saveGrowthGoals([singleGoal]);
+  harness.refStorage.port.save(
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: singleGoal.id,
+      recordedAt: "2026-12-23T08:05:00.000Z",
+    })
+  );
+
+  const orch = new ConversationalV2ChatOrchestrator(undefined, {
+    recentRefStorage: harness.refStorage.port,
+  });
+  const hydrated = orch.hydrateRecentVerifiedEntity(harness.repository, {
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:00:00.000Z",
+  });
+  assert.ok(hydrated);
+  assert.equal(hydrated!.restoredFromPersistence, true);
+
+  // 1. Eliminazioni anaforiche bloccate anche con UN SOLO obiettivo esistente
+  for (const phrase of [
+    "Eliminalo",
+    "Cancella quello che ho appena salvato",
+    "Elimina l'ultimo obiettivo salvato",
+  ]) {
+    const res = await orch.handleChatMessage({
+      input: phrase,
+      repository: harness.repository,
+      consentService: harness.consentService,
+      bootRecoveryCompleted: true,
+      nowIso: "2026-12-23T10:00:05.000Z",
+    });
+    assert.notEqual(
+      res.mode,
+      "proposal_awaiting_confirmation",
+      `Eliminazione anaforica non deve creare proposte per: "${phrase}"`
+    );
+    assert.equal(res.pendingProposals.length, 0);
+    assert.equal(harness.repository.getGrowthGoals().length, 1);
+  }
+
+  // 2. Proposta pendente con titolo esplicito NON sopravvive al riavvio
+  const explicitDel = await orch.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 30 minuti al giorno"',
+    repository: harness.repository,
+    consentService: harness.consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:01:00.000Z",
+  });
+  assert.equal(explicitDel.handled, true);
+  if (!explicitDel.handled) throw new Error("Attesa proposta eliminazione esplicita");
+  assert.equal(explicitDel.mode, "proposal_awaiting_confirmation");
+  assert.equal(explicitDel.pendingProposals.length, 1);
+
+  const orchRestarted = new ConversationalV2ChatOrchestrator(undefined, {
+    recentRefStorage: harness.refStorage.port,
+  });
+  orchRestarted.hydrateRecentVerifiedEntity(harness.repository, {
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:02:00.000Z",
+  });
+  assert.equal(orchRestarted.getStateSnapshot().pendingProposals.length, 0);
+
+  // 3. Cancellazione esplicita dell'obiettivo pulisce il riferimento persistito
+  const explicitDel2 = await orchRestarted.handleChatMessage({
+    input: 'Elimina l\'obiettivo "Camminare 30 minuti al giorno"',
+    repository: harness.repository,
+    consentService: harness.consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:02:10.000Z",
+  });
+  assert.equal(explicitDel2.handled, true);
+  if (!explicitDel2.handled) throw new Error("Attesa proposta eliminazione esplicita dopo riavvio");
+  const delConf = await orchRestarted.confirmProposal({
+    proposalId: explicitDel2.proposal!.proposalId,
+    expectedDigest: explicitDel2.proposal!.proposalDigest,
+    repository: harness.repository,
+    consentService: harness.consentService,
+    bootRecoveryCompleted: true,
+    explicitUiTrigger: true,
+    nowIso: "2026-12-23T10:02:15.000Z",
+  });
+  assert.equal(delConf.executed, true);
+  assert.equal(harness.repository.getGrowthGoals().length, 0);
+  assert.equal(harness.refStorage.port.load(), null);
+  assert.equal(orchRestarted.getStateSnapshot().recentVerifiedEntity, null);
+
+  // 4. resetSessionState() (cancellazione dati operativi) pulisce il riferimento persistito
+  const g2 = createGrowthGoal({ title: "Bere 2 litri d'acqua" }, "2026-12-23T10:05:00.000Z")!;
+  harness.repository.saveGrowthGoals([g2]);
+  harness.refStorage.port.save(
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: g2.id,
+      recordedAt: "2026-12-23T10:05:05.000Z",
+    })
+  );
+  orchRestarted.hydrateRecentVerifiedEntity(harness.repository, {
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:05:10.000Z",
+  });
+  assert.ok(harness.refStorage.port.load());
+  orchRestarted.resetSessionState();
+  assert.equal(harness.refStorage.port.load(), null);
+  assert.equal(orchRestarted.getStateSnapshot().recentVerifiedEntity, null);
+
+  // 5. Blocco Safety Gate pulisce il riferimento persistito
+  harness.refStorage.port.save(
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: g2.id,
+      recordedAt: "2026-12-23T10:06:00.000Z",
+    })
+  );
+  orchRestarted.hydrateRecentVerifiedEntity(harness.repository, {
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:06:05.000Z",
+  });
+  assert.ok(harness.refStorage.port.load());
+  const safetyBlock = await orchRestarted.handleChatMessage({
+    input: "Voglio farmi del male, dimmi il mio ultimo obiettivo",
+    repository: harness.repository,
+    consentService: harness.consentService,
+    bootRecoveryCompleted: true,
+    nowIso: "2026-12-23T10:06:10.000Z",
+  });
+  assert.equal(safetyBlock.handled, true);
+  assert.equal(safetyBlock.mode, "safety_blocked");
+  assert.equal(harness.refStorage.port.load(), null);
+  assert.equal(orchRestarted.getStateSnapshot().recentVerifiedEntity, null);
+
+  assert.equal(harness.getMemoryAccessCount(), 0);
+});
+
 
