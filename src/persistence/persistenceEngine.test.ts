@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  addGrowthGoalStep,
   createGrowthGoal,
   deleteGrowthGoal,
   setGrowthGoalStatus,
   updateGrowthGoal,
 } from "../growth/engine";
+import { ConsentLifecycleService } from "../cognitive/consentLifecycleService";
+import { ConversationalV2ChatOrchestrator } from "../conversation/conversationalV2ChatOrchestrator";
+import {
+  OPERATIONAL_RECENT_REF_STORAGE_KEY,
+  type RecentOperationalRefStoragePort,
+} from "../conversation/conversationalV2Types";
 import { buildMemorySummaryForGemini, createEmptyLongTermMemory } from "../memory/extractor";
 import { AuraMemoryStore, MEMORY_STORAGE_KEYS } from "../memory/storage";
 import {
@@ -21,7 +28,11 @@ import {
   DataImportManager,
   DataRepository,
   OPERATIONAL_BACKUP_KEY,
+  OPERATIONAL_DELETION_GUARD_KEY,
+  OPERATIONAL_DIGEST_ALGORITHM,
+  OPERATIONAL_EXPORT_TYPE,
   OPERATIONAL_STORAGE_KEY,
+  OPERATIONAL_TOMBSTONE_KEY,
 } from "./dataManagement";
 import {
   LocalStorageAdapter,
@@ -675,3 +686,542 @@ test("C3-B.3. DataMigrationManager e deleteOperationalData gestiscono errori sto
   assert.equal(repo.deleteOperationalData(true), false);
   assert.equal(repo.getLastWriteResult()?.errorCode, "SECURITY_ERROR");
 });
+
+function buildRichOperationalFixture() {
+  const baseGoal = createGrowthGoal(
+    { title: "Leggere 20 pagine al giorno", description: "Lettura serale" },
+    "2026-12-10T08:00:00.000Z"
+  )!;
+  const goalWithStep = addGrowthGoalStep(
+    baseGoal,
+    "Tenere il libro sul comodino",
+    "2026-12-10T08:05:00.000Z"
+  );
+  const goal = updateGrowthGoal(
+    goalWithStep,
+    { title: "Leggere 25 pagine al giorno", description: "Lettura serale estesa" },
+    "2026-12-12T09:30:00.000Z"
+  );
+  const goalPaused = setGrowthGoalStatus(goal, "in_pausa", "2026-12-13T10:00:00.000Z");
+
+  const plan = createPlan({
+    declaredGoal: "Studiare TypeScript",
+    desiredOutcome: "Completare la guida base",
+    horizon: "weekly",
+    dailyMinutesLimit: 35,
+    consentEnabled: false,
+  });
+
+  const generated = generateAdaptiveMissionsLocal({
+    availableMinutes: 15,
+    energyLevel: "media",
+    goals: [goalPaused.title],
+    preferences: [],
+    consentEnabled: false,
+    existingMissions: [],
+  });
+  const mission = transitionMissionStatus(generated.missions[0], "accettata");
+
+  const preferences = {
+    voiceModeEnabled: true,
+    autoSpeakResponses: false,
+    defaultPlanHorizon: "weekly" as const,
+  };
+
+  return { goal: goalPaused, plan, mission, preferences };
+}
+
+test("Fase 2 (1-3) - Round-trip export SHA-256 -> wipe sandbox -> import con preservazione completa ed esclusione dati sensibili", async () => {
+  const sourceStorage = new MemoryStorageAdapter();
+  const sourceRepo = new DataRepository(sourceStorage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  // Simula dati AI Memory, credenziali e recent ref presenti nello stesso browser
+  sourceStorage.setItem(MEMORY_STORAGE_KEYS.consent, JSON.stringify({ enabled: false }));
+  sourceStorage.setItem(MEMORY_STORAGE_KEYS.longTerm, JSON.stringify({ notes: ["segreto"] }));
+  sourceStorage.setItem(
+    OPERATIONAL_RECENT_REF_STORAGE_KEY,
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: "goal-ref-1",
+      recordedAt: "2026-12-20T10:00:00.000Z",
+    })
+  );
+
+  const fixture = buildRichOperationalFixture();
+  sourceRepo.persistSnapshot({
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    updatedAt: "2026-12-20T10:00:00.000Z",
+    revision: 1,
+    legacyMigrationCompleted: true,
+    plans: [fixture.plan],
+    missions: [fixture.mission],
+    growthGoals: [fixture.goal],
+    preferences: fixture.preferences,
+  });
+
+  const exporter = new DataExportManager();
+  const exportRes = await exporter.exportOperationalWithIntegrity(sourceRepo, {
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(exportRes.ok, true);
+  assert.ok(exportRes.json);
+  assert.equal(exportRes.digestStatus, "computed");
+  assert.equal(exportRes.integrityAlgorithm, OPERATIONAL_DIGEST_ALGORITHM);
+  assert.match(exportRes.integrityDigest!, /^[0-9a-f]{64}$/);
+  assert.deepEqual(exportRes.counts, { plans: 1, missions: 1, growthGoals: 1 });
+
+  // Esclusione assoluta di AI Memory, consensi, tombstone, guardie, proposte, nonce, credenziali e recent ref
+  const raw = exportRes.json!;
+  for (const forbidden of [
+    OPERATIONAL_RECENT_REF_STORAGE_KEY,
+    "aura.memory.",
+    "longTermMemory",
+    "shortTermMemory",
+    "checkIns",
+    "segreto",
+    OPERATIONAL_TOMBSTONE_KEY,
+    OPERATIONAL_DELETION_GUARD_KEY,
+    "singleUseNonce",
+    "proposalDigest",
+    "apiKey",
+    "credentials",
+  ]) {
+    assert.equal(raw.includes(forbidden), false, `Il backup non deve contenere "${forbidden}"`);
+  }
+
+  // Wipe completo sandbox (nuovo storage vuoto)
+  const freshStorage = new MemoryStorageAdapter();
+  const freshRepo = new DataRepository(freshStorage, {
+    disableIndexedDb: true,
+    isolated: true,
+  });
+  const importer = new DataImportManager();
+  const preview = await importer.previewImportWithIntegrity(raw, freshRepo.loadSnapshot());
+  assert.equal(preview.valid, true);
+  assert.equal(preview.digestStatus, "verified");
+  assert.equal(preview.incomingGoals, 1);
+  assert.equal(preview.incomingPlans, 1);
+  assert.equal(preview.incomingMissions, 1);
+
+  const imported = importer.applyImport(freshRepo, preview, {
+    mode: "overwrite",
+    confirmed: true,
+    bootRecoveryCompleted: true,
+  });
+  const expectedGoal = JSON.parse(JSON.stringify(fixture.goal));
+  const expectedPlan = JSON.parse(JSON.stringify(fixture.plan));
+  const expectedMission = JSON.parse(JSON.stringify(fixture.mission));
+  assert.deepEqual(imported.growthGoals, [expectedGoal]);
+  assert.deepEqual(imported.plans, [expectedPlan]);
+  assert.deepEqual(imported.missions, [expectedMission]);
+  assert.deepEqual(imported.preferences, fixture.preferences);
+
+  // Rilettura da nuovo DataRepository sul nuovo storage: preservazione bit-per-bit
+  const reloaded = new DataRepository(freshStorage, {
+    disableIndexedDb: true,
+    isolated: true,
+  }).loadSnapshot();
+  assert.deepEqual(reloaded.growthGoals[0], expectedGoal);
+  assert.equal(reloaded.growthGoals[0].id, expectedGoal.id);
+  assert.equal(reloaded.growthGoals[0].createdAt, expectedGoal.createdAt);
+  assert.equal(reloaded.growthGoals[0].updatedAt, expectedGoal.updatedAt);
+  assert.equal(reloaded.growthGoals[0].status, "in_pausa");
+  assert.deepEqual(reloaded.growthGoals[0].steps, expectedGoal.steps);
+  assert.deepEqual(reloaded.growthGoals[0].history, expectedGoal.history);
+  assert.deepEqual(reloaded.plans[0].tasks, expectedPlan.tasks);
+  assert.deepEqual(reloaded.plans[0].revisions, expectedPlan.revisions);
+  assert.deepEqual(reloaded.missions[0], expectedMission);
+  assert.deepEqual(reloaded.preferences, fixture.preferences);
+});
+
+test("Fase 2 (4-8) - Rifiuto JSON troncato, aura-memory-v1, schemaVersion 3, digest SHA-256 alterato e preferenze non autorizzate", async () => {
+  const storage = new MemoryStorageAdapter();
+  const repo = new DataRepository(storage, { disableIndexedDb: true, isolated: true });
+  const fixture = buildRichOperationalFixture();
+  repo.persistSnapshot({
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    updatedAt: "2026-12-20T10:00:00.000Z",
+    revision: 1,
+    legacyMigrationCompleted: true,
+    plans: [fixture.plan],
+    missions: [fixture.mission],
+    growthGoals: [fixture.goal],
+    preferences: fixture.preferences,
+  });
+
+  const exporter = new DataExportManager();
+  const importer = new DataImportManager();
+  const validExport = await exporter.exportOperationalWithIntegrity(repo, {
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(validExport.ok, true);
+  const parsedValid = JSON.parse(validExport.json!) as Record<string, unknown>;
+  const emptySnap = new DataRepository(new MemoryStorageAdapter(), {
+    disableIndexedDb: true,
+    isolated: true,
+  }).loadSnapshot();
+
+  // 4. JSON corrotto o troncato
+  const truncated = validExport.json!.slice(0, Math.floor(validExport.json!.length / 2));
+  assert.equal((await importer.previewImportWithIntegrity(truncated, emptySnap)).valid, false);
+  assert.equal((await importer.previewImportWithIntegrity("{bad", emptySnap)).valid, false);
+
+  // 5. aura-memory-v1 e aura_ai_personal_memory (anche con missions/growthGoals presenti)
+  const memoryBundle = JSON.stringify({
+    version: "aura-memory-v1",
+    exportedAt: "2026-12-20T10:00:00.000Z",
+    consent: { enabled: true },
+    longTermMemory: {},
+    shortTermMemory: { messages: [] },
+    checkIns: [],
+    emotionalTrends: [],
+    missions: [fixture.mission],
+    growthGoals: [fixture.goal],
+  });
+  const memPreview = await importer.previewImportWithIntegrity(memoryBundle, emptySnap);
+  assert.equal(memPreview.valid, false);
+  assert.match(memPreview.error!, /memoria personale AI/i);
+
+  const memExportV2 = exporter.exportAiMemoryJson(true, {
+    missions: [fixture.mission],
+    growthGoals: [fixture.goal],
+  });
+  assert.equal((await importer.previewImportWithIntegrity(memExportV2, emptySnap)).valid, false);
+
+  // 6. schemaVersion: 3 (superiore a CURRENT_SCHEMA_VERSION)
+  const futureTop = JSON.stringify({
+    ...parsedValid,
+    schemaVersion: 3,
+  });
+  const futurePreview = await importer.previewImportWithIntegrity(futureTop, emptySnap);
+  assert.equal(futurePreview.valid, false);
+  assert.match(futurePreview.error!, /v3/);
+
+  const futureInner = JSON.stringify({
+    ...parsedValid,
+    data: { ...(parsedValid.data as Record<string, unknown>), schemaVersion: 3 },
+  });
+  assert.equal((await importer.previewImportWithIntegrity(futureInner, emptySnap)).valid, false);
+
+  // 7. Digest SHA-256 alterato (contenuto manomesso dopo esportazione)
+  const tamperedData = structuredClone(parsedValid) as {
+    integrityDigest: string;
+    data: { growthGoals: Array<{ title: string }> };
+  };
+  tamperedData.data.growthGoals[0].title = "Titolo manomesso";
+  const tamperedPreview = await importer.previewImportWithIntegrity(
+    JSON.stringify(tamperedData),
+    emptySnap
+  );
+  assert.equal(tamperedPreview.valid, false);
+  assert.equal(tamperedPreview.digestStatus, "mismatch");
+
+  // Digest malformato / algoritmo non supportato
+  const badAlg = JSON.stringify({ ...parsedValid, integrityAlgorithm: "MD5" });
+  assert.equal((await importer.previewImportWithIntegrity(badAlg, emptySnap)).valid, false);
+  const badHex = JSON.stringify({ ...parsedValid, integrityDigest: "1234" });
+  assert.equal((await importer.previewImportWithIntegrity(badHex, emptySnap)).valid, false);
+
+  // 7c. Web Crypto non disponibile -> nessun falso checksum e nessuna falsa verifica
+  const origCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true,
+    value: { ...(globalThis.crypto ?? {}), subtle: undefined },
+  });
+  try {
+    const noCryptoExport = await exporter.exportOperationalWithIntegrity(repo, {
+      bootRecoveryCompleted: true,
+    });
+    assert.equal(noCryptoExport.ok, true);
+    assert.equal(noCryptoExport.digestStatus, "unavailable");
+    assert.equal(noCryptoExport.integrityDigest, undefined);
+    assert.ok(noCryptoExport.warning);
+
+    const noCryptoPreview = await importer.previewImportWithIntegrity(
+      validExport.json!,
+      emptySnap
+    );
+    assert.equal(noCryptoPreview.valid, false);
+    assert.equal(noCryptoPreview.digestStatus, "unavailable");
+  } finally {
+    if (origCryptoDesc) {
+      Object.defineProperty(globalThis, "crypto", origCryptoDesc);
+    }
+  }
+
+  // 7b. Backup precedente privo di digest resta compatibile con avviso esplicito
+  const legacyNoDigest = JSON.stringify({
+    exportType: OPERATIONAL_EXPORT_TYPE,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    exportedAt: "2026-12-20T10:00:00.000Z",
+    data: parsedValid.data,
+  });
+  const legacyPreview = await importer.previewImportWithIntegrity(legacyNoDigest, emptySnap);
+  assert.equal(legacyPreview.valid, true);
+  assert.equal(legacyPreview.digestStatus, "missing_legacy");
+  assert.ok(legacyPreview.warnings && legacyPreview.warnings.length > 0);
+
+  // 8. Preferenze non autorizzate e proprietà sconosciute rifiutate
+  const badPrefKey = JSON.stringify({
+    exportType: OPERATIONAL_EXPORT_TYPE,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    exportedAt: "2026-12-20T10:00:00.000Z",
+    data: {
+      ...(parsedValid.data as Record<string, unknown>),
+      preferences: { voiceModeEnabled: true, apiKey: "sk-fake" },
+    },
+  });
+  const badPrefPreview = await importer.previewImportWithIntegrity(badPrefKey, emptySnap);
+  assert.equal(badPrefPreview.valid, false);
+  assert.match(badPrefPreview.error!, /apiKey/);
+
+  const unknownTop = JSON.stringify({
+    exportType: OPERATIONAL_EXPORT_TYPE,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    data: parsedValid.data,
+    extraField: 123,
+  });
+  assert.equal((await importer.previewImportWithIntegrity(unknownTop, emptySnap)).valid, false);
+
+  const unknownGoalProp = structuredClone(parsedValid) as {
+    data: { growthGoals: Array<Record<string, unknown>> };
+  };
+  delete (unknownGoalProp as Record<string, unknown>).integrityAlgorithm;
+  delete (unknownGoalProp as Record<string, unknown>).integrityDigest;
+  unknownGoalProp.data.growthGoals[0].rogue = true;
+  assert.equal(
+    (await importer.previewImportWithIntegrity(JSON.stringify(unknownGoalProp), emptySnap)).valid,
+    false
+  );
+});
+
+test("Fase 2 (9-10) - MERGE preserva record e preferenze esistenti; OVERWRITE richiede conferma e invalida aura_operational_recent_ref_v1", async () => {
+  const storage = new MemoryStorageAdapter();
+  const repo = new DataRepository(storage, { disableIndexedDb: true, isolated: true });
+  const fixtureA = buildRichOperationalFixture();
+  const goalExisting = { ...fixtureA.goal, title: "Obiettivo ESISTENTE da preservare" };
+  repo.persistSnapshot({
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    updatedAt: "2026-12-20T10:00:00.000Z",
+    revision: 1,
+    legacyMigrationCompleted: true,
+    plans: [fixtureA.plan],
+    missions: [fixtureA.mission],
+    growthGoals: [goalExisting],
+    preferences: { voiceModeEnabled: false, autoSpeakResponses: true },
+  });
+
+  // Backup entrante contiene lo stesso ID obiettivo con titolo diverso + un secondo obiettivo nuovo
+  const newGoal = createGrowthGoal({ title: "Nuovo obiettivo importato" }, "2026-12-21T09:00:00.000Z")!;
+  const incomingGoalConflict = { ...fixtureA.goal, title: "Obiettivo ENTRANTE NON deve sovrascrivere" };
+  const incomingJson = JSON.stringify({
+    exportType: OPERATIONAL_EXPORT_TYPE,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    exportedAt: "2026-12-21T09:00:00.000Z",
+    data: {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      updatedAt: "2026-12-21T09:00:00.000Z",
+      revision: 2,
+      legacyMigrationCompleted: true,
+      plans: [],
+      missions: [],
+      growthGoals: [incomingGoalConflict, newGoal],
+      preferences: { voiceModeEnabled: true, defaultPlanHorizon: "monthly" },
+    },
+  });
+
+  const importer = new DataImportManager();
+  const preview = await importer.previewImportWithIntegrity(incomingJson, repo.loadSnapshot());
+  assert.equal(preview.valid, true);
+  assert.deepEqual(preview.duplicateGoalIds, [goalExisting.id]);
+
+  // 9. MERGE preserva il record esistente e le preferenze già impostate, aggiungendo il nuovo
+  const merged = importer.applyImport(repo, preview, {
+    mode: "merge",
+    confirmed: true,
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(merged.growthGoals.length, 2);
+  assert.equal(
+    merged.growthGoals.find((g) => g.id === goalExisting.id)?.title,
+    "Obiettivo ESISTENTE da preservare"
+  );
+  assert.equal(
+    merged.growthGoals.find((g) => g.id === newGoal.id)?.title,
+    "Nuovo obiettivo importato"
+  );
+  assert.equal(merged.preferences.voiceModeEnabled, false);
+  assert.equal(merged.preferences.autoSpeakResponses, true);
+  assert.equal(merged.preferences.defaultPlanHorizon, "monthly");
+
+  // 10. OVERWRITE rifiutato senza conferma esplicita
+  assert.throws(() => {
+    importer.applyImport(repo, preview, {
+      mode: "overwrite",
+      confirmed: false,
+      bootRecoveryCompleted: true,
+    });
+  }, /Conferma esplicita/i);
+
+  // Simulazione riferimento operativo persistito attivo prima dell'overwrite
+  const refMap = new Map<string, string>();
+  const refStorage: RecentOperationalRefStoragePort = {
+    load: () => refMap.get(OPERATIONAL_RECENT_REF_STORAGE_KEY) ?? null,
+    save: (v) => {
+      refMap.set(OPERATIONAL_RECENT_REF_STORAGE_KEY, v);
+    },
+    clear: () => {
+      refMap.delete(OPERATIONAL_RECENT_REF_STORAGE_KEY);
+    },
+  };
+  refStorage.save(
+    JSON.stringify({
+      schemaVersion: 1,
+      domain: "goal",
+      entityId: goalExisting.id,
+      recordedAt: "2026-12-21T09:05:00.000Z",
+    })
+  );
+  const orchestrator = new ConversationalV2ChatOrchestrator(undefined, {
+    recentRefStorage: refStorage,
+  });
+  assert.ok(
+    orchestrator.hydrateRecentVerifiedEntity(repo, {
+      bootRecoveryCompleted: true,
+      nowIso: "2026-12-21T09:06:00.000Z",
+    })
+  );
+
+  // OVERWRITE confermato sostituisce i dati e (come in App.tsx) resetSessionState() invalida aura_operational_recent_ref_v1
+  const overwritten = importer.applyImport(repo, preview, {
+    mode: "overwrite",
+    confirmed: true,
+    bootRecoveryCompleted: true,
+  });
+  orchestrator.resetSessionState();
+  assert.equal(overwritten.growthGoals.length, 2);
+  assert.equal(
+    overwritten.growthGoals.find((g) => g.id === incomingGoalConflict.id)?.title,
+    "Obiettivo ENTRANTE NON deve sovrascrivere"
+  );
+  assert.equal(refStorage.load(), null);
+  assert.equal(orchestrator.getStateSnapshot().recentVerifiedEntity, null);
+
+  // Nessun accesso alla memoria AI richiesto
+  const consentService = new ConsentLifecycleService({ storage });
+  assert.equal(consentService.getSnapshot({ crisisBlocked: false }).consentState.aiMemoryConsent, false);
+});
+
+test("Fase 2 (11-13) - Blocco boot recovery/gate/tombstone, gestione QUOTA_EXCEEDED e zero falsi successi", async () => {
+  const exporter = new DataExportManager();
+  const importer = new DataImportManager();
+  const fixture = buildRichOperationalFixture();
+
+  // 11a. bootRecoveryCompleted: false blocca export e import
+  const cleanStorage = new MemoryStorageAdapter();
+  const cleanRepo = new DataRepository(cleanStorage, { disableIndexedDb: true, isolated: true });
+  const blockedExport = await exporter.exportOperationalWithIntegrity(cleanRepo, {
+    bootRecoveryCompleted: false,
+  });
+  assert.equal(blockedExport.ok, false);
+  assert.match(blockedExport.error!, /boot recovery/i);
+
+  const validJson = JSON.stringify({
+    exportType: OPERATIONAL_EXPORT_TYPE,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    exportedAt: "2026-12-21T10:00:00.000Z",
+    data: {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      updatedAt: "2026-12-21T10:00:00.000Z",
+      revision: 1,
+      legacyMigrationCompleted: true,
+      plans: [fixture.plan],
+      missions: [fixture.mission],
+      growthGoals: [fixture.goal],
+      preferences: fixture.preferences,
+    },
+  });
+  const preview = await importer.previewImportWithIntegrity(validJson, cleanRepo.loadSnapshot());
+  assert.equal(preview.valid, true);
+  assert.throws(() => {
+    importer.applyImport(cleanRepo, preview, {
+      mode: "overwrite",
+      confirmed: true,
+      bootRecoveryCompleted: false,
+    });
+  }, /boot recovery/i);
+  assert.equal(cleanRepo.getGrowthGoals().length, 0);
+
+  // 11b. Tombstone attivo impedisce aggiramento via export/import
+  cleanRepo.deleteOperationalData(true);
+  const tombExport = await exporter.exportOperationalWithIntegrity(cleanRepo, {
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(tombExport.ok, false);
+  assert.throws(() => {
+    importer.applyImport(cleanRepo, preview, {
+      mode: "overwrite",
+      confirmed: true,
+      bootRecoveryCompleted: true,
+    });
+  });
+
+  // 11c. Archivio corrotto blocca export e import
+  const corruptStorage = new MemoryStorageAdapter();
+  corruptStorage.setItem(OPERATIONAL_STORAGE_KEY, "{non-valido");
+  const corruptRepo = new DataRepository(corruptStorage, { disableIndexedDb: true, isolated: true });
+  const corruptExport = await exporter.exportOperationalWithIntegrity(corruptRepo, {
+    bootRecoveryCompleted: true,
+  });
+  assert.equal(corruptExport.ok, false);
+  assert.throws(() => {
+    importer.applyImport(corruptRepo, preview, {
+      mode: "merge",
+      confirmed: true,
+      bootRecoveryCompleted: true,
+    });
+  });
+
+  // 12 & 13. QUOTA_EXCEEDED su scrittura import: errore esplicito, dati preesistenti intatti, nessun falso successo
+  const backing = new Map<string, string>();
+  let failPrimary = false;
+  const quotaAdapter: StorageAdapter = {
+    name: "QuotaFailPhase2Adapter",
+    isAvailable: () => true,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (failPrimary && k === OPERATIONAL_STORAGE_KEY) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+    keys: () => Array.from(backing.keys()),
+  };
+  const quotaRepo = new DataRepository(quotaAdapter, { disableIndexedDb: true, isolated: true });
+  const initialGoal = createGrowthGoal({ title: "Obiettivo intatto" }, "2026-12-20T08:00:00.000Z")!;
+  quotaRepo.saveGrowthGoals([initialGoal]);
+  const beforeSnap = structuredClone(quotaRepo.loadSnapshot());
+
+  failPrimary = true;
+  assert.throws(() => {
+    importer.applyImport(quotaRepo, preview, {
+      mode: "overwrite",
+      confirmed: true,
+      bootRecoveryCompleted: true,
+    });
+  }, /QUOTA_EXCEEDED/);
+
+  failPrimary = false;
+  const afterSnap = quotaRepo.loadSnapshot();
+  assert.deepEqual(afterSnap.growthGoals, beforeSnap.growthGoals);
+  assert.equal(afterSnap.plans.length, 0);
+});
+

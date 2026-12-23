@@ -4588,22 +4588,845 @@ export class DataRepository {
   }
 }
 
+export const OPERATIONAL_EXPORT_TYPE = "aura_operational_data" as const;
+export const OPERATIONAL_DIGEST_ALGORITHM = "SHA-256" as const;
+
+export type OperationalDigestStatus =
+  | "verified"
+  | "missing_legacy"
+  | "unavailable"
+  | "mismatch"
+  | "invalid_format";
+
+export interface OperationalExportEnvelope {
+  exportType: typeof OPERATIONAL_EXPORT_TYPE;
+  schemaVersion: number;
+  exportedAt: string;
+  integrityAlgorithm?: typeof OPERATIONAL_DIGEST_ALGORITHM;
+  integrityDigest?: string;
+  data: OperationalDataSnapshot;
+}
+
+export interface OperationalExportResult {
+  ok: boolean;
+  json?: string;
+  counts: {
+    plans: number;
+    missions: number;
+    growthGoals: number;
+  };
+  schemaVersion: number;
+  exportedAt?: string;
+  integrityAlgorithm?: typeof OPERATIONAL_DIGEST_ALGORITHM;
+  integrityDigest?: string;
+  digestStatus: "computed" | "unavailable";
+  warning?: string;
+  error?: string;
+}
+
+export interface OperationalImportPreview extends ImportPreview {
+  digestStatus?: OperationalDigestStatus;
+  digestAlgorithm?: typeof OPERATIONAL_DIGEST_ALGORITHM;
+  hasIntegrityDigest?: boolean;
+  warnings?: string[];
+  exportSourceValidated?: boolean;
+}
+
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+const ALLOWED_EXPORT_TOP_KEYS = new Set([
+  "exportType",
+  "schemaVersion",
+  "exportedAt",
+  "integrityAlgorithm",
+  "integrityDigest",
+  "data",
+]);
+
+const FORBIDDEN_TOP_KEYS = new Set([
+  "longTermMemory",
+  "shortTermMemory",
+  "checkIns",
+  "emotionalTrends",
+  "consent",
+  "consentEnabled",
+  "tombstone",
+  "guard",
+  "authorization",
+  "proposal",
+  "proposalDigest",
+  "singleUseNonce",
+  "nonce",
+  "apiKey",
+  "credentials",
+  "secret",
+  "token",
+  "password",
+]);
+
+const ALLOWED_SNAPSHOT_KEYS = new Set([
+  "schemaVersion",
+  "updatedAt",
+  "revision",
+  "legacyMigrationCompleted",
+  "plans",
+  "missions",
+  "growthGoals",
+  "preferences",
+]);
+
+const ALLOWED_PREFERENCE_KEYS = new Set([
+  "voiceModeEnabled",
+  "autoSpeakResponses",
+  "defaultPlanHorizon",
+]);
+
+const ALLOWED_GOAL_KEYS = new Set([
+  "id",
+  "title",
+  "description",
+  "status",
+  "steps",
+  "createdAt",
+  "updatedAt",
+  "completedAt",
+  "history",
+]);
+
+const ALLOWED_GOAL_STEP_KEYS = new Set(["id", "title", "done"]);
+const ALLOWED_GOAL_HISTORY_KEYS = new Set(["id", "date", "type", "summary"]);
+const ALLOWED_GOAL_STATUSES = new Set(["attivo", "in_pausa", "completato"]);
+const ALLOWED_GOAL_HISTORY_TYPES = new Set([
+  "created",
+  "edited",
+  "paused",
+  "resumed",
+  "completed",
+  "step_added",
+  "step_completed",
+]);
+
+const ALLOWED_MISSION_KEYS = new Set([
+  "id",
+  "title",
+  "description",
+  "category",
+  "estimatedMinutes",
+  "durationLabel",
+  "effortLevel",
+  "goal",
+  "instructions",
+  "createdAt",
+  "updatedAt",
+  "status",
+  "source",
+  "adaptationNote",
+]);
+const ALLOWED_MISSION_STATUSES = new Set([
+  "proposta",
+  "accettata",
+  "completata",
+  "rifiutata",
+  "annullata",
+]);
+const ALLOWED_MISSION_EFFORTS = new Set(["basso", "medio", "alto"]);
+const ALLOWED_MISSION_SOURCES = new Set(["local-adaptive", "gemini-json", "manual"]);
+
+const ALLOWED_PLAN_KEYS = new Set([
+  "id",
+  "title",
+  "declaredGoal",
+  "desiredOutcome",
+  "horizon",
+  "status",
+  "createdAt",
+  "updatedAt",
+  "targetDate",
+  "constraints",
+  "dailyMinutesLimit",
+  "uncertainties",
+  "tasks",
+  "revisions",
+  "reasoningSummary",
+  "progressPercent",
+  "source",
+  "sessionOnly",
+]);
+const ALLOWED_PLAN_HORIZONS = new Set(["daily", "weekly", "monthly"]);
+const ALLOWED_PLAN_STATUSES = new Set(["active", "paused", "completed", "archived"]);
+const ALLOWED_PLAN_SOURCES = new Set(["local", "gemini"]);
+
+const ALLOWED_TASK_KEYS = new Set([
+  "id",
+  "title",
+  "description",
+  "priority",
+  "status",
+  "dueDate",
+  "estimatedMinutes",
+  "uncertaintyNote",
+  "dependencies",
+  "resources",
+  "subtasks",
+  "alternatives",
+  "horizonBucket",
+  "completedAt",
+]);
+const ALLOWED_TASK_PRIORITIES = new Set(["alta", "media", "bassa"]);
+const ALLOWED_TASK_STATUSES = new Set([
+  "pending",
+  "in_progress",
+  "completed",
+  "paused",
+  "cancelled",
+  "overdue",
+]);
+const ALLOWED_HORIZON_BUCKETS = new Set(["oggi", "settimana", "mese"]);
+const ALLOWED_SUBTASK_KEYS = new Set(["id", "title", "completed"]);
+const ALLOWED_PLAN_REVISION_KEYS = new Set([
+  "id",
+  "timestamp",
+  "reason",
+  "explanation",
+  "changesSummary",
+]);
+
+function hasOnlyAllowedKeys(obj: Record<string, unknown>, allowed: Set<string>): string | null {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      return key;
+    }
+  }
+  return null;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string" || value.trim().length === 0) return false;
+  return Number.isFinite(Date.parse(value));
+}
+
+function canonicalizeForOperationalDigest(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeForOperationalDigest(item));
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const prop = record[key];
+      if (prop !== undefined) {
+        sorted[key] = canonicalizeForOperationalDigest(prop);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+async function computeOperationalSha256Hex(
+  data: OperationalDataSnapshot
+): Promise<{ ok: true; digest: string } | { ok: false; reason: string }> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== "function" || typeof TextEncoder === "undefined") {
+    return {
+      ok: false,
+      reason: "Web Crypto SHA-256 non disponibile in questo ambiente.",
+    };
+  }
+  try {
+    const canonicalJson = JSON.stringify(canonicalizeForOperationalDigest(data));
+    const encoded = new TextEncoder().encode(canonicalJson);
+    const hashBuffer = await subtle.digest(OPERATIONAL_DIGEST_ALGORITHM, encoded);
+    const bytes = new Uint8Array(hashBuffer);
+    let hex = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    if (!SHA256_HEX_REGEX.test(hex)) {
+      return {
+        ok: false,
+        reason: "Risultato digest SHA-256 non conforme.",
+      };
+    }
+    return { ok: true, digest: hex };
+  } catch {
+    return {
+      ok: false,
+      reason: "Errore durante il calcolo del digest SHA-256.",
+    };
+  }
+}
+
+function isBootGateBlockingBackupOrRestore(repo: DataRepository): {
+  blocked: boolean;
+  reason?: string;
+} {
+  const storage = repo.getStorageStatus();
+  if (!storage.available) {
+    return {
+      blocked: true,
+      reason: "Archivio locale non disponibile o non verificabile.",
+    };
+  }
+  const gate = repo.getBootProtectionGateReport();
+  if (
+    gate.status === "protection_unknown" ||
+    gate.status === "protection_unavailable" ||
+    gate.status === "protection_corrupted" ||
+    gate.status === "blocked_by_tombstone" ||
+    gate.status === "blocked_by_guard"
+  ) {
+    return {
+      blocked: true,
+      reason:
+        gate.reason ||
+        `Operazione bloccata dallo stato di protezione (${gate.status}).`,
+    };
+  }
+  return { blocked: false };
+}
+
+function validateStrictPreferences(raw: unknown): { ok: true; value: OperationalPreferences } | { ok: false; error: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: "Sezione 'preferences' non valida: atteso un oggetto." };
+  }
+  const badKey = hasOnlyAllowedKeys(raw, ALLOWED_PREFERENCE_KEYS);
+  if (badKey !== null) {
+    return { ok: false, error: `Proprietà non autorizzata in 'preferences': "${badKey}".` };
+  }
+  if (raw.voiceModeEnabled !== undefined && typeof raw.voiceModeEnabled !== "boolean") {
+    return { ok: false, error: "Campo 'preferences.voiceModeEnabled' non valido (atteso booleano)." };
+  }
+  if (raw.autoSpeakResponses !== undefined && typeof raw.autoSpeakResponses !== "boolean") {
+    return { ok: false, error: "Campo 'preferences.autoSpeakResponses' non valido (atteso booleano)." };
+  }
+  if (
+    raw.defaultPlanHorizon !== undefined &&
+    (typeof raw.defaultPlanHorizon !== "string" || !ALLOWED_PLAN_HORIZONS.has(raw.defaultPlanHorizon))
+  ) {
+    return {
+      ok: false,
+      error: "Campo 'preferences.defaultPlanHorizon' non valido (atteso daily, weekly o monthly).",
+    };
+  }
+  return { ok: true, value: structuredClone(raw) as OperationalPreferences };
+}
+
+function validateStrictGoal(raw: unknown, index: number): string | null {
+  if (!isPlainRecord(raw)) return `Obiettivo #${index + 1} non valido.`;
+  const extra = hasOnlyAllowedKeys(raw, ALLOWED_GOAL_KEYS);
+  if (extra !== null) return `Proprietà sconosciuta "${extra}" nell'obiettivo #${index + 1}.`;
+  if (!isNonEmptyString(raw.id)) return `ID mancante o non valido nell'obiettivo #${index + 1}.`;
+  if (!isNonEmptyString(raw.title)) return `Titolo mancante o non valido nell'obiettivo #${index + 1}.`;
+  if (raw.description !== undefined && typeof raw.description !== "string") {
+    return `Descrizione non valida nell'obiettivo #${index + 1}.`;
+  }
+  if (typeof raw.status !== "string" || !ALLOWED_GOAL_STATUSES.has(raw.status)) {
+    return `Stato non valido nell'obiettivo #${index + 1}.`;
+  }
+  if (!isValidIsoTimestamp(raw.createdAt) || !isValidIsoTimestamp(raw.updatedAt)) {
+    return `Date non valide nell'obiettivo #${index + 1}.`;
+  }
+  if (raw.completedAt !== undefined && !isValidIsoTimestamp(raw.completedAt)) {
+    return `Data completedAt non valida nell'obiettivo #${index + 1}.`;
+  }
+  if (!Array.isArray(raw.steps)) return `Elenco 'steps' mancante nell'obiettivo #${index + 1}.`;
+  for (let i = 0; i < raw.steps.length; i += 1) {
+    const step = raw.steps[i];
+    if (!isPlainRecord(step)) return `Passaggio #${i + 1} non valido nell'obiettivo #${index + 1}.`;
+    const stepExtra = hasOnlyAllowedKeys(step, ALLOWED_GOAL_STEP_KEYS);
+    if (stepExtra !== null) {
+      return `Proprietà sconosciuta "${stepExtra}" nel passaggio #${i + 1} dell'obiettivo #${index + 1}.`;
+    }
+    if (!isNonEmptyString(step.id) || typeof step.title !== "string" || typeof step.done !== "boolean") {
+      return `Struttura passaggio #${i + 1} non valida nell'obiettivo #${index + 1}.`;
+    }
+  }
+  if (!Array.isArray(raw.history)) return `Cronologia 'history' mancante nell'obiettivo #${index + 1}.`;
+  for (let i = 0; i < raw.history.length; i += 1) {
+    const ev = raw.history[i];
+    if (!isPlainRecord(ev)) return `Evento cronologia #${i + 1} non valido nell'obiettivo #${index + 1}.`;
+    const evExtra = hasOnlyAllowedKeys(ev, ALLOWED_GOAL_HISTORY_KEYS);
+    if (evExtra !== null) {
+      return `Proprietà sconosciuta "${evExtra}" nella cronologia dell'obiettivo #${index + 1}.`;
+    }
+    if (
+      !isNonEmptyString(ev.id) ||
+      !isValidIsoTimestamp(ev.date) ||
+      typeof ev.type !== "string" ||
+      !ALLOWED_GOAL_HISTORY_TYPES.has(ev.type) ||
+      typeof ev.summary !== "string"
+    ) {
+      return `Evento cronologia #${i + 1} non valido nell'obiettivo #${index + 1}.`;
+    }
+  }
+  return null;
+}
+
+function validateStrictMission(raw: unknown, index: number): string | null {
+  if (!isPlainRecord(raw)) return `Missione #${index + 1} non valida.`;
+  const extra = hasOnlyAllowedKeys(raw, ALLOWED_MISSION_KEYS);
+  if (extra !== null) return `Proprietà sconosciuta "${extra}" nella missione #${index + 1}.`;
+  if (!isNonEmptyString(raw.id)) return `ID mancante o non valido nella missione #${index + 1}.`;
+  if (typeof raw.title !== "string" || typeof raw.description !== "string") {
+    return `Titolo o descrizione non validi nella missione #${index + 1}.`;
+  }
+  if (typeof raw.category !== "string" || typeof raw.durationLabel !== "string" || typeof raw.goal !== "string") {
+    return `Campi descrittivi non validi nella missione #${index + 1}.`;
+  }
+  if (typeof raw.estimatedMinutes !== "number" || !Number.isFinite(raw.estimatedMinutes) || raw.estimatedMinutes < 0) {
+    return `Durata stimata non valida nella missione #${index + 1}.`;
+  }
+  if (typeof raw.effortLevel !== "string" || !ALLOWED_MISSION_EFFORTS.has(raw.effortLevel)) {
+    return `Livello di sforzo non valido nella missione #${index + 1}.`;
+  }
+  if (!isStringArray(raw.instructions)) {
+    return `Istruzioni non valide nella missione #${index + 1}.`;
+  }
+  if (!isValidIsoTimestamp(raw.createdAt)) {
+    return `Data createdAt non valida nella missione #${index + 1}.`;
+  }
+  if (raw.updatedAt !== undefined && !isValidIsoTimestamp(raw.updatedAt)) {
+    return `Data updatedAt non valida nella missione #${index + 1}.`;
+  }
+  if (typeof raw.status !== "string" || !ALLOWED_MISSION_STATUSES.has(raw.status)) {
+    return `Stato non valido nella missione #${index + 1}.`;
+  }
+  if (typeof raw.source !== "string" || !ALLOWED_MISSION_SOURCES.has(raw.source)) {
+    return `Origine non valida nella missione #${index + 1}.`;
+  }
+  if (raw.adaptationNote !== undefined && typeof raw.adaptationNote !== "string") {
+    return `Nota di adattamento non valida nella missione #${index + 1}.`;
+  }
+  return null;
+}
+
+function validateStrictPlan(raw: unknown, index: number): string | null {
+  if (!isPlainRecord(raw)) return `Piano #${index + 1} non valido.`;
+  const extra = hasOnlyAllowedKeys(raw, ALLOWED_PLAN_KEYS);
+  if (extra !== null) return `Proprietà sconosciuta "${extra}" nel piano #${index + 1}.`;
+  if (!isNonEmptyString(raw.id)) return `ID mancante o non valido nel piano #${index + 1}.`;
+  if (
+    typeof raw.title !== "string" ||
+    typeof raw.declaredGoal !== "string" ||
+    typeof raw.desiredOutcome !== "string" ||
+    typeof raw.targetDate !== "string" ||
+    typeof raw.reasoningSummary !== "string"
+  ) {
+    return `Campi testuali non validi nel piano #${index + 1}.`;
+  }
+  if (typeof raw.horizon !== "string" || !ALLOWED_PLAN_HORIZONS.has(raw.horizon)) {
+    return `Orizzonte temporale non valido nel piano #${index + 1}.`;
+  }
+  if (typeof raw.status !== "string" || !ALLOWED_PLAN_STATUSES.has(raw.status)) {
+    return `Stato non valido nel piano #${index + 1}.`;
+  }
+  if (!isValidIsoTimestamp(raw.createdAt) || !isValidIsoTimestamp(raw.updatedAt)) {
+    return `Date non valide nel piano #${index + 1}.`;
+  }
+  if (!isStringArray(raw.constraints) || !isStringArray(raw.uncertainties)) {
+    return `Vincoli o incertezze non validi nel piano #${index + 1}.`;
+  }
+  if (
+    typeof raw.dailyMinutesLimit !== "number" ||
+    !Number.isFinite(raw.dailyMinutesLimit) ||
+    raw.dailyMinutesLimit < 0
+  ) {
+    return `Limite minuti giornaliero non valido nel piano #${index + 1}.`;
+  }
+  if (
+    typeof raw.progressPercent !== "number" ||
+    !Number.isFinite(raw.progressPercent) ||
+    raw.progressPercent < 0 ||
+    raw.progressPercent > 100
+  ) {
+    return `Percentuale di avanzamento non valida nel piano #${index + 1}.`;
+  }
+  if (typeof raw.source !== "string" || !ALLOWED_PLAN_SOURCES.has(raw.source)) {
+    return `Origine non valida nel piano #${index + 1}.`;
+  }
+  if (typeof raw.sessionOnly !== "boolean") {
+    return `Flag sessionOnly non valido nel piano #${index + 1}.`;
+  }
+  if (!Array.isArray(raw.tasks)) return `Elenco 'tasks' mancante nel piano #${index + 1}.`;
+  for (let i = 0; i < raw.tasks.length; i += 1) {
+    const task = raw.tasks[i];
+    if (!isPlainRecord(task)) return `Attività #${i + 1} non valida nel piano #${index + 1}.`;
+    const taskExtra = hasOnlyAllowedKeys(task, ALLOWED_TASK_KEYS);
+    if (taskExtra !== null) {
+      return `Proprietà sconosciuta "${taskExtra}" nell'attività #${i + 1} del piano #${index + 1}.`;
+    }
+    if (
+      !isNonEmptyString(task.id) ||
+      typeof task.title !== "string" ||
+      typeof task.description !== "string" ||
+      typeof task.dueDate !== "string" ||
+      typeof task.uncertaintyNote !== "string" ||
+      typeof task.estimatedMinutes !== "number" ||
+      !Number.isFinite(task.estimatedMinutes) ||
+      task.estimatedMinutes < 0 ||
+      typeof task.priority !== "string" ||
+      !ALLOWED_TASK_PRIORITIES.has(task.priority) ||
+      typeof task.status !== "string" ||
+      !ALLOWED_TASK_STATUSES.has(task.status) ||
+      typeof task.horizonBucket !== "string" ||
+      !ALLOWED_HORIZON_BUCKETS.has(task.horizonBucket) ||
+      !isStringArray(task.dependencies) ||
+      !isStringArray(task.resources) ||
+      !isStringArray(task.alternatives) ||
+      !Array.isArray(task.subtasks)
+    ) {
+      return `Struttura attività #${i + 1} non valida nel piano #${index + 1}.`;
+    }
+    if (task.completedAt !== undefined && !isValidIsoTimestamp(task.completedAt)) {
+      return `Data completedAt non valida nell'attività #${i + 1} del piano #${index + 1}.`;
+    }
+    for (let j = 0; j < task.subtasks.length; j += 1) {
+      const sub = task.subtasks[j];
+      if (!isPlainRecord(sub)) return `Sotto-attività #${j + 1} non valida nel piano #${index + 1}.`;
+      const subExtra = hasOnlyAllowedKeys(sub, ALLOWED_SUBTASK_KEYS);
+      if (subExtra !== null) {
+        return `Proprietà sconosciuta "${subExtra}" nella sotto-attività #${j + 1} del piano #${index + 1}.`;
+      }
+      if (!isNonEmptyString(sub.id) || typeof sub.title !== "string" || typeof sub.completed !== "boolean") {
+        return `Struttura sotto-attività #${j + 1} non valida nel piano #${index + 1}.`;
+      }
+    }
+  }
+  if (!Array.isArray(raw.revisions)) return `Elenco 'revisions' mancante nel piano #${index + 1}.`;
+  for (let i = 0; i < raw.revisions.length; i += 1) {
+    const rev = raw.revisions[i];
+    if (!isPlainRecord(rev)) return `Revisione #${i + 1} non valida nel piano #${index + 1}.`;
+    const revExtra = hasOnlyAllowedKeys(rev, ALLOWED_PLAN_REVISION_KEYS);
+    if (revExtra !== null) {
+      return `Proprietà sconosciuta "${revExtra}" nella revisione #${i + 1} del piano #${index + 1}.`;
+    }
+    if (
+      !isNonEmptyString(rev.id) ||
+      !isValidIsoTimestamp(rev.timestamp) ||
+      typeof rev.reason !== "string" ||
+      typeof rev.explanation !== "string" ||
+      !isStringArray(rev.changesSummary)
+    ) {
+      return `Struttura revisione #${i + 1} non valida nel piano #${index + 1}.`;
+    }
+  }
+  return null;
+}
+
+function hasDuplicateIds(items: ReadonlyArray<{ id: string }>): string | null {
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (seen.has(item.id)) return item.id;
+    seen.add(item.id);
+  }
+  return null;
+}
+
+function parseStrictOperationalBackupEnvelope(rawJson: string):
+  | {
+      ok: true;
+      snapshot: OperationalDataSnapshot;
+      schemaVersion: number;
+      integrityAlgorithm?: typeof OPERATIONAL_DIGEST_ALGORITHM;
+      integrityDigest?: string;
+    }
+  | {
+      ok: false;
+      error: string;
+      digestStatus?: OperationalDigestStatus;
+      schemaVersion?: number;
+    } {
+  if (typeof rawJson !== "string" || rawJson.trim().length === 0) {
+    return { ok: false, error: "Il contenuto JSON da importare è vuoto." };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return { ok: false, error: "JSON non valido, malformato o troncato." };
+  }
+
+  if (!isPlainRecord(parsed)) {
+    return { ok: false, error: "Il file JSON non contiene un oggetto valido." };
+  }
+
+  // Rifiuto esplicito di esportazioni AI Memory o altri domini
+  if (
+    parsed.version === "aura-memory-v1" ||
+    parsed.exportType === "aura_ai_personal_memory"
+  ) {
+    return {
+      ok: false,
+      error:
+        "File rifiutato: questo JSON appartiene alla memoria personale AI e non ai dati operativi.",
+    };
+  }
+  for (const forbidden of FORBIDDEN_TOP_KEYS) {
+    if (forbidden in parsed) {
+      return {
+        ok: false,
+        error: `File rifiutato: rilevata proprietà non ammessa "${forbidden}".`,
+      };
+    }
+  }
+
+  if (parsed.exportType !== OPERATIONAL_EXPORT_TYPE) {
+    return {
+      ok: false,
+      error: `Formato non valido: atteso exportType "${OPERATIONAL_EXPORT_TYPE}".`,
+    };
+  }
+
+  const extraTop = hasOnlyAllowedKeys(parsed, ALLOWED_EXPORT_TOP_KEYS);
+  if (extraTop !== null) {
+    return {
+      ok: false,
+      error: `Proprietà sconosciuta non consentita nel backup: "${extraTop}".`,
+    };
+  }
+
+  if (
+    typeof parsed.schemaVersion !== "number" ||
+    !Number.isInteger(parsed.schemaVersion) ||
+    parsed.schemaVersion < 1
+  ) {
+    return { ok: false, error: "Versione schema del backup mancante o non valida." };
+  }
+  if (parsed.schemaVersion > CURRENT_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      schemaVersion: parsed.schemaVersion,
+      error: `Versione schema non supportata (v${parsed.schemaVersion}). Massimo supportato: v${CURRENT_SCHEMA_VERSION}.`,
+    };
+  }
+
+  if (parsed.exportedAt !== undefined && !isValidIsoTimestamp(parsed.exportedAt)) {
+    return { ok: false, error: "Campo 'exportedAt' non valido nel backup." };
+  }
+
+  const hasAlg = parsed.integrityAlgorithm !== undefined;
+  const hasDig = parsed.integrityDigest !== undefined;
+  let integrityAlgorithm: typeof OPERATIONAL_DIGEST_ALGORITHM | undefined;
+  let integrityDigest: string | undefined;
+  if (hasAlg || hasDig) {
+    if (parsed.integrityAlgorithm !== OPERATIONAL_DIGEST_ALGORITHM) {
+      return {
+        ok: false,
+        digestStatus: "invalid_format",
+        error: `Algoritmo di integrità non supportato: atteso "${OPERATIONAL_DIGEST_ALGORITHM}".`,
+      };
+    }
+    if (
+      typeof parsed.integrityDigest !== "string" ||
+      !SHA256_HEX_REGEX.test(parsed.integrityDigest)
+    ) {
+      return {
+        ok: false,
+        digestStatus: "invalid_format",
+        error: "Formato digest SHA-256 non valido.",
+      };
+    }
+    integrityAlgorithm = OPERATIONAL_DIGEST_ALGORITHM;
+    integrityDigest = parsed.integrityDigest;
+  }
+
+  if (!isPlainRecord(parsed.data)) {
+    return { ok: false, error: "Sezione 'data' mancante o non valida nel backup." };
+  }
+
+  const data = parsed.data;
+  const extraData = hasOnlyAllowedKeys(data, ALLOWED_SNAPSHOT_KEYS);
+  if (extraData !== null) {
+    return {
+      ok: false,
+      error: `Proprietà sconosciuta non consentita in 'data': "${extraData}".`,
+    };
+  }
+
+  if (
+    data.schemaVersion !== undefined &&
+    (typeof data.schemaVersion !== "number" ||
+      !Number.isInteger(data.schemaVersion) ||
+      data.schemaVersion < 1)
+  ) {
+    return { ok: false, error: "Campo 'data.schemaVersion' non valido." };
+  }
+  if (
+    typeof data.schemaVersion === "number" &&
+    data.schemaVersion > CURRENT_SCHEMA_VERSION
+  ) {
+    return {
+      ok: false,
+      schemaVersion: data.schemaVersion,
+      error: `Versione schema interna non supportata (v${data.schemaVersion}). Massimo supportato: v${CURRENT_SCHEMA_VERSION}.`,
+    };
+  }
+
+  if (data.updatedAt !== undefined && !isValidIsoTimestamp(data.updatedAt)) {
+    return { ok: false, error: "Campo 'data.updatedAt' non valido." };
+  }
+  if (
+    data.revision !== undefined &&
+    (typeof data.revision !== "number" || !Number.isInteger(data.revision) || data.revision < 0)
+  ) {
+    return { ok: false, error: "Campo 'data.revision' non valido." };
+  }
+  if (
+    data.legacyMigrationCompleted !== undefined &&
+    typeof data.legacyMigrationCompleted !== "boolean"
+  ) {
+    return { ok: false, error: "Campo 'data.legacyMigrationCompleted' non valido." };
+  }
+
+  if (
+    !Array.isArray(data.plans) ||
+    !Array.isArray(data.missions) ||
+    !Array.isArray(data.growthGoals)
+  ) {
+    return {
+      ok: false,
+      error: "Schema non compatibile: mancano le sezioni operative (plans, missions, growthGoals).",
+    };
+  }
+
+  const prefsCheck = validateStrictPreferences(data.preferences ?? {});
+  if (!prefsCheck.ok) {
+    return { ok: false, error: prefsCheck.error };
+  }
+
+  for (let i = 0; i < data.plans.length; i += 1) {
+    const err = validateStrictPlan(data.plans[i], i);
+    if (err) return { ok: false, error: err };
+  }
+  const dupPlan = hasDuplicateIds(data.plans as Array<{ id: string }>);
+  if (dupPlan) return { ok: false, error: `ID piano duplicato nel backup: "${dupPlan}".` };
+
+  for (let i = 0; i < data.missions.length; i += 1) {
+    const err = validateStrictMission(data.missions[i], i);
+    if (err) return { ok: false, error: err };
+  }
+  const dupMission = hasDuplicateIds(data.missions as Array<{ id: string }>);
+  if (dupMission) return { ok: false, error: `ID missione duplicato nel backup: "${dupMission}".` };
+
+  for (let i = 0; i < data.growthGoals.length; i += 1) {
+    const err = validateStrictGoal(data.growthGoals[i], i);
+    if (err) return { ok: false, error: err };
+  }
+  const dupGoal = hasDuplicateIds(data.growthGoals as Array<{ id: string }>);
+  if (dupGoal) return { ok: false, error: `ID obiettivo duplicato nel backup: "${dupGoal}".` };
+
+  const snapshot = structuredClone(data) as unknown as OperationalDataSnapshot;
+  snapshot.preferences = prefsCheck.value;
+  if (snapshot.schemaVersion === undefined) {
+    snapshot.schemaVersion = parsed.schemaVersion;
+  }
+
+  return {
+    ok: true,
+    snapshot,
+    schemaVersion: parsed.schemaVersion,
+    integrityAlgorithm,
+    integrityDigest,
+  };
+}
+
 /**
  * Gestore esportazione separata: dati operativi vs memoria personale AI (solo con consenso).
  */
 export class DataExportManager {
   exportOperationalJson(repo: DataRepository): string {
     const snapshot = repo.loadSnapshot();
-    return JSON.stringify(
-      {
-        exportType: "aura_operational_data",
+    const payload: OperationalExportEnvelope = {
+      exportType: OPERATIONAL_EXPORT_TYPE,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      exportedAt: new Date().toISOString(),
+      data: snapshot,
+    };
+    return JSON.stringify(payload, null, 2);
+  }
+
+  async exportOperationalWithIntegrity(
+    repo: DataRepository,
+    options?: { bootRecoveryCompleted?: boolean }
+  ): Promise<OperationalExportResult> {
+    if (options?.bootRecoveryCompleted !== true) {
+      return {
+        ok: false,
+        counts: { plans: 0, missions: 0, growthGoals: 0 },
         schemaVersion: CURRENT_SCHEMA_VERSION,
-        exportedAt: new Date().toISOString(),
-        data: snapshot,
+        digestStatus: "unavailable",
+        error: "Esportazione bloccata: il boot recovery non è ancora completato.",
+      };
+    }
+
+    const gateCheck = isBootGateBlockingBackupOrRestore(repo);
+    if (gateCheck.blocked) {
+      return {
+        ok: false,
+        counts: { plans: 0, missions: 0, growthGoals: 0 },
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        digestStatus: "unavailable",
+        error: gateCheck.reason ?? "Esportazione bloccata dallo stato di protezione.",
+      };
+    }
+
+    const integrity = repo.verifyIntegrity();
+    if (!integrity.valid) {
+      return {
+        ok: false,
+        counts: { plans: 0, missions: 0, growthGoals: 0 },
+        schemaVersion: integrity.schemaVersion,
+        digestStatus: "unavailable",
+        error: `Esportazione bloccata: integrità dati non valida (${integrity.issues[0] ?? "anomalie rilevate"}).`,
+      };
+    }
+
+    const snapshot = structuredClone(repo.loadSnapshot());
+    const exportedAt = new Date().toISOString();
+    const digestRes = await computeOperationalSha256Hex(snapshot);
+    const envelope: OperationalExportEnvelope = digestRes.ok
+      ? {
+          exportType: OPERATIONAL_EXPORT_TYPE,
+          schemaVersion: CURRENT_SCHEMA_VERSION,
+          exportedAt,
+          integrityAlgorithm: OPERATIONAL_DIGEST_ALGORITHM,
+          integrityDigest: digestRes.digest,
+          data: snapshot,
+        }
+      : {
+          exportType: OPERATIONAL_EXPORT_TYPE,
+          schemaVersion: CURRENT_SCHEMA_VERSION,
+          exportedAt,
+          data: snapshot,
+        };
+
+    return {
+      ok: true,
+      json: JSON.stringify(envelope, null, 2),
+      counts: {
+        plans: snapshot.plans.length,
+        missions: snapshot.missions.length,
+        growthGoals: snapshot.growthGoals.length,
       },
-      null,
-      2
-    );
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      exportedAt,
+      integrityAlgorithm: digestRes.ok ? OPERATIONAL_DIGEST_ALGORITHM : undefined,
+      integrityDigest: digestRes.ok ? digestRes.digest : undefined,
+      digestStatus: digestRes.ok ? "computed" : "unavailable",
+      warning: digestRes.ok
+        ? undefined
+        : `${digestRes.reason} Backup generato senza digest verificabile.`,
+    };
   }
 
   exportAiMemoryJson(consentEnabled: boolean, memoryBundle: unknown): string {
@@ -4626,136 +5449,249 @@ export class DataExportManager {
   }
 }
 
+function buildInvalidImportPreview(
+  error: string,
+  schemaVersion = 0,
+  digestStatus?: OperationalDigestStatus
+): OperationalImportPreview {
+  return {
+    valid: false,
+    schemaVersion,
+    error,
+    incomingPlans: 0,
+    incomingMissions: 0,
+    incomingGoals: 0,
+    duplicatePlanIds: [],
+    duplicateMissionIds: [],
+    duplicateGoalIds: [],
+    willOverwriteExisting: false,
+    digestStatus,
+    exportSourceValidated: false,
+  };
+}
+
 /**
- * Gestore importazione con validazione schema, anteprima, rilevamento duplicati e conferma sovrascrittura.
+ * Gestore importazione con validazione schema rigorosa, rifiuto AI Memory/schema futuri,
+ * verifica SHA-256 canonica, rilevamento duplicati, merge conservativo e overwrite confermato.
  */
 export class DataImportManager {
-  private readonly validator = new DataIntegrityValidator();
-
-  previewImport(rawJson: string, currentSnapshot: OperationalDataSnapshot): ImportPreview {
-    try {
-      const parsed = JSON.parse(rawJson);
-      if (!parsed || typeof parsed !== "object") {
-        return {
-          valid: false,
-          schemaVersion: 0,
-          error: "Il file JSON non contiene un oggetto valido.",
-          incomingPlans: 0,
-          incomingMissions: 0,
-          incomingGoals: 0,
-          duplicatePlanIds: [],
-          duplicateMissionIds: [],
-          duplicateGoalIds: [],
-          willOverwriteExisting: false,
-        };
-      }
-
-      const candidate =
-        parsed.exportType === "aura_operational_data" && parsed.data
-          ? parsed.data
-          : parsed.payload ?? parsed;
-
-      if (
-        !Array.isArray(candidate.plans) &&
-        !Array.isArray(candidate.missions) &&
-        !Array.isArray(candidate.growthGoals)
-      ) {
-        return {
-          valid: false,
-          schemaVersion: 0,
-          error: "Schema non compatibile: mancano le sezioni operative (plans, missions, growthGoals).",
-          incomingPlans: 0,
-          incomingMissions: 0,
-          incomingGoals: 0,
-          duplicatePlanIds: [],
-          duplicateMissionIds: [],
-          duplicateGoalIds: [],
-          willOverwriteExisting: false,
-        };
-      }
-
-      const { snapshot } = this.validator.validateAndSanitize(candidate);
-      const currentPlanIds = new Set(currentSnapshot.plans.map((p) => p.id));
-      const currentMissionIds = new Set(currentSnapshot.missions.map((m) => m.id));
-      const currentGoalIds = new Set(currentSnapshot.growthGoals.map((g) => g.id));
-
-      const duplicatePlanIds = snapshot.plans
-        .filter((p) => currentPlanIds.has(p.id))
-        .map((p) => p.id);
-      const duplicateMissionIds = snapshot.missions
-        .filter((m) => currentMissionIds.has(m.id))
-        .map((m) => m.id);
-      const duplicateGoalIds = snapshot.growthGoals
-        .filter((g) => currentGoalIds.has(g.id))
-        .map((g) => g.id);
-
-      const hasExisting =
-        currentSnapshot.plans.length > 0 ||
-        currentSnapshot.missions.length > 0 ||
-        currentSnapshot.growthGoals.length > 0;
-
-      return {
-        valid: true,
-        schemaVersion: snapshot.schemaVersion,
-        incomingPlans: snapshot.plans.length,
-        incomingMissions: snapshot.missions.length,
-        incomingGoals: snapshot.growthGoals.length,
-        duplicatePlanIds,
-        duplicateMissionIds,
-        duplicateGoalIds,
-        willOverwriteExisting: hasExisting,
-        snapshot,
-      };
-    } catch {
-      return {
-        valid: false,
-        schemaVersion: 0,
-        error: "JSON non valido o malformato.",
-        incomingPlans: 0,
-        incomingMissions: 0,
-        incomingGoals: 0,
-        duplicatePlanIds: [],
-        duplicateMissionIds: [],
-        duplicateGoalIds: [],
-        willOverwriteExisting: false,
-      };
+  previewImport(
+    rawJson: string,
+    currentSnapshot: OperationalDataSnapshot
+  ): OperationalImportPreview {
+    const strict = parseStrictOperationalBackupEnvelope(rawJson);
+    if (!strict.ok) {
+      return buildInvalidImportPreview(
+        strict.error,
+        strict.schemaVersion ?? 0,
+        strict.digestStatus
+      );
     }
+
+    const { snapshot } = strict;
+    const hasDigest = Boolean(strict.integrityDigest);
+    const warnings: string[] = [];
+    let digestStatus: OperationalDigestStatus = "missing_legacy";
+
+    if (hasDigest) {
+      digestStatus = "unavailable";
+      warnings.push(
+        "Il backup include un digest SHA-256: usa la verifica asincrona (previewImportWithIntegrity) per controllarlo."
+      );
+    } else {
+      warnings.push(
+        "Backup privo di digest SHA-256 (formato precedente): struttura verificata, ma integrità crittografica non attestabile."
+      );
+    }
+
+    const currentPlanIds = new Set(currentSnapshot.plans.map((p) => p.id));
+    const currentMissionIds = new Set(currentSnapshot.missions.map((m) => m.id));
+    const currentGoalIds = new Set(currentSnapshot.growthGoals.map((g) => g.id));
+
+    const duplicatePlanIds = snapshot.plans
+      .filter((p) => currentPlanIds.has(p.id))
+      .map((p) => p.id);
+    const duplicateMissionIds = snapshot.missions
+      .filter((m) => currentMissionIds.has(m.id))
+      .map((m) => m.id);
+    const duplicateGoalIds = snapshot.growthGoals
+      .filter((g) => currentGoalIds.has(g.id))
+      .map((g) => g.id);
+
+    const hasExisting =
+      currentSnapshot.plans.length > 0 ||
+      currentSnapshot.missions.length > 0 ||
+      currentSnapshot.growthGoals.length > 0;
+
+    return {
+      valid: !hasDigest,
+      error: hasDigest
+        ? "Verifica SHA-256 richiesta tramite previewImportWithIntegrity prima di importare."
+        : undefined,
+      schemaVersion: strict.schemaVersion,
+      incomingPlans: snapshot.plans.length,
+      incomingMissions: snapshot.missions.length,
+      incomingGoals: snapshot.growthGoals.length,
+      duplicatePlanIds,
+      duplicateMissionIds,
+      duplicateGoalIds,
+      willOverwriteExisting: hasExisting,
+      snapshot,
+      digestStatus,
+      digestAlgorithm: hasDigest ? OPERATIONAL_DIGEST_ALGORITHM : undefined,
+      hasIntegrityDigest: hasDigest,
+      warnings,
+      exportSourceValidated: true,
+    };
+  }
+
+  async previewImportWithIntegrity(
+    rawJson: string,
+    currentSnapshot: OperationalDataSnapshot
+  ): Promise<OperationalImportPreview> {
+    const strict = parseStrictOperationalBackupEnvelope(rawJson);
+    if (!strict.ok) {
+      return buildInvalidImportPreview(
+        strict.error,
+        strict.schemaVersion ?? 0,
+        strict.digestStatus
+      );
+    }
+
+    const warnings: string[] = [];
+    let digestStatus: OperationalDigestStatus = "missing_legacy";
+
+    if (strict.integrityDigest) {
+      const computed = await computeOperationalSha256Hex(strict.snapshot);
+      if (!computed.ok) {
+        return buildInvalidImportPreview(
+          `${computed.reason} Impossibile verificare il digest SHA-256 del backup.`,
+          strict.schemaVersion,
+          "unavailable"
+        );
+      }
+      if (computed.digest !== strict.integrityDigest) {
+        return buildInvalidImportPreview(
+          "Integrità compromessa: il digest SHA-256 del backup non corrisponde al contenuto.",
+          strict.schemaVersion,
+          "mismatch"
+        );
+      }
+      digestStatus = "verified";
+    } else {
+      warnings.push(
+        "Backup precedente privo di digest SHA-256: struttura validata, ma integrità crittografica non verificata."
+      );
+    }
+
+    const { snapshot } = strict;
+    const currentPlanIds = new Set(currentSnapshot.plans.map((p) => p.id));
+    const currentMissionIds = new Set(currentSnapshot.missions.map((m) => m.id));
+    const currentGoalIds = new Set(currentSnapshot.growthGoals.map((g) => g.id));
+
+    const duplicatePlanIds = snapshot.plans
+      .filter((p) => currentPlanIds.has(p.id))
+      .map((p) => p.id);
+    const duplicateMissionIds = snapshot.missions
+      .filter((m) => currentMissionIds.has(m.id))
+      .map((m) => m.id);
+    const duplicateGoalIds = snapshot.growthGoals
+      .filter((g) => currentGoalIds.has(g.id))
+      .map((g) => g.id);
+
+    const hasExisting =
+      currentSnapshot.plans.length > 0 ||
+      currentSnapshot.missions.length > 0 ||
+      currentSnapshot.growthGoals.length > 0;
+
+    return {
+      valid: true,
+      schemaVersion: strict.schemaVersion,
+      incomingPlans: snapshot.plans.length,
+      incomingMissions: snapshot.missions.length,
+      incomingGoals: snapshot.growthGoals.length,
+      duplicatePlanIds,
+      duplicateMissionIds,
+      duplicateGoalIds,
+      willOverwriteExisting: hasExisting,
+      snapshot,
+      digestStatus,
+      digestAlgorithm: strict.integrityDigest ? OPERATIONAL_DIGEST_ALGORITHM : undefined,
+      hasIntegrityDigest: Boolean(strict.integrityDigest),
+      warnings: warnings.length > 0 ? warnings : undefined,
+      exportSourceValidated: true,
+    };
   }
 
   applyImport(
     repo: DataRepository,
     preview: ImportPreview,
-    options: { mode: "merge" | "overwrite"; confirmed: boolean }
+    options: {
+      mode: "merge" | "overwrite";
+      confirmed: boolean;
+      bootRecoveryCompleted?: boolean;
+    }
   ): OperationalDataSnapshot {
     if (!preview.valid || !preview.snapshot) {
       throw new Error(preview.error ?? "Anteprima di importazione non valida.");
     }
-    if (options.mode === "overwrite" && preview.willOverwriteExisting && !options.confirmed) {
-      throw new Error("Conferma esplicita richiesta prima di sovrascrivere i dati esistenti.");
+    const opPreview = preview as OperationalImportPreview;
+    if (
+      opPreview.digestStatus === "mismatch" ||
+      opPreview.digestStatus === "invalid_format" ||
+      (opPreview.hasIntegrityDigest && opPreview.digestStatus !== "verified")
+    ) {
+      throw new Error(
+        "Importazione bloccata: verifica SHA-256 non superata o non eseguita."
+      );
+    }
+    if (options.bootRecoveryCompleted === false) {
+      throw new Error(
+        "Importazione bloccata: il boot recovery non è ancora completato."
+      );
+    }
+
+    const gateCheck = isBootGateBlockingBackupOrRestore(repo);
+    if (gateCheck.blocked) {
+      throw new Error(
+        gateCheck.reason ?? "Importazione bloccata dallo stato di protezione."
+      );
+    }
+
+    const integrity = repo.verifyIntegrity();
+    if (!integrity.valid) {
+      throw new Error(
+        `Importazione bloccata: l'archivio locale presenta anomalie di integrità (${integrity.issues[0] ?? "corruzione rilevata"}).`
+      );
+    }
+
+    if (options.mode === "overwrite" && !options.confirmed) {
+      throw new Error(
+        "Conferma esplicita richiesta prima di sovrascrivere i dati esistenti."
+      );
     }
 
     const current = repo.loadSnapshot();
+    const incoming = structuredClone(preview.snapshot);
     const saved =
       options.mode === "overwrite"
-        ? repo.persistSnapshot(preview.snapshot, "import")
+        ? repo.persistSnapshot(incoming, "import")
         : repo.persistSnapshot(
             {
               ...current,
-              plans: dedupeById([...preview.snapshot.plans, ...current.plans]),
-              missions: dedupeById([...preview.snapshot.missions, ...current.missions]),
-              growthGoals: dedupeById([
-                ...preview.snapshot.growthGoals,
-                ...current.growthGoals,
-              ]),
-              preferences: { ...current.preferences, ...preview.snapshot.preferences },
+              // MERGE conservativo: i record e le preferenze già presenti hanno sempre precedenza.
+              plans: dedupeById([...current.plans, ...incoming.plans]),
+              missions: dedupeById([...current.missions, ...incoming.missions]),
+              growthGoals: dedupeById([...current.growthGoals, ...incoming.growthGoals]),
+              preferences: { ...incoming.preferences, ...current.preferences },
             },
             "import"
           );
 
     const writeResult = repo.getLastWriteResult();
-    if (writeResult && !writeResult.ok) {
+    if (!writeResult || !writeResult.ok) {
       throw new Error(
-        `Impossibile completare l'importazione nello storage locale (${writeResult.errorCode ?? writeResult.status}).`
+        `Impossibile completare l'importazione nello storage locale (${writeResult?.errorCode ?? writeResult?.status ?? "WRITE_ERROR"}).`
       );
     }
     return saved;

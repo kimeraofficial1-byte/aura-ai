@@ -1194,6 +1194,24 @@ export default function App() {
   const [bootRecoveryCompleted, setBootRecoveryCompleted] = useState(false);
   const bootRecoveryCompletedRef = useRef(false);
   const bootRecoveryPromiseRef = useRef<Promise<AppBootRecoveryFeedback> | null>(null);
+  const [bootGateStatus, setBootGateStatus] = useState<BootProtectionGateStatus>(() =>
+    dataRepository.getBootProtectionGateReport().status
+  );
+  const [operationalSnapshotMeta, setOperationalSnapshotMeta] = useState<
+    Pick<
+      OperationalDataSnapshot,
+      "schemaVersion" | "updatedAt" | "revision" | "legacyMigrationCompleted" | "preferences"
+    >
+  >(() => {
+    const snap = dataRepository.loadSnapshot();
+    return {
+      schemaVersion: snap.schemaVersion,
+      updatedAt: snap.updatedAt,
+      revision: snap.revision,
+      legacyMigrationCompleted: snap.legacyMigrationCompleted,
+      preferences: snap.preferences,
+    };
+  });
   const [tab, setTab] = useState<"overview" | "chat" | "missions" | "planning" | "proactive" | "orchestration" | "datacenter" | "progress">("overview");
   const [plans, setPlans] = useState<PersonalPlan[]>(() =>
     dataRepository.getPlans().map((p) => detectOverdueTasks(p))
@@ -1306,11 +1324,19 @@ export default function App() {
         setPlans(nextPlans);
         setMissions(snap.missions);
         setGrowthGoals(snap.growthGoals);
+        setOperationalSnapshotMeta({
+          schemaVersion: snap.schemaVersion,
+          updatedAt: snap.updatedAt,
+          revision: snap.revision,
+          legacyMigrationCompleted: snap.legacyMigrationCompleted,
+          preferences: snap.preferences,
+        });
       },
       onBootFeedback: (feedback) => {
         if (cancelled || !isMountedRef.current) return;
         setBootRecoveryFeedback(feedback);
         const gateNow = dataRepository.getBootProtectionGateReport();
+        setBootGateStatus(gateNow.status);
         const ready =
           feedback.status !== "timeout" &&
           feedback.status !== "error" &&
@@ -1801,10 +1827,30 @@ export default function App() {
     setPlans(nextPlans);
     setMissions(snap.missions);
     setGrowthGoals(snap.growthGoals);
+    setOperationalSnapshotMeta({
+      schemaVersion: snap.schemaVersion,
+      updatedAt: snap.updatedAt,
+      revision: snap.revision,
+      legacyMigrationCompleted: snap.legacyMigrationCompleted,
+      preferences: snap.preferences,
+    });
+    setBootGateStatus(dataRepository.getBootProtectionGateReport().status);
   }
 
   function syncOperationalStateFromRepository() {
     applyOperationalSnapshotToState(dataRepository.loadSnapshot());
+  }
+
+  function handleOperationalImportCompleted(
+    mode: "merge" | "overwrite",
+    savedSnapshot: OperationalDataSnapshot
+  ) {
+    if (mode === "overwrite") {
+      v2ChatOrchestrator.resetSessionState();
+      setV2PendingProposals([]);
+    }
+    applyOperationalSnapshotToState(savedSnapshot);
+    syncOperationalStateFromRepository();
   }
 
   async function handleDeleteOperationalData() {
@@ -2905,13 +2951,16 @@ export default function App() {
           <AuraDataCenter
             repository={dataRepository}
             snapshot={{
-              ...dataRepository.loadSnapshot(),
+              ...operationalSnapshotMeta,
               plans,
               missions,
               growthGoals,
             }}
             consent={consent}
+            bootRecoveryCompleted={bootRecoveryCompleted}
+            bootGateStatus={bootGateStatus}
             onRefreshFromRepository={syncOperationalStateFromRepository}
+            onImportCompleted={handleOperationalImportCompleted}
             onOpenAiMemorySettings={() => setShowSettings(true)}
             onExportAiMemory={handleExportData}
             onDeleteOperationalData={() => {
