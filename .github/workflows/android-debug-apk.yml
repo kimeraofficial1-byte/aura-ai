@@ -113,11 +113,40 @@ jobs:
           fi
           echo "Verified backend URL is synced in Android web assets: $EXPECTED_BACKEND_URL"
 
+      - name: Prepare stable Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "ERROR: Required Android signing secret $name is missing."
+              exit 1
+            fi
+          done
+          KEYSTORE_PATH="$RUNNER_TEMP/aura-ai-release.p12"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          {
+            echo "AURA_KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "AURA_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "AURA_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+            echo "AURA_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
       - name: Build Android Debug APK
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+
+      - name: Remove temporary Android signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aura-ai-release.p12"
 
       - name: Verify Debug APK output and contents
         env:
