@@ -250,9 +250,12 @@ test("C3-C2b-M.4: Configurazione Capacitor, AndroidManifest, NetworkSecurityConf
   assert.doesNotMatch(workflow, /AIza[0-9A-Za-z_-]{20,}/);
   // La firma stabile usa GitHub Secrets: i nomi possono comparire nel workflow, i valori mai.
   assert.match(workflow, /ANDROID_KEYSTORE_BASE64:\s*\$\{\{\s*secrets\.ANDROID_KEYSTORE_BASE64\s*\}\}/);
-  assert.match(workflow, /ANDROID_KEYSTORE_PASSWORD:\s*\$\{\{\s*secrets\.ANDROID_KEYSTORE_PASSWORD\s*\}\}/);
-  assert.match(workflow, /ANDROID_KEY_ALIAS:\s*\$\{\{\s*secrets\.ANDROID_KEY_ALIAS\s*\}\}/);
-  assert.match(workflow, /ANDROID_KEY_PASSWORD:\s*\$\{\{\s*secrets\.ANDROID_KEY_PASSWORD\s*\}\}/);
+  // Il workflow passa i secrets a Gradle tramite variabili AURA_* nello step di build.
+  assert.match(workflow, /AURA_KEYSTORE_PATH:\s*\$\{\{\s*runner\.temp\s*\}\}\/aura-ai-release\.p12/);
+  assert.match(workflow, /AURA_KEYSTORE_PASSWORD:\s*\$\{\{\s*secrets\.ANDROID_KEYSTORE_PASSWORD\s*\}\}/);
+  assert.match(workflow, /AURA_KEY_ALIAS:\s*\$\{\{\s*secrets\.ANDROID_KEY_ALIAS\s*\}\}/);
+  assert.match(workflow, /AURA_KEY_PASSWORD:\s*\$\{\{\s*secrets\.ANDROID_KEY_PASSWORD\s*\}\}/);
+  assert.doesNotMatch(workflow, /GITHUB_ENV/);
   assert.match(workflow, /base64 --decode/);
   assert.match(workflow, /if:\s*always\(\)/);
   assert.match(workflow, /rm -f "\$RUNNER_TEMP\/aura-ai-release\.p12"/);
