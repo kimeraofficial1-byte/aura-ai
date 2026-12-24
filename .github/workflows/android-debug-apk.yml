@@ -127,6 +127,19 @@ jobs:
           test -s "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
 
+      - name: Verify Android keystore SHA-256 fingerprint
+        run: |
+          set -euo pipefail
+          EXPECTED_SHA256="44e89d51fd65dafaedb3c13c1c3117f0edf9943dbc4d16d9af9cbf9c8c47b9aa"
+          ACTUAL_SHA256=$(sha256sum "$RUNNER_TEMP/aura-ai-release.p12" | awk '{print $1}')
+          echo "Original keystore SHA-256: $EXPECTED_SHA256"
+          echo "Decoded GitHub keystore SHA-256: $ACTUAL_SHA256"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: The decoded GitHub keystore does not match the original keystore file."
+            exit 21
+          fi
+          echo "Verified: GitHub decoded keystore is byte-for-byte identical to the original."
+
       - name: Verify stable Android signing keystore credentials
         env:
           AURA_KEYSTORE_PATH: ${{ runner.temp }}/aura-ai-release.p12
