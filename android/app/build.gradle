@@ -16,7 +16,36 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // Stable CI signing keeps every distributed debug APK installable as an update.
+    // Local development continues to use Android's standard debug keystore.
+    def auraStorePath = System.getenv('AURA_KEYSTORE_PATH')
+    def auraStorePassword = System.getenv('AURA_KEYSTORE_PASSWORD')
+    def auraKeyAlias = System.getenv('AURA_KEY_ALIAS')
+    def auraKeyPassword = System.getenv('AURA_KEY_PASSWORD')
+    def auraSigningConfigured = auraStorePath && auraStorePassword && auraKeyAlias && auraKeyPassword
+
+    if (System.getenv('GITHUB_ACTIONS') == 'true' && !auraSigningConfigured) {
+        throw new GradleException('Stable Android signing secrets are not configured for this GitHub Actions build.')
+    }
+
+    if (auraSigningConfigured) {
+        signingConfigs {
+            stableDebug {
+                storeFile file(auraStorePath)
+                storeType 'PKCS12'
+                storePassword auraStorePassword
+                keyAlias auraKeyAlias
+                keyPassword auraKeyPassword
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (auraSigningConfigured) {
+                signingConfig signingConfigs.stableDebug
+            }
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
