@@ -127,6 +127,19 @@ jobs:
           test -s "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
 
+      - name: Verify Android keystore password SHA-256
+        env:
+          AURA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set +x
+          EXPECTED_PASSWORD_SHA256="8c3fbd1675f1c376a3ab25a546b02aaa672db811ac6f0d5208cc66f4809a3a47"
+          ACTUAL_PASSWORD_SHA256=$(printf '%s' "$AURA_KEYSTORE_PASSWORD" | sha256sum | awk '{print $1}')
+          if [ "$ACTUAL_PASSWORD_SHA256" != "$EXPECTED_PASSWORD_SHA256" ]; then
+            echo "ERROR: GitHub ANDROID_KEYSTORE_PASSWORD does not match the original credential fingerprint."
+            exit 22
+          fi
+          echo "Verified: GitHub keystore password matches the original credential fingerprint."
+
       - name: Verify Android keystore SHA-256 fingerprint
         run: |
           set -euo pipefail
