@@ -116,28 +116,23 @@ jobs:
       - name: Prepare stable Android signing keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
-            echo "ERROR: One or more required Android signing secrets are missing."
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "ERROR: Android keystore secret is missing."
             exit 1
           fi
           KEYSTORE_PATH="$RUNNER_TEMP/aura-ai-release.p12"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
           test -s "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
-          {
-            echo "AURA_KEYSTORE_PATH=$KEYSTORE_PATH"
-            echo "AURA_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
-            echo "AURA_KEY_ALIAS=$ANDROID_KEY_ALIAS"
-            echo "AURA_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
-          } >> "$GITHUB_ENV"
-
       - name: Build Android Debug APK
         working-directory: android
+        env:
+          AURA_KEYSTORE_PATH: ${{ runner.temp }}/aura-ai-release.p12
+          AURA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          AURA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          AURA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
