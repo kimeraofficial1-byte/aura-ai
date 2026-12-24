@@ -126,6 +126,25 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
           test -s "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
+
+      - name: Verify stable Android signing keystore credentials
+        env:
+          AURA_KEYSTORE_PATH: ${{ runner.temp }}/aura-ai-release.p12
+          AURA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          AURA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set +x
+          if [ -z "${AURA_KEYSTORE_PASSWORD:-}" ] || [ -z "${AURA_KEY_ALIAS:-}" ]; then
+            echo "ERROR: Android signing password or alias secret is missing."
+            exit 1
+          fi
+          if keytool -list -keystore "$AURA_KEYSTORE_PATH" -storepass "$AURA_KEYSTORE_PASSWORD" -alias "$AURA_KEY_ALIAS" >/dev/null 2>&1; then
+            echo "Verified: GitHub Actions can open the PKCS12 keystore and read the configured alias."
+          else
+            echo "ERROR: GitHub Actions could not open the PKCS12 keystore with the configured store password and alias. No credential values were printed."
+            exit 1
+          fi
+
       - name: Build Android Debug APK
         working-directory: android
         env:
