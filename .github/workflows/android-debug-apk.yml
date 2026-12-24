@@ -132,18 +132,67 @@ jobs:
           AURA_KEYSTORE_PATH: ${{ runner.temp }}/aura-ai-release.p12
           AURA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           AURA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          AURA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set +x
-          if [ -z "${AURA_KEYSTORE_PASSWORD:-}" ] || [ -z "${AURA_KEY_ALIAS:-}" ]; then
-            echo "ERROR: Android signing password or alias secret is missing."
-            exit 1
-          fi
-          if keytool -list -keystore "$AURA_KEYSTORE_PATH" -storepass "$AURA_KEYSTORE_PASSWORD" -alias "$AURA_KEY_ALIAS" >/dev/null 2>&1; then
-            echo "Verified: GitHub Actions can open the PKCS12 keystore and read the configured alias."
-          else
-            echo "ERROR: GitHub Actions could not open the PKCS12 keystore with the configured store password and alias. No credential values were printed."
-            exit 1
-          fi
+          cat > "$RUNNER_TEMP/VerifyPkcs12.java" <<'JAVA'
+          import java.io.FileInputStream;
+          import java.security.Key;
+          import java.security.KeyStore;
+
+          public class VerifyPkcs12 {
+            public static void main(String[] args) {
+              String path = System.getenv("AURA_KEYSTORE_PATH");
+              char[] storePassword = System.getenv("AURA_KEYSTORE_PASSWORD").toCharArray();
+              String alias = System.getenv("AURA_KEY_ALIAS");
+              char[] keyPassword = System.getenv("AURA_KEY_PASSWORD").toCharArray();
+
+              KeyStore store;
+              try {
+                store = KeyStore.getInstance("PKCS12");
+                try (FileInputStream input = new FileInputStream(path)) {
+                  store.load(input, storePassword);
+                }
+              } catch (Exception e) {
+                System.err.println("ERROR: PKCS12 store password or keystore file validation failed. No credential values were printed.");
+                System.exit(11);
+                return;
+              }
+
+              try {
+                if (!store.containsAlias(alias)) {
+                  System.err.println("ERROR: The configured key alias does not exist in the PKCS12 keystore.");
+                  System.exit(12);
+                  return;
+                }
+                if (!store.isKeyEntry(alias)) {
+                  System.err.println("ERROR: The configured alias exists but is not a private-key entry.");
+                  System.exit(13);
+                  return;
+                }
+              } catch (Exception e) {
+                System.err.println("ERROR: Alias validation failed. No credential values were printed.");
+                System.exit(14);
+                return;
+              }
+
+              try {
+                Key key = store.getKey(alias, keyPassword);
+                if (key == null) {
+                  System.err.println("ERROR: The private key could not be retrieved with the configured key password.");
+                  System.exit(15);
+                  return;
+                }
+                System.out.println("Verified: PKCS12 store password, alias, and private-key password are all valid.");
+              } catch (Exception e) {
+                System.err.println("ERROR: The private-key password does not unlock the configured alias. No credential values were printed.");
+                System.exit(16);
+              }
+            }
+          }
+          JAVA
+          javac "$RUNNER_TEMP/VerifyPkcs12.java"
+          java -cp "$RUNNER_TEMP" VerifyPkcs12
 
       - name: Build Android Debug APK
         working-directory: android
