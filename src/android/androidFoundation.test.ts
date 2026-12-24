@@ -247,5 +247,13 @@ test("C3-C2b-M.4: Configurazione Capacitor, AndroidManifest, NetworkSecurityConf
   assert.match(workflow, /dist\/assets/);
   assert.match(workflow, /android\/app\/src\/main\/assets\/public\/assets/);
   assert.doesNotMatch(workflow, /secrets\.GEMINI_API_KEY/);
-  assert.doesNotMatch(workflow, /keystore|release/i);
+  assert.doesNotMatch(workflow, /AIza[0-9A-Za-z_-]{20,}/);
+  // La firma stabile usa GitHub Secrets: i nomi possono comparire nel workflow, i valori mai.
+  assert.match(workflow, /ANDROID_KEYSTORE_BASE64:\s*\$\{\{\s*secrets\.ANDROID_KEYSTORE_BASE64\s*\}\}/);
+  assert.match(workflow, /ANDROID_KEYSTORE_PASSWORD:\s*\$\{\{\s*secrets\.ANDROID_KEYSTORE_PASSWORD\s*\}\}/);
+  assert.match(workflow, /ANDROID_KEY_ALIAS:\s*\$\{\{\s*secrets\.ANDROID_KEY_ALIAS\s*\}\}/);
+  assert.match(workflow, /ANDROID_KEY_PASSWORD:\s*\$\{\{\s*secrets\.ANDROID_KEY_PASSWORD\s*\}\}/);
+  assert.match(workflow, /base64 --decode/);
+  assert.match(workflow, /if:\s*always\(\)/);
+  assert.match(workflow, /rm -f "\$RUNNER_TEMP\/aura-ai-release\.p12"/);
 });
