@@ -138,13 +138,13 @@ test("M2.6.2: CORS middleware autorizza https://localhost, origini configurate, 
       headers: {
         Origin: "https://localhost",
         "Access-Control-Request-Method": "POST",
-        "Access-Control-Request-Headers": "Content-Type, Accept",
+        "Access-Control-Request-Headers": "Content-Type, Accept, Authorization",
       },
     });
     assert.equal(optAllowed.status, 204);
     assert.equal(optAllowed.headers.get("access-control-allow-origin"), "https://localhost");
     assert.equal(optAllowed.headers.get("access-control-allow-methods"), "GET, POST, OPTIONS");
-    assert.equal(optAllowed.headers.get("access-control-allow-headers"), "Content-Type, Accept");
+    assert.equal(optAllowed.headers.get("access-control-allow-headers"), "Content-Type, Accept, Authorization");
     assert.equal(optAllowed.headers.get("access-control-allow-credentials"), null);
 
     const optCognitive = await fetch(`${srv.baseUrl}/api/cognitive/route`, {
