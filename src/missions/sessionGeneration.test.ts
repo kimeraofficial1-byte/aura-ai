@@ -91,3 +91,30 @@ test("session refresh uses declared goals locally without requiring AI-memory co
     )
   );
 });
+
+
+test("mission goals are attached only when meaningful words match the activity", () => {
+  const goal = "Prendermi 10 minuti di pausa durante la giornata, senza sentirmi in colpa.";
+  const result = generateAdaptiveMissionsLocal(makeContext({ goals: [goal] }), 12);
+
+  const pauseMission = result.missions.find(
+    (mission) => mission.title === "Pausa di disconnessione breve"
+  );
+  const creativeMission = result.missions.find(
+    (mission) => mission.title === "Esprimiti su carta libera"
+  );
+
+  assert.ok(pauseMission);
+  assert.ok(pauseMission.goal.includes(goal));
+  assert.ok(creativeMission);
+  assert.equal(creativeMission.goal.includes(goal), false);
+});
+
+test("generic wording alone does not attach an unrelated personal goal", () => {
+  const goal = "Senza sentirmi in colpa durante la giornata.";
+  const result = generateAdaptiveMissionsLocal(makeContext({ goals: [goal] }), 12);
+
+  for (const mission of result.missions) {
+    assert.equal(mission.goal.includes(goal), false);
+  }
+});
