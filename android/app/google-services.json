@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "357130459814",
+    "project_id": "pro-essence-slxdt",
+    "storage_bucket": "pro-essence-slxdt.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:357130459814:android:e503236a83d8f8810d3267",
+        "android_client_info": {
+          "package_name": "com.auraai.wellness"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "357130459814-hn2sg5uscrochubll29houa9m8vk74t8.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.auraai.wellness",
+            "certificate_hash": "65ab0bdae00691f73e0a47d39c318a9a323b8c6e"
+          }
+        },
+        {
+          "client_id": "357130459814-nv3b4ts6pvu1t1l6s1cldpv6n7l7s4mq.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyASIRijBrg_nM4WwVH7Oxic2X_NkLT62Qs"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "357130459814-nv3b4ts6pvu1t1l6s1cldpv6n7l7s4mq.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
