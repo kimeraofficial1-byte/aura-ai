@@ -3071,7 +3071,7 @@ export default function App() {
               <p><strong>{authUser.displayName || "Account Google"}</strong></p>
               <p className="chart-note">{authUser.email || "Email non disponibile"}</p>
               <p className="chart-note">Accesso Google attivo su questo dispositivo.</p>
-              <button type="button" className="secondary-btn" onClick={() => void handleAuraSignOut()} disabled={authBusy}>
+              <button type="button" className="primary-btn" onClick={() => void handleAuraSignOut()} disabled={authBusy}>
                 {authBusy ? "Attendi..." : "Esci dall'account"}
               </button>
             </div>
