@@ -94,6 +94,7 @@ import {
   updateMissionDetails,
 } from "./missions/engine";
 import { refreshSessionMissions } from "./missions/sessionGeneration";
+import { runMissionSafetyGate } from "./missions/safetyGate";
 import type {
   AdaptiveMission,
   EnergyLevel,
@@ -2254,40 +2255,29 @@ export default function App() {
       sessionCrisisBlocked
     );
     const trimmedFocus = focusNote?.trim();
-    const safetyOnlyFocus =
-      trimmedFocus && isCrisisOrClinicalContent(trimmedFocus)
-        ? trimmedFocus
-        : undefined;
 
     try {
-      // Il controllo remoto riceve esclusivamente il testo già classificato come safety-only.
-      // Le missioni personalizzate vengono invece generate localmente: nessun dato personale
-      // viene inviato a Gemini o al backend per costruire le proposte.
-      if (safetyOnlyFocus) {
-        let safetyResult;
-        try {
-          safetyResult = await requestAdaptiveMissions({
-            availableMinutes,
-            energyLevel,
-            goals: [],
-            preferences: [],
-            consentEnabled: false,
-            existingMissions: [],
-            focusNote: safetyOnlyFocus,
-            useGemini: false,
-          });
-        } catch {
-          setMissionNotice(
-            "Non riesco a verificare in sicurezza questa richiesta in questo momento. Le missioni sono state sospese; puoi riprovare o parlarne con una persona fidata."
-          );
-          return;
-        }
+      // Il gate costruisce un payload safety-only: nessun obiettivo, preferenza o storico.
+      // Le proposte vere e proprie vengono sempre generate dal motore locale.
+      const safetyGate = await runMissionSafetyGate({
+        focusNote: trimmedFocus,
+        availableMinutes,
+        energyLevel,
+        isSafetyRelevant: isCrisisOrClinicalContent,
+        requestSafetyCheck: requestAdaptiveMissions,
+      });
 
-        if (safetyResult.blockedBySafety) {
-          setSessionCrisisBlocked(true);
-          setMissionPreferencePrompt(null);
-          return;
-        }
+      if (safetyGate.status === "unavailable") {
+        setMissionNotice(
+          "Non riesco a verificare in sicurezza questa richiesta in questo momento. Le missioni sono state sospese; puoi riprovare o parlarne con una persona fidata."
+        );
+        return;
+      }
+
+      if (safetyGate.status === "blocked") {
+        setSessionCrisisBlocked(true);
+        setMissionPreferencePrompt(null);
+        return;
       }
 
       const postCheck = revalidateConsentAfterAwait(
@@ -2330,7 +2320,7 @@ export default function App() {
         preCheck.snapshot?.consentEpoch
       );
       setMissionNotice(
-        "Missioni personalizzate localmente in base al tempo, alle energie e al contesto disponibile. I dati personali restano sul dispositivo."
+        "Le proposte sono generate sul dispositivo. Solo se la nota richiede un controllo di sicurezza, inviamo al server quella nota, senza obiettivi, preferenze o storico."
       );
     } catch {
       setMissionNotice(
