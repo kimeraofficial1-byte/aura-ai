@@ -223,6 +223,22 @@ test("F4.11 & F4.12. Richiesta ambigua chiede chiarimento; errori e timeout gest
   assert.ok(timedOut.reply?.includes("troppo tempo"));
 });
 
+test("F4.14. Una richiesta di chiarimenti prima della pianificazione non crea subito un piano", async () => {
+  const storage = new MemoryStorageAdapter();
+  const coordinator = new CognitiveCoordinator(undefined, storage);
+  const outcome = await routeChatMessageWithCoordinator(coordinator, {
+    input:
+      "Prima di creare un piano, fammi le domande necessarie per capire il mio obiettivo, il tempo disponibile e i risultati che voglio raggiungere.",
+    consentEnabled: false,
+    storage,
+  });
+
+  assert.equal(outcome.mode, "direct");
+  assert.equal(outcome.result.status, "needs_clarification");
+  assert.ok(outcome.reply?.includes("risultato concreto"));
+  assert.equal(new DataRepository(storage).getPlans().length, 0);
+});
+
 test("F4.13. Regressione routing CHAT vs READ: domande di benessere vanno a stream_gemini senza output diagnostico", async () => {
   const storage = new MemoryStorageAdapter();
   const repo = new DataRepository(storage);
