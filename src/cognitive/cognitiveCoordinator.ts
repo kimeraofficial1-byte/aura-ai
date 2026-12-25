@@ -33,8 +33,10 @@ const CRISIS_PATTERNS: readonly RegExp[] = [
 
 const DELETE_REGEX = /\b(elimina|cancella|rimuovi|svuota|distruggi)\b/i;
 const UPDATE_REGEX = /\b(modifica|aggiorna|cambia|rinomina|sposta|correggi)\b/i;
-const PLAN_REGEX = /\b(pianifica|crea un piano|nuovo piano|organizza un piano|programma settimanale)\b/i;
-const CREATE_REGEX = /\b(crea|genera|aggiungi|nuova missione|nuovo obiettivo|nuovo piano)\b/i;
+const PLAN_REGEX = /\b(pianifica(?:re)?|crea(?:re)?\s+(?:un\s+)?piano|nuovo\s+piano|organizza(?:re)?\s+un\s+piano|programma(?:re)?\s+settimanale)\b/i;
+const CREATE_REGEX = /\b(crea(?:re)?|genera(?:re)?|aggiungi(?:re)?|salva(?:re)?|registra(?:re)?|nuova\s+missione|nuovo\s+obiettivo|nuovo\s+piano)\b/i;
+const PLANNING_DISCOVERY_REGEX =
+  /(?:\bprima\s+di\b.{0,100}\b(?:creare|pianificare|organizzare)\b|\b(?:fammi|ponimi)\s+(?:le\s+)?domande\b|\bchiedimi\s+(?:le\s+)?informazioni\b)/i;
 const READ_ACTION_REGEX =
   /\b(mostra|mostrami|apri|consulta|elenca|lista|visualizza|recupera|vedi|vedere|leggi|controlla|verifica|fammi vedere|dammi|dimmi)\b/i;
 const READ_INTERROGATIVE_REGEX = /\b(quali sono|quali|che)\b/i;
@@ -105,6 +107,20 @@ export function classifyCognitiveIntent(input: string): CognitiveIntentClassific
   }
 
   const hasTarget = TARGET_DOMAIN_REGEX.test(clean);
+
+  // Una richiesta esplicita di raccolta requisiti non deve creare subito un piano.
+  if (
+    PLANNING_DISCOVERY_REGEX.test(clean) &&
+    /\b(pian[oi]|organizzazion[ei]|settiman[ae]|programm[ae])\b/i.test(clean)
+  ) {
+    return {
+      intent: "CHAT",
+      ambiguous: true,
+      clarificationQuestion:
+        "Prima di preparare il piano, qual è il risultato concreto che vuoi ottenere? Poi raccoglierò il tempo disponibile e le tue priorità.",
+      reason: "L'utente chiede esplicitamente una fase di chiarimento prima della pianificazione.",
+    };
+  }
 
   // Richieste potenzialmente distruttive senza target chiaro -> richiesta di chiarimento (mai DELETE automatico)
   if (DELETE_REGEX.test(clean)) {
