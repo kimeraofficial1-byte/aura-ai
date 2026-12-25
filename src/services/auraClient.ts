@@ -194,6 +194,8 @@ export interface SendAuraChatOptions {
   onChunk?: (accumulatedText: string) => void;
   onAnalysis?: (analysis: EmotionalAnalysis) => void;
   runtime?: AuraRuntimeProbe;
+  /** Injectable token provider for deterministic tests; production uses Firebase by default. */
+  getToken?: () => Promise<string | null>;
 }
 
 export function resolveAuraErrorStatus(
@@ -303,7 +305,7 @@ export async function sendAuraChatMessage(
   const timeoutId = setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
 
   try {
-    const authorizationHeader = await buildOptionalAuthorizationHeader();
+    const authorizationHeader = await buildOptionalAuthorizationHeader(options?.getToken);
     const response = await fetch(chatUrl, {
       method: "POST",
       headers: {
