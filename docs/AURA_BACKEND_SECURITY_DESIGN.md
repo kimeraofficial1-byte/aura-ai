@@ -6,7 +6,7 @@
 
 ## 1. Decision summary
 
-AURA's current Express backend must be treated as an unauthenticated API. The application currently has no declared Firebase client SDK, Firebase Admin SDK, OIDC/JWT verification library, or other identity provider dependency in `package.json`. No Firebase project configuration or Firestore rules file was found at the inspected repository paths. The actual hosting gateway and any external access controls have not been verified.
+AURA's current Express backend must be treated as an unauthenticated API. The application currently has no declared Firebase client SDK, Firebase Admin SDK, OIDC/JWT verification library, or other identity provider dependency in the reviewed branch's `package.json`; code search and the recursive repository tree also did not find Firebase Auth initialization, `getIdToken`, `onAuthStateChanged`, Firebase project configuration or Firestore rules. Separately, prior project setup information identifies Firebase project `pro-essence-slxdt` (created from Google AI Studio) and Google Authentication enabled in the AI Studio preview. That setup is not currently traceable to this GitHub source tree, so it must not be assumed to protect this Express API. The actual hosting gateway and any external access controls have not been verified.
 
 **Do not implement token verification against an assumed Firebase project.** Before selecting the verifier, confirm the intended identity provider, project/tenant identifier, hosting environment, and whether the Android/web client is already registered. A client-supplied user ID, email, origin, or consent boolean must never establish identity or authorization.
 
@@ -77,7 +77,7 @@ The server listens on `0.0.0.0`. That makes the process reachable on its network
 
 ## 5. Implementation sequence
 
-1. **Environment decision (blocking):** confirm identity provider, project/tenant ID, web/Android app registration, hosting platform and trusted proxy topology.
+1. **Environment decision (blocking):** reconcile the existing AI Studio/Firebase setup (`pro-essence-slxdt`, Google Authentication reported enabled in the preview) with the GitHub repository. Confirm whether the preview's auth code/config must be brought into this repo, the Android app registration, hosting platform and trusted proxy topology. Do not silently substitute a different project.
 2. Add a provider-specific server token verifier behind an injectable interface; unit-test valid and invalid claims.
 3. Add authentication middleware to protected routes and a verified-principal type that cannot be constructed from request JSON.
 4. Add per-subject authorization boundaries and negative cross-user tests.
