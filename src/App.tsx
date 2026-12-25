@@ -94,6 +94,7 @@ import {
   transitionMissionStatus,
   updateMissionDetails,
 } from "./missions/engine";
+import { refreshSessionMissions } from "./missions/sessionGeneration";
 import type {
   AdaptiveMission,
   EnergyLevel,
@@ -2197,6 +2198,7 @@ export default function App() {
     if (generatingMissions || sessionCrisisBlocked) return;
     setGeneratingMissions(true);
     setMissionNotice(null);
+
     const preCheck = verifyConsentSnapshotForPersonalOp(
       consentService,
       sessionCrisisBlocked
@@ -2208,50 +2210,36 @@ export default function App() {
         : undefined;
 
     try {
-      // Opzione B (C1): esclude dati personali dalle chiamate verso il server/Gemini
-      const result = await requestAdaptiveMissions({
-        availableMinutes,
-        energyLevel,
-        goals: [],
-        preferences: [],
-        consentEnabled: false,
-        existingMissions: [],
-        focusNote: safetyOnlyFocus,
-      });
+      // Il controllo remoto riceve esclusivamente il testo già classificato come safety-only.
+      // Le missioni personalizzate vengono invece generate localmente: nessun dato personale
+      // viene inviato a Gemini o al backend per costruire le proposte.
+      if (safetyOnlyFocus) {
+        let safetyResult;
+        try {
+          safetyResult = await requestAdaptiveMissions({
+            availableMinutes,
+            energyLevel,
+            goals: [],
+            preferences: [],
+            consentEnabled: false,
+            existingMissions: [],
+            focusNote: safetyOnlyFocus,
+            useGemini: false,
+          });
+        } catch {
+          setMissionNotice(
+            "Non riesco a verificare in sicurezza questa richiesta in questo momento. Le missioni sono state sospese; puoi riprovare o parlarne con una persona fidata."
+          );
+          return;
+        }
 
-      const postCheck = revalidateConsentAfterAwait(
-        consentService,
-        preCheck.snapshot,
-        sessionCrisisBlocked || Boolean(result.blockedBySafety)
-      );
-
-      if (result.blockedBySafety) {
-        setSessionCrisisBlocked(true);
-        setMissionPreferencePrompt(null);
-        return;
+        if (safetyResult.blockedBySafety) {
+          setSessionCrisisBlocked(true);
+          setMissionPreferencePrompt(null);
+          return;
+        }
       }
 
-      setMissionPreferencePrompt(
-        result.askUserPreference ? result.preferencePrompt ?? null : null
-      );
-
-      const expectedEpoch = preCheck.snapshot?.consentEpoch;
-      if (!postCheck.verifiable || !postCheck.canPersistPersonal) {
-        setConsent(false);
-      }
-
-      const kept = missionsRef.current.filter((m) => m.status !== "proposta");
-      const next = [...kept, ...result.missions];
-      missionsRef.current = next;
-      setMissions(next);
-      persistMissionsAndSync(next, expectedEpoch);
-
-      setMissionNotice(
-        result.fallbackUsed
-          ? "Missioni calibrate localmente in base al tuo contesto attuale."
-          : "Nuove missioni del giorno calibrate sul tuo contesto."
-      );
-    } catch {
       const postCheck = revalidateConsentAfterAwait(
         consentService,
         preCheck.snapshot,
@@ -2259,28 +2247,45 @@ export default function App() {
       );
       const canUseConsentedPrefs =
         postCheck.fresh && postCheck.verifiable && postCheck.canPersistPersonal;
+
+      if (!postCheck.verifiable || !postCheck.canPersistPersonal) {
+        setConsent(false);
+      }
+
       const currentMissions = missionsRef.current;
-      const local = generateAdaptiveMissionsLocal({
-        availableMinutes,
-        energyLevel,
-        goals: activeGoals,
-        preferences: canUseConsentedPrefs ? longTermMemory.preferences : [],
-        recentMood: mood,
-        recentStress: stress,
-        emotionalAnalysis: latestAnalysis,
-        consentEnabled: canUseConsentedPrefs,
-        existingMissions: currentMissions,
-        focusNote: trimmedFocus || undefined,
-      });
-      setMissionPreferencePrompt(
-        local.askUserPreference ? local.preferencePrompt ?? null : null
+      const refreshed = refreshSessionMissions(
+        {
+          availableMinutes,
+          energyLevel,
+          goals: activeGoals,
+          preferences: canUseConsentedPrefs ? longTermMemory.preferences : [],
+          recentMood: mood,
+          recentStress: stress,
+          emotionalAnalysis: latestAnalysis,
+          consentEnabled: canUseConsentedPrefs,
+          existingMissions: currentMissions,
+          focusNote: trimmedFocus || undefined,
+        },
+        3
       );
-      const kept = currentMissions.filter((m) => m.status !== "proposta");
-      const next = [...kept, ...local.missions];
-      missionsRef.current = next;
-      setMissions(next);
-      persistMissionsAndSync(next, preCheck.snapshot?.consentEpoch);
-      setMissionNotice("Missioni calibrate localmente in base al tuo contesto.");
+
+      setMissionPreferencePrompt(
+        refreshed.askUserPreference ? refreshed.preferencePrompt ?? null : null
+      );
+
+      missionsRef.current = refreshed.allMissions;
+      setMissions(refreshed.allMissions);
+      persistMissionsAndSync(
+        refreshed.allMissions,
+        preCheck.snapshot?.consentEpoch
+      );
+      setMissionNotice(
+        "Missioni personalizzate localmente in base al tempo, alle energie e al contesto disponibile. I dati personali restano sul dispositivo."
+      );
+    } catch {
+      setMissionNotice(
+        "Non è stato possibile aggiornare le missioni. I tuoi dati sono rimasti invariati."
+      );
     } finally {
       setGeneratingMissions(false);
     }
