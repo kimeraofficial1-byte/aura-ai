@@ -1320,7 +1320,7 @@ export default function App() {
         if (!cancelled) setAuthUser(user);
       })
       .catch(() => {
-        if (!cancelled) setAuthError("Non è stato possibile verificare la sessione Google su questo dispositivo.");
+        if (!cancelled) setAuthError("Non è stato possibile verificare la sessione Google.");
       });
     return () => {
       cancelled = true;
@@ -1342,7 +1342,7 @@ export default function App() {
   };
 
   const handleAuraSignOut = async () => {
-    if (!Capacitor.isNativePlatform() || authBusy) return;
+    if (authBusy) return;
     setAuthBusy(true);
     setAuthError(null);
     try {
@@ -3069,13 +3069,14 @@ export default function App() {
             <p><strong>{authUser.displayName || "Account Google"}</strong></p>
             <p className="chart-note">{authUser.email || "Email non disponibile"}</p>
             <p className="chart-note">Account Google collegato a questa sessione AURA.</p>
+            <p className="chart-note">L'accesso identifica il tuo account: conversazioni e memoria restano locali e non vengono sincronizzate tra dispositivi.</p>
             <button type="button" className="primary-btn" onClick={() => void handleAuraSignOut()} disabled={authBusy}>
               {authBusy ? "Attendi..." : "Esci dall'account"}
             </button>
           </div>
         ) : (
           <div>
-            <p className="chart-note">Accedi con Google per verificare la tua identità. Il login non attiva la memoria emotiva e non modifica il consenso alla memoria locale.</p>
+            <p className="chart-note">Accedi con Google per verificare la tua identità. Il login non attiva la memoria emotiva e non modifica il consenso alla memoria locale. Conversazioni e memoria restano locali.</p>
             <button type="button" className="primary-btn full" onClick={() => void handleGoogleSignIn()} disabled={authBusy}>
               {authBusy ? "Connessione..." : "Continua con Google"}
             </button>
