@@ -100,6 +100,12 @@ import type {
   MissionStatus,
 } from "./missions/types";
 import {
+  getAuthenticatedUser,
+  signInWithGoogle,
+  signOutFromAura,
+  type AuraAuthUser,
+} from "./services/authService";
+import {
   AuraClientError,
   checkAuraBackendHealth,
   requestAdaptiveMissions,
@@ -1256,6 +1262,9 @@ export default function App() {
   const [missionNotice, setMissionNotice] = useState<string | null>(null);
   const [sessionCrisisBlocked, setSessionCrisisBlocked] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [authUser, setAuthUser] = useState<AuraAuthUser | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const voiceEngine = useMemo(() => new AuraVoiceEngine(), []);
   const voiceCapabilities = useMemo(() => voiceEngine.getCapabilities(), [voiceEngine]);
   const [voiceModeEnabled, setVoiceModeEnabled] = useState(false);
@@ -1303,6 +1312,49 @@ export default function App() {
   const backendUnconfiguredOnDevice =
     backendResolution.status === "missing_backend_url" ||
     backendResolution.status === "invalid_backend_url";
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let cancelled = false;
+    void getAuthenticatedUser()
+      .then((user) => {
+        if (!cancelled) setAuthUser(user);
+      })
+      .catch(() => {
+        if (!cancelled) setAuthError("Non è stato possibile verificare la sessione Google su questo dispositivo.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    if (!Capacitor.isNativePlatform() || authBusy) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const user = await signInWithGoogle();
+      setAuthUser(user);
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Accesso Google non riuscito. Riprova.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAuraSignOut = async () => {
+    if (!Capacitor.isNativePlatform() || authBusy) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signOutFromAura();
+      setAuthUser(null);
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Non è stato possibile uscire dall'account.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -3007,6 +3059,34 @@ export default function App() {
       <button type="button" className={tab === "progress" ? "active" : ""} onClick={() => setTab("progress")}><History size={17}/><span>Progressi</span></button>
     </nav>
 
-    {showSettings && <div className="modal-backdrop" onClick={()=>setShowSettings(false)}><div className="settings-modal settings-modal-wide" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">CONFIGURAZIONE</span><h2>Impostazioni AURA</h2></div><button className="icon-btn" onClick={()=>setShowSettings(false)} aria-label="Chiudi impostazioni"><X size={19}/></button></div><label className="setting-row"><div><b>Modalità vocale</b><small>Abilita i controlli vocali e la lettura naturale delle risposte in italiano.</small></div><input type="checkbox" checked={voiceModeEnabled} onChange={e=>handleToggleVoiceMode(e.target.checked)} aria-label="Modalità vocale"/></label><label className="setting-row"><div><b>Lettura automatica risposte</b><small>Legge automaticamente le risposte di AURA quando la modalità vocale è attiva.</small></div><input type="checkbox" checked={autoSpeakResponses} onChange={e=>handleToggleAutoSpeak(e.target.checked)} aria-label="Lettura automatica risposte"/></label><label className="setting-row"><div><b>Consenso alla memoria locale</b><small>Salva su questo browser la cronologia recente, preferenze, obiettivi e check-in. Disattivandola, ogni dato salvato viene rimosso.</small></div><input type="checkbox" checked={consent} onChange={e=>handleToggleConsent(e.target.checked)} aria-label="Consenso alla memoria locale"/></label><AppErrorBoundary scope="section" sectionTitle="Gestione memoria" resetKeys={[showSettings]}><MemoryModalSection consent={consent} memory={longTermMemory} onUpdateMemory={handleUpdateLongTermMemory} onExportData={handleExportData} onDeleteMemory={handleDeleteMemory} /></AppErrorBoundary><div className="safety-box"><ShieldCheck size={18}/><span>Contenuti di crisi o informazioni cliniche/sanitarie non vengono mai memorizzati automaticamente. AURA non formula diagnosi mediche né sostituisce un professionista sanitario.</span></div><button className="primary-btn full" onClick={()=>setShowSettings(false)}>Salva e chiudi</button></div></div>}
+    {showSettings && <div className="modal-backdrop" onClick={()=>setShowSettings(false)}><div className="settings-modal settings-modal-wide" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">CONFIGURAZIONE</span><h2>Impostazioni AURA</h2></div><button className="icon-btn" onClick={()=>setShowSettings(false)} aria-label="Chiudi impostazioni"><X size={19}/></button></div>
+      <section className="panel" aria-labelledby="aura-account-title" style={{ marginBottom: 16 }}>
+        <div className="panel-head">
+          <div><span className="eyebrow">ACCOUNT AURA</span><h2 id="aura-account-title">Il tuo account</h2></div>
+          <span className="panel-icon"><ShieldCheck size={19}/></span>
+        </div>
+        {Capacitor.isNativePlatform() ? (
+          authUser ? (
+            <div>
+              <p><strong>{authUser.displayName || "Account Google"}</strong></p>
+              <p className="chart-note">{authUser.email || "Email non disponibile"}</p>
+              <p className="chart-note">Accesso Google attivo su questo dispositivo.</p>
+              <button type="button" className="secondary-btn" onClick={() => void handleAuraSignOut()} disabled={authBusy}>
+                {authBusy ? "Attendi..." : "Esci dall'account"}
+              </button>
+            </div>
+          ) : (
+            <div>
+              <p className="chart-note">Accedi con Google per verificare la tua identità. Il login non attiva la memoria emotiva e non modifica il consenso ai dati locali.</p>
+              <button type="button" className="primary-btn full" onClick={() => void handleGoogleSignIn()} disabled={authBusy}>
+                {authBusy ? "Connessione..." : "Continua con Google"}
+              </button>
+            </div>
+          )
+        ) : (
+          <p className="chart-note">L'accesso Google è disponibile nella versione Android installata. La modalità web resta utilizzabile senza account.</p>
+        )}
+        {authError && <p className="chat-error" role="alert">{authError}</p>}
+      </section><label className="setting-row"><div><b>Modalità vocale</b><small>Abilita i controlli vocali e la lettura naturale delle risposte in italiano.</small></div><input type="checkbox" checked={voiceModeEnabled} onChange={e=>handleToggleVoiceMode(e.target.checked)} aria-label="Modalità vocale"/></label><label className="setting-row"><div><b>Lettura automatica risposte</b><small>Legge automaticamente le risposte di AURA quando la modalità vocale è attiva.</small></div><input type="checkbox" checked={autoSpeakResponses} onChange={e=>handleToggleAutoSpeak(e.target.checked)} aria-label="Lettura automatica risposte"/></label><label className="setting-row"><div><b>Consenso alla memoria locale</b><small>Salva su questo browser la cronologia recente, preferenze, obiettivi e check-in. Disattivandola, ogni dato salvato viene rimosso.</small></div><input type="checkbox" checked={consent} onChange={e=>handleToggleConsent(e.target.checked)} aria-label="Consenso alla memoria locale"/></label><AppErrorBoundary scope="section" sectionTitle="Gestione memoria" resetKeys={[showSettings]}><MemoryModalSection consent={consent} memory={longTermMemory} onUpdateMemory={handleUpdateLongTermMemory} onExportData={handleExportData} onDeleteMemory={handleDeleteMemory} /></AppErrorBoundary><div className="safety-box"><ShieldCheck size={18}/><span>Contenuti di crisi o informazioni cliniche/sanitarie non vengono mai memorizzati automaticamente. AURA non formula diagnosi mediche né sostituisce un professionista sanitario.</span></div><button className="primary-btn full" onClick={()=>setShowSettings(false)}>Salva e chiudi</button></div></div>}
   </div>;
 }
