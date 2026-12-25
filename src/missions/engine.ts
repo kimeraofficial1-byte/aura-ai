@@ -442,6 +442,8 @@ export function generateAdaptiveMissionsLocal(
       }
     }
 
+    const combinedText = normalizeText(`${tpl.title} ${tpl.description} ${tpl.category}`);
+
     for (const pref of safePrefs) {
       const tokens = normalizeText(pref)
         .split(/\s+/)
