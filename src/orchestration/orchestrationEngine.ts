@@ -54,7 +54,7 @@ export function classifyOrchestrationIntent(request: string): OrchestrationInten
   }
 
   if (
-    /\b(crea|genera|aggiungi|nuovo|nuova|nuove|nuovi|organizza|prepara|pianifica|imposta|inizia|proponi)\b/.test(
+    /\b(crea(?:re)?|genera(?:re)?|aggiungi(?:re)?|salva(?:re)?|registra(?:re)?|nuovo|nuova|nuove|nuovi|organizza(?:re)?|prepara(?:re)?|pianifica(?:re)?|imposta(?:re)?|inizia(?:re)?|proponi|proporre)\b/.test(
       lower
     )
   ) {
