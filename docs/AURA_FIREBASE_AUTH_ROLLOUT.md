@@ -6,7 +6,7 @@ Questa implementazione è sul ramo `aura/evolution/phase-0-audit` e non è ancor
 
 - Android: Google Sign-In nativo tramite Capacitor Firebase Authentication.
 - Web: Google Sign-In tramite Firebase Web SDK, con popup e fallback redirect quando il browser blocca i popup.
-- Client: l'ID token Firebase viene aggiunto alle richieste API native solo quando esiste una sessione autenticata.
+- Client: l'ID token Firebase viene aggiunto alle richieste API Web e Android quando esiste una sessione autenticata; le richieste anonime restano possibili finché l'obbligo non viene attivato.
 - Server: verifica firma RS256 e claim Firebase usando i certificati pubblici HTTPS di Google, con cache secondo `Cache-Control`.
 - CORS: autorizza l'header `Authorization`.
 - `/api/health`: resta pubblico.
@@ -32,9 +32,10 @@ Non aggiungere chiavi private Firebase, file service-account o token client a Gi
 ## Fasi di attivazione
 
 1. Distribuire il backend con `FIREBASE_PROJECT_ID` configurato e `AURA_REQUIRE_AUTH=false`.
-2. Verificare su Android il login Google, il recupero del token e la risposta del backend.
-3. Completare l'accesso web prima di rendere obbligatoria l'autenticazione per tutte le piattaforme.
-4. Attivare `AURA_REQUIRE_AUTH=true` solo dopo aver verificato i flussi web e Android e aver previsto una gestione chiara degli utenti non autenticati.
+2. Verificare su Android e Web il login Google, il recupero dell'ID token e la risposta del backend.
+3. Verificare che richieste anonime restino disponibili durante il rollout e che token non validi vengano rifiutati.
+4. Completare l'accesso web prima di rendere obbligatoria l'autenticazione per tutte le piattaforme.
+5. Attivare `AURA_REQUIRE_AUTH=true` solo dopo aver verificato i flussi web e Android e aver previsto una gestione chiara degli utenti non autenticati.
 
 ## Limiti noti da chiudere prima del rollout obbligatorio
 
