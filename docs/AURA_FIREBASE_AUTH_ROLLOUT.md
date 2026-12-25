@@ -5,11 +5,18 @@
 Questa implementazione è sul ramo `aura/evolution/phase-0-audit` e non è ancora distribuita su Render. Il servizio Render continua a seguire `main`.
 
 - Android: Google Sign-In nativo tramite Capacitor Firebase Authentication.
+- Web: Google Sign-In tramite Firebase Web SDK, con popup e fallback redirect quando il browser blocca i popup.
 - Client: l'ID token Firebase viene aggiunto alle richieste API native solo quando esiste una sessione autenticata.
 - Server: verifica firma RS256 e claim Firebase usando i certificati pubblici HTTPS di Google, con cache secondo `Cache-Control`.
 - CORS: autorizza l'header `Authorization`.
 - `/api/health`: resta pubblico.
 - Le altre API supportano autenticazione opzionale e possono essere rese obbligatorie con `AURA_REQUIRE_AUTH=true`.
+
+## Configurazione Firebase Web
+
+Prima di testare il login web, in Firebase Console aprire Authentication → Settings → Authorized domains e verificare che sia presente il dominio dell'app web, senza schema o percorso (ad esempio `aura-ai-hp4i.onrender.com`). Aggiungere anche eventuali domini personalizzati effettivamente utilizzati.
+
+La configurazione web Firebase nel client è una configurazione pubblica dell'app, non una credenziale server. Non inserirvi chiavi private o service-account.
 
 ## Configurazione Render prevista
 
