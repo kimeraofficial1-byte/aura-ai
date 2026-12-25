@@ -90,7 +90,6 @@ import {
 import { AuraMemoryStore } from "./memory/storage";
 import type { CheckInRecord, LongTermMemory } from "./memory/types";
 import {
-  generateAdaptiveMissionsLocal,
   transitionMissionStatus,
   updateMissionDetails,
 } from "./missions/engine";
