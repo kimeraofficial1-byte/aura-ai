@@ -325,18 +325,28 @@ function buildAdaptationNote(params: {
   return joined.charAt(0).toUpperCase() + joined.slice(1) + ".";
 }
 
-function findMatchingGoal(template: MissionTemplate, safeGoals: string[]): string | undefined {
-  if (safeGoals.length === 0) return undefined;
+const GENERIC_GOAL_TOKENS = new Set([
+  "alla", "alle", "allo", "agli", "dalla", "dalle", "dallo", "dagli",
+  "della", "delle", "dello", "degli", "nella", "nelle", "nello", "negli",
+  "dell", "come", "dove", "quando", "senza", "durante", "prima", "dopo",
+  "perche", "perché", "sono", "essere", "avere", "fare", "voglio", "vorrei",
+  "posso", "puoi", "oggi", "adesso", "giorno", "giornata", "momento",
+  "tempo", "minuti", "minuto", "sentirmi", "prendermi",
+]);
+
+function getMeaningfulGoalTokens(goal: string): string[] {
+  return normalizeText(goal)
+    .split(/\s+/)
+    .filter((token) => token.length >= 4 && !GENERIC_GOAL_TOKENS.has(token));
+}
+
+function hasMeaningfulGoalOverlap(template: MissionTemplate, goal: string): boolean {
   const templateWords = normalizeText(`${template.title} ${template.description} ${template.category}`);
-  for (const goal of safeGoals) {
-    const tokens = normalizeText(goal)
-      .split(/\s+/)
-      .filter((t) => t.length >= 4);
-    if (tokens.some((tok) => templateWords.includes(tok))) {
-      return goal;
-    }
-  }
-  return safeGoals[0];
+  return getMeaningfulGoalTokens(goal).some((token) => templateWords.includes(token));
+}
+
+function findMatchingGoal(template: MissionTemplate, safeGoals: string[]): string | undefined {
+  return safeGoals.find((goal) => hasMeaningfulGoalOverlap(template, goal));
 }
 
 export function createAdaptiveMissionId(prefix = "mis"): string {
@@ -426,12 +436,8 @@ export function generateAdaptiveMissionsLocal(
       score += 3 - catIdx * 0.5;
     }
 
-    const combinedText = normalizeText(`${tpl.title} ${tpl.description} ${tpl.category}`);
     for (const goal of safeGoals) {
-      const tokens = normalizeText(goal)
-        .split(/\s+/)
-        .filter((w) => w.length >= 4);
-      if (tokens.some((tok) => combinedText.includes(tok))) {
+      if (hasMeaningfulGoalOverlap(tpl, goal)) {
         score += 3.5;
       }
     }
