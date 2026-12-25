@@ -114,3 +114,31 @@ The server listens on `0.0.0.0`. That makes the process reachable on its network
 ## 8. Separate signing-workflow concern
 
 The public workflow contains a fixed SHA-256 fingerprint of the Android keystore password. No plaintext password or private keystore was observed in the inspected workflow, but the fingerprint enables offline guessing attempts if the underlying password is weak or reused. This should be reviewed separately. Do not rotate the keystore or change signing identity casually; preserving update compatibility is essential.
+
+## 9. Repository integration reconnaissance (2026-12-25)
+
+The latest recursive tree and source inspection on this branch confirm:
+
+- `package.json` declares React/Capacitor/Express/Gemini but no `firebase`, `firebase-admin`, `jose`, `jsonwebtoken` or equivalent identity/verifier package.
+- `src/main.tsx` mounts the React app directly; no auth provider is mounted there.
+- `src/services/auraClient.ts` currently sends chat, mission and insight requests without an Authorization header. The health request is also anonymous.
+- `server.ts` registers CORS and JSON parsing, then mounts cognitive routes and exposes chat, mission and growth endpoints. CORS is not an authentication boundary.
+- The API surface in section 2 was confirmed from `server.ts` and `server/cognitiveRoutes.ts`.
+- The Android client uses a configured HTTPS API base URL at build time. The workflow expects GitHub Actions variable `VITE_AURA_API_BASE_URL`; the actual hosting provider and trusted proxy topology are not declared in the repository tree.
+- The recursive repository tree contains no `firebase.json`, `.firebaserc`, Firestore rules or Firebase Auth initialization module.
+
+### Implementation gate
+
+The project ID `pro-essence-slxdt` is known, but a Firebase project ID alone is insufficient to initialize a Firebase Web SDK client. Before wiring a real sign-in flow, retrieve the existing Firebase Web App configuration (apiKey, authDomain, appId and messagingSenderId where applicable) from the existing project and verify which web app is registered for AURA. These are client configuration values, not Admin private credentials; never put service-account private keys in the app bundle.
+
+Also identify the actual backend host. The server-side verifier can validate Firebase ID tokens using the Firebase Secure Token issuer/audience and Google's public signing keys without embedding a service-account key, but deployment-specific revocation checks, trusted proxy configuration, and environment variable provisioning depend on the host.
+
+### Safe implementation order
+1. Add the Firebase Web SDK using the existing project's verified Web App config; implement Google sign-in and explicit sign-out/session restoration.
+2. Add a single token-provider abstraction to the client and attach `Authorization: Bearer <Firebase ID token>` to protected API calls; refresh on demand after 401.
+3. Add a server verifier configured only by `FIREBASE_PROJECT_ID=pro-essence-slxdt`; verify signature, issuer, audience, expiry and subject, with strict tests for invalid tokens.
+4. Keep health endpoint minimal and public; protect chat/cognitive/mission/growth routes pending explicit product decisions.
+5. Add route-level quotas and consent enforcement before enabling any personal-context processing.
+6. Confirm hosting, proxy and environment configuration before enabling production enforcement, so legitimate Android users are not locked out by a mismatched deployment.
+
+**No auth runtime code was changed in this reconnaissance step.** This is intentional: fabricating the Firebase Web App config or assuming a hosting trust boundary would risk shipping a login that appears to work but leaves the API unprotected.
