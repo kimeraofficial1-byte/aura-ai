@@ -20,10 +20,11 @@ import type {
 const CLIENT_TIMEOUT_MS = 150_000;
 const HEALTH_TIMEOUT_MS = 8_000;
 
-async function getOptionalAuthorizationHeader(): Promise<Record<string, string>> {
-  if (!Capacitor.isNativePlatform()) return {};
+export async function buildOptionalAuthorizationHeader(
+  getToken: () => Promise<string | null> = getFirebaseIdToken
+): Promise<Record<string, string>> {
   try {
-    const token = await getFirebaseIdToken();
+    const token = await getToken();
     return token ? { Authorization: `Bearer ${token}` } : {};
   } catch {
     throw new AuraClientError(
@@ -302,7 +303,7 @@ export async function sendAuraChatMessage(
   const timeoutId = setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
 
   try {
-    const authorizationHeader = await getOptionalAuthorizationHeader();
+    const authorizationHeader = await buildOptionalAuthorizationHeader();
     const response = await fetch(chatUrl, {
       method: "POST",
       headers: {
@@ -483,7 +484,7 @@ export async function requestAdaptiveMissions(
   const timeoutId = setTimeout(() => controller.abort(), 30_000);
 
   try {
-    const authorizationHeader = await getOptionalAuthorizationHeader();
+    const authorizationHeader = await buildOptionalAuthorizationHeader();
     const response = await fetch(endpointUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authorizationHeader },
@@ -521,7 +522,7 @@ export async function requestPersonalInsights(
   const timeoutId = setTimeout(() => controller.abort(), 30_000);
 
   try {
-    const authorizationHeader = await getOptionalAuthorizationHeader();
+    const authorizationHeader = await buildOptionalAuthorizationHeader();
     const response = await fetch(endpointUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authorizationHeader },
