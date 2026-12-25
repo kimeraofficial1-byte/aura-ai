@@ -497,6 +497,7 @@ export function createDefaultAuraToolRegistry(
         energyRaw === "bassa" || energyRaw === "media" || energyRaw === "buona"
           ? energyRaw
           : "media";
+      const existingMissions = repo.getMissions();
       const result = generateAdaptiveMissionsLocal(
         {
           availableMinutes,
@@ -504,14 +505,30 @@ export function createDefaultAuraToolRegistry(
           goals: [],
           preferences: [],
           consentEnabled: ctx.consentEnabled,
-          existingMissions: [],
+          existingMissions,
         },
         2
       );
+
+      // La generazione non è sufficiente: le missioni devono essere salvate e rilette.
+      const generatedIds = new Set(result.missions.map((mission) => mission.id));
+      const mergedById = new Map(
+        [...existingMissions, ...result.missions].map((mission) => [mission.id, mission])
+      );
+      const nextMissions = Array.from(mergedById.values());
+      repo.saveMissions(nextMissions);
+      const persistedIds = new Set(repo.getMissions().map((mission) => mission.id));
+      const persisted = result.missions.every((mission) => persistedIds.has(mission.id));
+
       return {
-        verified: Array.isArray(result.missions) && result.missions.length > 0,
-        data: result,
-        summary: `Generate ${result.missions.length} micro-missioni adattive.`,
+        verified:
+          result.missions.length > 0 &&
+          persisted &&
+          Array.from(generatedIds).every((id) => persistedIds.has(id)),
+        data: { ...result, persistedMissions: result.missions },
+        summary: persisted
+          ? `Generate e salvate ${result.missions.length} micro-missioni adattive nell'archivio operativo.`
+          : "Le micro-missioni sono state generate, ma il salvataggio non è stato verificato.",
       };
     },
   });
