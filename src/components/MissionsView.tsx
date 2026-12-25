@@ -95,10 +95,6 @@ export function MissionsView({
     .slice()
     .reverse();
 
-  const totalTodayScope = activeMissions.length + completedMissions.length;
-  const progressPct =
-    totalTodayScope > 0 ? Math.round((completedMissions.length / totalTodayScope) * 100) : 0;
-
   function startEdit(m: AdaptiveMission) {
     setEditingId(m.id);
     setEditTitle(m.title);
@@ -145,16 +141,13 @@ export function MissionsView({
         </p>
       </div>
 
-      {/* Indicatore dei progressi non punitivo */}
-      <div className="mission-progress" data-testid="mission-progress-bar">
+      {/* Conteggio assoluto: rifiuti e interruzioni non modificano il numero */}
+      <div className="mission-progress" data-testid="mission-progress-summary">
         <div>
-          <b>
-            {completedMissions.length} di {Math.max(1, totalTodayScope)}
-          </b>
-          <span>missioni completate · nessuna penalità se salti o cambi idea</span>
-        </div>
-        <div className="progress-track">
-          <i style={{ width: `${progressPct}%` }} />
+          <b>{completedMissions.length} completate</b>
+          <span>
+            missioni completate · puoi saltare o interrompere una proposta senza penalità
+          </span>
         </div>
       </div>
 
