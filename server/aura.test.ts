@@ -480,7 +480,7 @@ test("SSE client propagates status 429 for RATE_LIMIT, preserves explicit status
     }) as typeof fetch;
 
     await assert.rejects(
-      async () => sendAuraChatMessage({ message: "Ciao AURA" }),
+      async () => sendAuraChatMessage({ message: "Ciao AURA" }, { getToken: async () => null }),
       (err: unknown) => {
         assert.ok(err instanceof AuraClientError);
         assert.equal(err.code, "RATE_LIMIT");
@@ -513,7 +513,7 @@ test("SSE client propagates status 429 for RATE_LIMIT, preserves explicit status
       });
     }) as typeof fetch;
 
-    const okRes = await sendAuraChatMessage({ message: "Ciao AURA" });
+    const okRes = await sendAuraChatMessage({ message: "Ciao AURA" }, { getToken: async () => null });
     assert.equal(okRes.reply, "Ciao, sono qui.");
     assert.equal(cancelCallsOnDone, 0);
   } finally {
