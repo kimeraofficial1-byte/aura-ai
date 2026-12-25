@@ -2,14 +2,14 @@
 
 **Audit date:** 2026-12-25  
 **Repository:** `kimeraofficial1-byte/aura-ai`  
-**Audited branch:** `main`  
-**Audited commit:** `e49fb72b0c5ed5413ee8cb768d923909b7c32812`  
-**Audit branch:** `aura/evolution/phase-0-audit`  
-**Scope:** Static repository inspection only. No application source files changed. No build or test command was executed in this audit.
+**Baseline audited:** `main` at `e49fb72b0c5ed5413ee8cb768d923909b7c32812`  
+**Implementation/review branch:** `aura/evolution/phase-0-audit`  
+**Reviewed branch head:** `827d861651d4b092714ec467d45caf917f90d21b`  
+**Scope:** Static repository inspection, focused backend security verification, and review of the isolated Phase 1 mission-generation patch. The implementation branch is separate from `main`; no merge was performed.
 
 ## 1. Executive summary
 
-AURA already contains substantial foundations for emotional analysis, conversational empathy, consent lifecycle, memory, adaptive missions, planning, personal growth, cognitive orchestration, metacognition, and controlled learning. The strategic priority is integration, reliability, safety, and validation—not a rewrite or uncontrolled addition of new engines.
+AURA already contains substantial foundations for emotional analysis, conversational empathy, consent lifecycle, memory, adaptive missions, planning, personal growth, cognitive orchestration, metacognition, and controlled learning. The first isolated Phase 1 patch now routes mission generation through the local engine and has passed the repository CI workflow on the reviewed branch head. The backend identity/consent boundary remains a release blocker and has not been changed.
 
 The current repository should still be treated as a development prototype, not a clinically validated product or emergency service.
 
@@ -32,10 +32,10 @@ The current repository should still be treated as a development prototype, not a
 
 0. **The repository is publicly readable and the Android workflow contains a fixed SHA-256 fingerprint of the signing-store password.** No plaintext password or private keystore was observed in the inspected workflow, but a public unsalted password hash can enable offline guessing if the password is weak or reused. Review password strength and exposure; consider removing the fixed fingerprint check and rotating signing credentials if there is any doubt. Do not rotate or replace the signing keystore without a planned release-continuity procedure.
 
-1. **No server-side user authentication/authorization was observed in the inspected Express route setup.** CORS is not authentication. Before any public deployment or storage of personal data, define identity, authorization, per-user isolation, abuse controls, rate limits, and operational monitoring for every API route. Confirm the hosting/network exposure separately.
+1. **Confirmed: the Express API has no server-side authentication or authorization middleware in the reviewed server entry point.** `server.ts` registers JSON parsing and CORS, then mounts `/api/cognitive/*`, `/api/chat`, `/api/missions/generate` and `/api/growth/insights` without an identity-verification layer. The inspected `package.json` declares neither Firebase Client/Admin SDK nor another authentication SDK. No Firebase Admin token verification is present in the inspected route path. This is a confirmed code-level gap; deployment-level gateway protection, if any, has not been verified. CORS is not authentication: requests without an `Origin` header pass the CORS middleware, and same-origin/allowlisted browser origins do not establish user identity. Before public deployment or cloud persistence of personal data, add verified identity, per-user authorization/isolation, abuse controls, rate limits and monitoring to every applicable API route.
 2. **Crisis handling is primarily regex-based.** `server/safety.ts` evaluates the current message using keyword patterns and returns a fixed response. This is a useful first gate, not a contextual risk assessment. It can miss indirect, ambiguous or evolving risk and can misread negation, quotation or hypothetical discussion. Do not market it as reliable crisis detection.
 3. **Human handoff is not yet a verified care pathway.** Any future referral or escalation needs vetted providers, current emergency information, user consent, clear failure behavior, and professional/legal review. AURA must never imply that it monitors continuously or has contacted emergency services unless a real integration confirms that action.
-4. **Consent is deliberately fail-closed for server-side personalization.** The server comments explain that it cannot independently verify client-side consent. This protects privacy, but it currently disables useful personalized server behavior. Do not remove this safeguard until a trustworthy consent and identity architecture exists.
+4. **The cognitive endpoint trusts a client-supplied consent flag.** `server/cognitiveContext.ts` normalizes `raw.consentEnabled === true`, and `buildServerCognitiveContext` passes that value into the server context. `server/cognitiveRoutes.ts` then routes the request without checking a server-verifiable consent record or authenticated subject. This means the flag is a client assertion, not proof of consent. The client-side `ConsentLifecycleService` and local revocation safeguards are valuable for local behavior, but they do not establish server-side authorization or consent. Preserve local fail-closed behavior; do not treat a client boolean as permission for server processing. Implement purpose-specific, revocable, server-verifiable consent only alongside verified identity and user binding.
 
 ### P1 — Product correctness and personalization
 
@@ -50,7 +50,7 @@ The current repository should still be treated as a development prototype, not a
 2. `tsconfig.json` includes only `src`. The workflow's `npx tsc --noEmit` therefore does not type-check the server files unless a separate server tsconfig is added.
 3. `npm run build` uses `tsc -b && vite build`; because the current tsconfig includes only `src`, server TypeScript coverage is not demonstrated by this command.
 4. The README is stale: it describes a demo starter, references `npm run server` and port 8787, while the current package scripts expose `dev: tsx server.ts` and the server defaults to port 3000. Documentation should be reconciled after architecture and deployment are verified.
-5. The repository has 60 `.test.ts` files and an Android Actions workflow. Their existence is positive, but no test/build success is claimed by this static audit.
+5. The repository has 60 `.test.ts` files and an Android Actions workflow. The latest workflow run on the reviewed branch head (`827d861651d4b092714ec467d45caf917f90d21b`) completed successfully, including TypeScript checks, unit/integration tests, Vite build, Android packaging, signing-integrity checks and Debug APK artifact upload. This verifies the configured pipeline, not production security or clinical safety.
 
 ### P2 — Product principles and future capability
 
@@ -94,14 +94,33 @@ The current repository should still be treated as a development prototype, not a
 - Run a professionally supervised pilot with predefined outcome and harm metrics.
 - Establish transparent free/premium boundaries and sustainable institutional licensing options only after value is demonstrated.
 
-## 5. Immediate next engineering task
+## 5. Implementation status and next engineering task
 
-Start with **Phase 1: adaptive mission generation**. It is the clearest user-visible defect, can be addressed locally without relaxing the current privacy boundary, and has an existing test suite that can be extended. Do not change crisis handling, consent enforcement, or clinical claims as part of this first patch.
+### Phase 1 — Adaptive mission generation (implemented on the isolated branch)
+- Added `src/missions/sessionGeneration.ts` to run the existing local adaptive engine with current goals, permitted preferences, energy/mood context and mission history.
+- Updated `src/App.tsx` to generate personalized mission proposals locally; personal goals, preferences, emotional state and mission history are not sent to Gemini for mission generation.
+- Existing proposal items are refreshed while accepted/other non-proposal mission states are preserved; the local engine receives history to reduce repeats.
+- Added four regression tests in `src/missions/sessionGeneration.test.ts`.
+- The remote safety-only check remains fail-closed for inputs classified as potentially critical; this patch does not replace or expand the crisis classifier.
+- The patch is on `aura/evolution/phase-0-audit`, in draft PR #1. It is not merged; `main` remains unchanged.
+
+### Next — Backend identity, authorization and consent architecture
+1. Create a route inventory and threat model for all `/api/*` endpoints.
+2. Select and implement a server-verifiable identity mechanism compatible with the intended hosting environment; verify tokens on the server and derive the user identity only from the verified token.
+3. Add per-user authorization and data isolation before introducing cloud persistence or sending user-specific cognitive snapshots to services.
+4. Replace client-asserted consent with purpose-specific server records tied to the verified user, including revocation and fail-closed behavior. Until then, do not rely on `consentEnabled` for server authorization.
+5. Add bounded rate limits, security headers, strict request schemas, redacted logs and abuse monitoring. Do not add a cloud database or paid infrastructure merely to solve a problem that can remain local.
+6. Add tests proving unauthenticated requests are rejected, user A cannot access user B's resources, consent cannot be forged by changing a request body, and revocation takes effect.
+
+Do not change crisis handling, clinical claims, Android signing credentials or release continuity as part of this backend security patch.
 
 ## 6. Verification status
 
-- Repository tree inspected at the audited commit.
-- Key client, server, consent, memory, emotion, mission, growth and cognitive files inspected.
-- 60 test files found; Actions workflow inspected.
-- No local build or tests executed.
-- No application source files modified in this audit.
+- Baseline `main` and implementation branch head were reviewed separately.
+- Inspected `package.json`, `server.ts`, `server/cognitiveRoutes.ts`, `server/cognitiveContext.ts`, local consent lifecycle and memory storage.
+- Confirmed the inspected Express route setup has no authentication middleware; deployment gateway protections remain unverified.
+- Confirmed `consentEnabled` is accepted from the request body and propagated into the server cognitive context.
+- Confirmed no direct Firebase Client/Admin SDK or authentication package is declared in the inspected `package.json`.
+- Confirmed no rate-limiting or security-header middleware is registered in the inspected `server.ts`; no direct `express-rate-limit` or `helmet` dependency is declared.
+- Latest CI run on branch head `827d861651d4b092714ec467d45caf917f90d21b` passed all configured workflow steps and uploaded a Debug APK artifact. This is CI verification only; the APK has not been installed on a device and the app has not been deployed.
+- Draft PR #1 remains open and unmerged; `main` has not been changed.
