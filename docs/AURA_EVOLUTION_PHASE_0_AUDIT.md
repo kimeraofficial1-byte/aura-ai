@@ -4,7 +4,7 @@
 **Repository:** `kimeraofficial1-byte/aura-ai`  
 **Baseline audited:** `main` at `e49fb72b0c5ed5413ee8cb768d923909b7c32812`  
 **Implementation/review branch:** `aura/evolution/phase-0-audit`  
-**Reviewed branch head:** `827d861651d4b092714ec467d45caf917f90d21b`  
+**Reviewed branch head:** `f1ad8b1f48348cc33859dd32e9ae9d244550a6`  
 **Scope:** Static repository inspection, focused backend security verification, and review of the isolated Phase 1 mission-generation patch. The implementation branch is separate from `main`; no merge was performed.
 
 ## 1. Executive summary
@@ -39,10 +39,10 @@ The current repository should still be treated as a development prototype, not a
 
 ### P1 — Product correctness and personalization
 
-1. **Adaptive mission requests lose context on the server.** `App.tsx` sends empty goals, preferences and existing missions to `requestAdaptiveMissions`; `server/missionEngine.ts` also constructs a neutral context and explicitly excludes history and personal data from Gemini. The local engine supports duplicate avoidance and personalization, but the main online path does not provide it. This is consistent with repeated generic suggestions observed in product testing.
+1. **The remote mission endpoint remains intentionally generic.** `server/missionEngine.ts` excludes history and personal data from Gemini. The main App flow now bypasses remote generation for personalization and uses `refreshSessionMissions` locally; the remote endpoint should not be reintroduced into that path without a separate privacy review.
 2. **Growth insights are neutralized server-side.** `server/growthEngine.ts` validates possible safety triggers, then clears goals, preferences, missions, check-ins and emotional trends before generating local insights. The result is privacy-preserving but cannot reflect the user's actual progress. The current App flow already generates local insights with consent checks; the remote endpoint should not be mistaken for personalized insight generation.
 3. **The planning engine requires UX and lifecycle verification.** Inspect target-date defaults, vague-goal clarification, completion semantics, and plan status transitions against the UI. Existing code alone does not establish that the previously observed UI inconsistencies are fixed.
-4. **The client mission generation flow should be reviewed as one transaction.** It removes prior `proposta` items and retains other statuses, but remote generation receives no existing mission history. Ensure duplicate prevention works across accepted, proposed, rejected and cancelled states, and clarify whether proposals are alternatives or a daily quota.
+4. **Local mission refresh now has targeted regression coverage, but product-level behavior still needs device validation.** The helper preserves non-proposal mission states and replaces prior proposals. Verify that mission IDs, persistence, consent revocation during generation and the user-visible proposal lifecycle behave correctly on Android.
 
 ### P1 — Engineering and test reliability
 
@@ -65,10 +65,10 @@ The current repository should still be treated as a development prototype, not a
 ## 4. Recommended implementation sequence
 
 ### Phase 1 — Stabilize the current experience
-- Fix mission generation so local personalization and duplicate avoidance use the actual locally available state without sending personal data to Gemini.
-- Add regression tests for repeated generation, active/proposed mission filtering, goal linkage, low-energy limits and time caps.
-- Verify planning goal clarification, dates, progress and terminal statuses.
-- Clarify and test the distinction between local-only personalization and any server/AI processing.
+- **Completed on the isolated branch:** mission generation now uses local goals, permitted preferences, energy/mood context and mission history without sending those personal fields to Gemini.
+- **Completed:** four regression tests cover refresh behavior, accepted-mission preservation, low-energy limits and local goal use without AI-memory consent.
+- **Still required:** verify planning goal clarification, dates, progress and terminal statuses on-device.
+- **Still required:** validate local mission persistence, revocation races and the user-visible proposal lifecycle on Android.
 
 ### Phase 2 — Privacy and backend foundation
 - Define a threat model and API inventory.
@@ -122,5 +122,5 @@ Do not change crisis handling, clinical claims, Android signing credentials or r
 - Confirmed `consentEnabled` is accepted from the request body and propagated into the server cognitive context.
 - Confirmed no direct Firebase Client/Admin SDK or authentication package is declared in the inspected `package.json`.
 - Confirmed no rate-limiting or security-header middleware is registered in the inspected `server.ts`; no direct `express-rate-limit` or `helmet` dependency is declared.
-- Latest CI run on branch head `827d861651d4b092714ec467d45caf917f90d21b` passed all configured workflow steps and uploaded a Debug APK artifact. This is CI verification only; the APK has not been installed on a device and the app has not been deployed.
-- Draft PR #1 remains open and unmerged; `main` has not been changed.
+- Latest CI run on implementation branch head `827d861651d4b092714ec467d45caf917f90d21b` passed all configured workflow steps and uploaded a Debug APK artifact. This is CI verification only; the APK has not been installed on a device and the app has not been deployed.
+- The audit document was subsequently updated in a separate commit (`f1ad8b1f48348cc33859dd32e9ae9d244550a6`). Draft PR #1 remains open and unmerged; `main` has not been changed.
