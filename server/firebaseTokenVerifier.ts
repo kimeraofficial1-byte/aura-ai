@@ -68,7 +68,8 @@ export function createFirebaseIdTokenVerifier(
 
   const fetchFn =
     options.fetchFn ??
-    (async (url: string) => fetch(url) as Promise<FirebaseCertificateResponse>);
+    (async (url: string) =>
+      fetch(url, { signal: AbortSignal.timeout(5_000) }) as Promise<FirebaseCertificateResponse>);
   const nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1_000));
   let certificateCache: {
     certificates: Record<string, string>;
@@ -190,8 +191,11 @@ export function createFirebaseIdTokenVerifier(
       typeof claims.iat !== "number" ||
       typeof claims.auth_time !== "number" ||
       claims.exp <= now ||
+      claims.iat < 0 ||
+      claims.auth_time < 0 ||
       claims.iat > now + CLOCK_SKEW_SECONDS ||
       claims.auth_time > now + CLOCK_SKEW_SECONDS ||
+      claims.auth_time > claims.iat ||
       (typeof claims.user_id === "string" && claims.user_id !== claims.sub)
     ) {
       throw new FirebaseTokenVerificationError("Token Firebase scaduto o non valido per questo progetto.", 401);
