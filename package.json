@@ -22,7 +22,8 @@
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "tsx": "^4.23.15"
+    "tsx": "^4.23.15",
+    "firebase": "^12.6.0"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",
