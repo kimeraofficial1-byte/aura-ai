@@ -521,9 +521,10 @@ export async function requestPersonalInsights(
   const timeoutId = setTimeout(() => controller.abort(), 30_000);
 
   try {
+    const authorizationHeader = await getOptionalAuthorizationHeader();
     const response = await fetch(endpointUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authorizationHeader },
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
