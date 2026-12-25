@@ -4,10 +4,14 @@ on:
   push:
     branches:
       - main
+      - 'aura/evolution/**'
   pull_request:
     branches:
       - main
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-android-debug-apk:
@@ -17,6 +21,23 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Refresh Bun lockfile on evolution branches
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/aura/evolution/')
+        uses: oven-sh/setup-bun@v2
+
+      - name: Generate and commit deterministic Bun lockfile
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/aura/evolution/')
+        run: |
+          set -euo pipefail
+          bun install --lockfile-only
+          if ! git diff --quiet -- bun.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add bun.lock
+            git commit -m "chore: refresh bun lockfile"
+            git push
+          fi
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
