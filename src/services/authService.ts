@@ -1,6 +1,6 @@
 import { Capacitor } from "@capacitor/core";
 import { FirebaseAuthentication } from "@capacitor-firebase/authentication";
-import { getApp, getApps, initializeApp } from "firebase/app";
+import { getApps, initializeApp } from "firebase/app";
 import {
   getAuth,
   GoogleAuthProvider,
@@ -86,7 +86,10 @@ async function getInitialWebUser(): Promise<User | null> {
           }
         );
       });
-    })();
+    })().catch((error) => {
+      initialWebUserPromise = null;
+      throw error;
+    });
   }
   return initialWebUserPromise;
 }
