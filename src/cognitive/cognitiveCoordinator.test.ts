@@ -356,6 +356,28 @@ test("12. ANALYZE integra Proactive Intelligence e restituisce tracciabilità co
   assert.ok(res.trace.length >= 9);
 });
 
+test("14. Linguaggio naturale: infinitivi di creazione e richiesta di chiarimenti prima del piano", () => {
+  for (const input of [
+    "Vorrei creare un piano per organizzare la mia giornata",
+    "Voglio creare un nuovo piano settimanale",
+    "Vorrei salvare questa missione",
+    "Registra una nuova missione",
+  ]) {
+    const classified = classifyCognitiveIntent(input);
+    assert.ok(
+      classified.intent === "PLAN" || classified.intent === "CREATE",
+      `Richiesta operativa non riconosciuta: ${input} -> ${classified.intent}`
+    );
+  }
+
+  const discovery = classifyCognitiveIntent(
+    "Prima di creare un piano, fammi le domande necessarie per capire il mio obiettivo, il tempo disponibile e i risultati che voglio raggiungere."
+  );
+  assert.equal(discovery.intent, "CHAT");
+  assert.equal(discovery.ambiguous, true);
+  assert.ok(discovery.clarificationQuestion?.includes("risultato concreto"));
+});
+
 test("13. Regressione CHAT vs READ: domande generiche di benessere vanno a CHAT e solo recupero dati personali va a READ", async () => {
   const storage = new MemoryStorageAdapter();
   const repo = new DataRepository(storage);
