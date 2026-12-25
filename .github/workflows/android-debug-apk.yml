@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'aura/evolution/**'
   pull_request:
     branches:
       - main
@@ -94,10 +95,18 @@ jobs:
 
       - name: Verify no Gemini API secrets in web bundle
         run: |
-          if grep -rnE 'GEMINI_API_KEY|AIza[0-9A-Za-z_-]{20,}' dist; then
-            echo "ERROR: Potential secret detected in dist/"
+          set -euo pipefail
+          FIREBASE_PUBLIC_API_KEY="$(node -e 'const fs=require("node:fs"); const source=fs.readFileSync("src/services/authService.ts","utf8"); const match=source.match(/apiKey:\s*"([^"]+)"/); if (!match) process.exit(1); process.stdout.write(match[1]);')"
+          if grep -rq 'GEMINI_API_KEY' dist; then
+            echo "ERROR: Gemini API key reference detected in dist/"
             exit 1
           fi
+          UNAPPROVED_KEYS="$(grep -rhoE 'AIza[0-9A-Za-z_-]{20,}' dist | sort -u | grep -vFx "$FIREBASE_PUBLIC_API_KEY" || true)"
+          if [ -n "$UNAPPROVED_KEYS" ]; then
+            echo "ERROR: Unapproved Google API key detected in dist/"
+            exit 1
+          fi
+          echo "Verified: no Gemini API key or unapproved Google API key in web bundle."
 
       - name: Sync Capacitor Android project
         run: npx cap sync android
@@ -231,6 +240,13 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
+      - name: Print Android APK signing certificate fingerprints
+        run: |
+          set -euo pipefail
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK_PATH"
+
       - name: Remove temporary Android signing keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/aura-ai-release.p12"
@@ -248,8 +264,10 @@ jobs:
             echo "ERROR: Expected HTTPS backend URL ($EXPECTED_BACKEND_URL) was NOT found inside packaged APK ($APK_PATH)!"
             exit 1
           fi
-          if grep -rnaE 'AIza[0-9A-Za-z_-]{20,}' android/app/src/main/assets/; then
-            echo "ERROR: Potential secret detected in Android assets/"
+          FIREBASE_PUBLIC_API_KEY="$(node -e 'const fs=require("node:fs"); const source=fs.readFileSync("src/services/authService.ts","utf8"); const match=source.match(/apiKey:\s*"([^"]+)"/); if (!match) process.exit(1); process.stdout.write(match[1]);')"
+          UNAPPROVED_KEYS="$(grep -rhoE 'AIza[0-9A-Za-z_-]{20,}' android/app/src/main/assets/ | sort -u | grep -vFx "$FIREBASE_PUBLIC_API_KEY" || true)"
+          if [ -n "$UNAPPROVED_KEYS" ]; then
+            echo "ERROR: Unapproved Google API key detected in Android assets/"
             exit 1
           fi
 

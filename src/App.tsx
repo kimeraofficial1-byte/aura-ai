@@ -90,15 +90,21 @@ import {
 import { AuraMemoryStore } from "./memory/storage";
 import type { CheckInRecord, LongTermMemory } from "./memory/types";
 import {
-  generateAdaptiveMissionsLocal,
   transitionMissionStatus,
   updateMissionDetails,
 } from "./missions/engine";
+import { refreshSessionMissions } from "./missions/sessionGeneration";
 import type {
   AdaptiveMission,
   EnergyLevel,
   MissionStatus,
 } from "./missions/types";
+import {
+  getAuthenticatedUser,
+  signInWithGoogle,
+  signOutFromAura,
+  type AuraAuthUser,
+} from "./services/authService";
 import {
   AuraClientError,
   checkAuraBackendHealth,
@@ -1256,6 +1262,9 @@ export default function App() {
   const [missionNotice, setMissionNotice] = useState<string | null>(null);
   const [sessionCrisisBlocked, setSessionCrisisBlocked] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [authUser, setAuthUser] = useState<AuraAuthUser | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const voiceEngine = useMemo(() => new AuraVoiceEngine(), []);
   const voiceCapabilities = useMemo(() => voiceEngine.getCapabilities(), [voiceEngine]);
   const [voiceModeEnabled, setVoiceModeEnabled] = useState(false);
@@ -1303,6 +1312,48 @@ export default function App() {
   const backendUnconfiguredOnDevice =
     backendResolution.status === "missing_backend_url" ||
     backendResolution.status === "invalid_backend_url";
+
+  useEffect(() => {
+    let cancelled = false;
+    void getAuthenticatedUser()
+      .then((user) => {
+        if (!cancelled) setAuthUser(user);
+      })
+      .catch(() => {
+        if (!cancelled) setAuthError("Non è stato possibile verificare la sessione Google.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    if (authBusy) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const user = await signInWithGoogle();
+      setAuthUser(user);
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Accesso Google non riuscito. Riprova.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAuraSignOut = async () => {
+    if (authBusy) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signOutFromAura();
+      setAuthUser(null);
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Non è stato possibile uscire dall'account.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -2197,6 +2248,7 @@ export default function App() {
     if (generatingMissions || sessionCrisisBlocked) return;
     setGeneratingMissions(true);
     setMissionNotice(null);
+
     const preCheck = verifyConsentSnapshotForPersonalOp(
       consentService,
       sessionCrisisBlocked
@@ -2208,50 +2260,36 @@ export default function App() {
         : undefined;
 
     try {
-      // Opzione B (C1): esclude dati personali dalle chiamate verso il server/Gemini
-      const result = await requestAdaptiveMissions({
-        availableMinutes,
-        energyLevel,
-        goals: [],
-        preferences: [],
-        consentEnabled: false,
-        existingMissions: [],
-        focusNote: safetyOnlyFocus,
-      });
+      // Il controllo remoto riceve esclusivamente il testo già classificato come safety-only.
+      // Le missioni personalizzate vengono invece generate localmente: nessun dato personale
+      // viene inviato a Gemini o al backend per costruire le proposte.
+      if (safetyOnlyFocus) {
+        let safetyResult;
+        try {
+          safetyResult = await requestAdaptiveMissions({
+            availableMinutes,
+            energyLevel,
+            goals: [],
+            preferences: [],
+            consentEnabled: false,
+            existingMissions: [],
+            focusNote: safetyOnlyFocus,
+            useGemini: false,
+          });
+        } catch {
+          setMissionNotice(
+            "Non riesco a verificare in sicurezza questa richiesta in questo momento. Le missioni sono state sospese; puoi riprovare o parlarne con una persona fidata."
+          );
+          return;
+        }
 
-      const postCheck = revalidateConsentAfterAwait(
-        consentService,
-        preCheck.snapshot,
-        sessionCrisisBlocked || Boolean(result.blockedBySafety)
-      );
-
-      if (result.blockedBySafety) {
-        setSessionCrisisBlocked(true);
-        setMissionPreferencePrompt(null);
-        return;
+        if (safetyResult.blockedBySafety) {
+          setSessionCrisisBlocked(true);
+          setMissionPreferencePrompt(null);
+          return;
+        }
       }
 
-      setMissionPreferencePrompt(
-        result.askUserPreference ? result.preferencePrompt ?? null : null
-      );
-
-      const expectedEpoch = preCheck.snapshot?.consentEpoch;
-      if (!postCheck.verifiable || !postCheck.canPersistPersonal) {
-        setConsent(false);
-      }
-
-      const kept = missionsRef.current.filter((m) => m.status !== "proposta");
-      const next = [...kept, ...result.missions];
-      missionsRef.current = next;
-      setMissions(next);
-      persistMissionsAndSync(next, expectedEpoch);
-
-      setMissionNotice(
-        result.fallbackUsed
-          ? "Missioni calibrate localmente in base al tuo contesto attuale."
-          : "Nuove missioni del giorno calibrate sul tuo contesto."
-      );
-    } catch {
       const postCheck = revalidateConsentAfterAwait(
         consentService,
         preCheck.snapshot,
@@ -2259,28 +2297,45 @@ export default function App() {
       );
       const canUseConsentedPrefs =
         postCheck.fresh && postCheck.verifiable && postCheck.canPersistPersonal;
+
+      if (!postCheck.verifiable || !postCheck.canPersistPersonal) {
+        setConsent(false);
+      }
+
       const currentMissions = missionsRef.current;
-      const local = generateAdaptiveMissionsLocal({
-        availableMinutes,
-        energyLevel,
-        goals: activeGoals,
-        preferences: canUseConsentedPrefs ? longTermMemory.preferences : [],
-        recentMood: mood,
-        recentStress: stress,
-        emotionalAnalysis: latestAnalysis,
-        consentEnabled: canUseConsentedPrefs,
-        existingMissions: currentMissions,
-        focusNote: trimmedFocus || undefined,
-      });
-      setMissionPreferencePrompt(
-        local.askUserPreference ? local.preferencePrompt ?? null : null
+      const refreshed = refreshSessionMissions(
+        {
+          availableMinutes,
+          energyLevel,
+          goals: activeGoals,
+          preferences: canUseConsentedPrefs ? longTermMemory.preferences : [],
+          recentMood: mood,
+          recentStress: stress,
+          emotionalAnalysis: latestAnalysis,
+          consentEnabled: canUseConsentedPrefs,
+          existingMissions: currentMissions,
+          focusNote: trimmedFocus || undefined,
+        },
+        3
       );
-      const kept = currentMissions.filter((m) => m.status !== "proposta");
-      const next = [...kept, ...local.missions];
-      missionsRef.current = next;
-      setMissions(next);
-      persistMissionsAndSync(next, preCheck.snapshot?.consentEpoch);
-      setMissionNotice("Missioni calibrate localmente in base al tuo contesto.");
+
+      setMissionPreferencePrompt(
+        refreshed.askUserPreference ? refreshed.preferencePrompt ?? null : null
+      );
+
+      missionsRef.current = refreshed.allMissions;
+      setMissions(refreshed.allMissions);
+      persistMissionsAndSync(
+        refreshed.allMissions,
+        preCheck.snapshot?.consentEpoch
+      );
+      setMissionNotice(
+        "Missioni personalizzate localmente in base al tempo, alle energie e al contesto disponibile. I dati personali restano sul dispositivo."
+      );
+    } catch {
+      setMissionNotice(
+        "Non è stato possibile aggiornare le missioni. I tuoi dati sono rimasti invariati."
+      );
     } finally {
       setGeneratingMissions(false);
     }
@@ -3003,6 +3058,31 @@ export default function App() {
       <button type="button" className={tab === "progress" ? "active" : ""} onClick={() => setTab("progress")}><History size={17}/><span>Progressi</span></button>
     </nav>
 
-    {showSettings && <div className="modal-backdrop" onClick={()=>setShowSettings(false)}><div className="settings-modal settings-modal-wide" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">CONFIGURAZIONE</span><h2>Impostazioni AURA</h2></div><button className="icon-btn" onClick={()=>setShowSettings(false)} aria-label="Chiudi impostazioni"><X size={19}/></button></div><label className="setting-row"><div><b>Modalità vocale</b><small>Abilita i controlli vocali e la lettura naturale delle risposte in italiano.</small></div><input type="checkbox" checked={voiceModeEnabled} onChange={e=>handleToggleVoiceMode(e.target.checked)} aria-label="Modalità vocale"/></label><label className="setting-row"><div><b>Lettura automatica risposte</b><small>Legge automaticamente le risposte di AURA quando la modalità vocale è attiva.</small></div><input type="checkbox" checked={autoSpeakResponses} onChange={e=>handleToggleAutoSpeak(e.target.checked)} aria-label="Lettura automatica risposte"/></label><label className="setting-row"><div><b>Consenso alla memoria locale</b><small>Salva su questo browser la cronologia recente, preferenze, obiettivi e check-in. Disattivandola, ogni dato salvato viene rimosso.</small></div><input type="checkbox" checked={consent} onChange={e=>handleToggleConsent(e.target.checked)} aria-label="Consenso alla memoria locale"/></label><AppErrorBoundary scope="section" sectionTitle="Gestione memoria" resetKeys={[showSettings]}><MemoryModalSection consent={consent} memory={longTermMemory} onUpdateMemory={handleUpdateLongTermMemory} onExportData={handleExportData} onDeleteMemory={handleDeleteMemory} /></AppErrorBoundary><div className="safety-box"><ShieldCheck size={18}/><span>Contenuti di crisi o informazioni cliniche/sanitarie non vengono mai memorizzati automaticamente. AURA non formula diagnosi mediche né sostituisce un professionista sanitario.</span></div><button className="primary-btn full" onClick={()=>setShowSettings(false)}>Salva e chiudi</button></div></div>}
+    {showSettings && <div className="modal-backdrop" onClick={()=>setShowSettings(false)}><div className="settings-modal settings-modal-wide" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="eyebrow">CONFIGURAZIONE</span><h2>Impostazioni AURA</h2></div><button className="icon-btn" onClick={()=>setShowSettings(false)} aria-label="Chiudi impostazioni"><X size={19}/></button></div>
+      <section className="panel" aria-labelledby="aura-account-title" style={{ marginBottom: 16 }}>
+        <div className="panel-head">
+          <div><span className="eyebrow">ACCOUNT AURA</span><h2 id="aura-account-title">Il tuo account</h2></div>
+          <span className="panel-icon"><ShieldCheck size={19}/></span>
+        </div>
+        {authUser ? (
+          <div>
+            <p><strong>{authUser.displayName || "Account Google"}</strong></p>
+            <p className="chart-note">{authUser.email || "Email non disponibile"}</p>
+            <p className="chart-note">Account Google collegato a questa sessione AURA.</p>
+            <p className="chart-note">L'accesso identifica il tuo account: conversazioni e memoria restano locali e non vengono sincronizzate tra dispositivi.</p>
+            <button type="button" className="primary-btn" onClick={() => void handleAuraSignOut()} disabled={authBusy}>
+              {authBusy ? "Attendi..." : "Esci dall'account"}
+            </button>
+          </div>
+        ) : (
+          <div>
+            <p className="chart-note">Accedi con Google per verificare la tua identità. Il login non attiva la memoria emotiva e non modifica il consenso alla memoria locale. Conversazioni e memoria restano locali.</p>
+            <button type="button" className="primary-btn full" onClick={() => void handleGoogleSignIn()} disabled={authBusy}>
+              {authBusy ? "Connessione..." : "Continua con Google"}
+            </button>
+          </div>
+        )}
+        {authError && <p className="chat-error" role="alert">{authError}</p>}
+      </section><label className="setting-row"><div><b>Modalità vocale</b><small>Abilita i controlli vocali e la lettura naturale delle risposte in italiano.</small></div><input type="checkbox" checked={voiceModeEnabled} onChange={e=>handleToggleVoiceMode(e.target.checked)} aria-label="Modalità vocale"/></label><label className="setting-row"><div><b>Lettura automatica risposte</b><small>Legge automaticamente le risposte di AURA quando la modalità vocale è attiva.</small></div><input type="checkbox" checked={autoSpeakResponses} onChange={e=>handleToggleAutoSpeak(e.target.checked)} aria-label="Lettura automatica risposte"/></label><label className="setting-row"><div><b>Consenso alla memoria locale</b><small>Salva su questo browser la cronologia recente, preferenze, obiettivi e check-in. Disattivandola, ogni dato salvato viene rimosso.</small></div><input type="checkbox" checked={consent} onChange={e=>handleToggleConsent(e.target.checked)} aria-label="Consenso alla memoria locale"/></label><AppErrorBoundary scope="section" sectionTitle="Gestione memoria" resetKeys={[showSettings]}><MemoryModalSection consent={consent} memory={longTermMemory} onUpdateMemory={handleUpdateLongTermMemory} onExportData={handleExportData} onDeleteMemory={handleDeleteMemory} /></AppErrorBoundary><div className="safety-box"><ShieldCheck size={18}/><span>Contenuti di crisi o informazioni cliniche/sanitarie non vengono mai memorizzati automaticamente. AURA non formula diagnosi mediche né sostituisce un professionista sanitario.</span></div><button className="primary-btn full" onClick={()=>setShowSettings(false)}>Salva e chiudi</button></div></div>}
   </div>;
 }

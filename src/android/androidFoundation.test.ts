@@ -155,7 +155,10 @@ test("C3-C2b-M.2: checkAuraBackendHealth e sendAuraChatMessage gestiscono assenz
 
     const chatReply = await sendAuraChatMessage(
       { message: "Ciao" },
-      { runtime: { isNativePlatform: true, rawBaseUrl: "https://aura.test" } }
+      {
+        runtime: { isNativePlatform: true, rawBaseUrl: "https://aura.test" },
+        getToken: async () => null,
+      }
     );
     assert.equal(chatReply.reply, "Risposta reale dal backend locale.");
   } finally {
