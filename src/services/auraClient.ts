@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { Capacitor } from "@capacitor/core";
+import { getFirebaseIdToken } from "./authService";
 import type {
   PersonalInsightsContext,
   PersonalInsightsResult,
@@ -18,6 +19,20 @@ import type {
 
 const CLIENT_TIMEOUT_MS = 150_000;
 const HEALTH_TIMEOUT_MS = 8_000;
+
+async function getOptionalAuthorizationHeader(): Promise<Record<string, string>> {
+  if (!Capacitor.isNativePlatform()) return {};
+  try {
+    const token = await getFirebaseIdToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  } catch {
+    throw new AuraClientError(
+      "Non è stato possibile verificare la sessione Google. Accedi nuovamente e riprova.",
+      401,
+      "INVALID_REQUEST"
+    );
+  }
+}
 
 export type AuraClientErrorCode =
   | AuraErrorCode
@@ -287,11 +302,13 @@ export async function sendAuraChatMessage(
   const timeoutId = setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
 
   try {
+    const authorizationHeader = await getOptionalAuthorizationHeader();
     const response = await fetch(chatUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Accept: "text/event-stream, application/json",
+        ...authorizationHeader,
       },
       body: JSON.stringify(payload),
       signal: controller.signal,
@@ -466,9 +483,10 @@ export async function requestAdaptiveMissions(
   const timeoutId = setTimeout(() => controller.abort(), 30_000);
 
   try {
+    const authorizationHeader = await getOptionalAuthorizationHeader();
     const response = await fetch(endpointUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authorizationHeader },
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
