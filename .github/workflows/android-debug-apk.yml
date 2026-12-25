@@ -132,7 +132,7 @@ jobs:
           AURA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set +x
-          EXPECTED_PASSWORD_SHA256="8c3fbd1675f1c376a3ab25a546b02aaa672db811ac6f0d5208cc66f4809a3a47"
+          EXPECTED_PASSWORD_SHA256="a53065371b4e2f94d0d460d34531dc5dbedcd03009f87bebcf37cefb097335e1"
           ACTUAL_PASSWORD_SHA256=$(printf '%s' "$AURA_KEYSTORE_PASSWORD" | sha256sum | awk '{print $1}')
           if [ "$ACTUAL_PASSWORD_SHA256" != "$EXPECTED_PASSWORD_SHA256" ]; then
             echo "ERROR: GitHub ANDROID_KEYSTORE_PASSWORD does not match the original credential fingerprint."
@@ -143,9 +143,9 @@ jobs:
       - name: Verify Android keystore SHA-256 fingerprint
         run: |
           set -euo pipefail
-          EXPECTED_SHA256="44e89d51fd65dafaedb3c13c1c3117f0edf9943dbc4d16d9af9cbf9c8c47b9aa"
+          EXPECTED_SHA256="15806d83c5a8deaced26d5d04b1de04a0a7a48ac517f5b019035849d16d6ef18"
           ACTUAL_SHA256=$(sha256sum "$RUNNER_TEMP/aura-ai-release.p12" | awk '{print $1}')
-          echo "Original keystore SHA-256: $EXPECTED_SHA256"
+          echo "New signing-kit keystore SHA-256: $EXPECTED_SHA256"
           echo "Decoded GitHub keystore SHA-256: $ACTUAL_SHA256"
           if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
             echo "ERROR: The decoded GitHub keystore does not match the original keystore file."
