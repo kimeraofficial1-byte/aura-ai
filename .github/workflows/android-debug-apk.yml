@@ -231,6 +231,13 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
+      - name: Print Android APK signing certificate fingerprints
+        run: |
+          set -euo pipefail
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK_PATH"
+
       - name: Remove temporary Android signing keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/aura-ai-release.p12"
