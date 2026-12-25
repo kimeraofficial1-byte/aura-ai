@@ -1,4 +1,4 @@
-import { createPublicKey, verify as verifySignature } from "node:crypto";
+import { createPublicKey, X509Certificate, verify as verifySignature } from "node:crypto";
 
 const FIREBASE_CERTS_URL =
   "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
@@ -159,7 +159,12 @@ export function createFirebaseIdTokenVerifier(
 
     let signatureValid = false;
     try {
-      const publicKey = createPublicKey(certificate);
+      let publicKey;
+      try {
+        publicKey = new X509Certificate(certificate).publicKey;
+      } catch {
+        publicKey = createPublicKey(certificate);
+      }
       signatureValid = verifySignature(
         "RSA-SHA256",
         Buffer.from(`${parts[0]}.${parts[1]}`),
