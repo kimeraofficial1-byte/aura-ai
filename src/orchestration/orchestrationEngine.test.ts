@@ -733,6 +733,52 @@ test("20. Fase 2 CREATE, UPDATE e DELETE su DataRepository con Memoria AI OFF e 
   assert.equal(repo.getPlans().length, 0);
 });
 
+test("22. CREATE riconosce gli infiniti italiani usati nelle richieste naturali", () => {
+  assert.equal(classifyOrchestrationIntent("Vorrei creare un piano per organizzare la giornata"), "CREATE");
+  assert.equal(classifyOrchestrationIntent("Vorrei salvare questa missione"), "CREATE");
+  assert.equal(classifyOrchestrationIntent("Registra una nuova missione"), "CREATE");
+});
+
+test("23. CREATE mission_engine salva le missioni generate in DataRepository senza duplicare gli ID esistenti", async () => {
+  const storage = createMockStorage();
+  const repo = new DataRepository(storage);
+  const initial = generateAdaptiveMissionsLocal(
+    {
+      availableMinutes: 10,
+      energyLevel: "media",
+      goals: [],
+      preferences: [],
+      consentEnabled: false,
+      existingMissions: [],
+    },
+    1
+  ).missions;
+  repo.saveMissions(initial);
+
+  const run = await runOrchestration({
+    request: "Crea una nuova missione pratica",
+    consentEnabled: false,
+    storage,
+    explicitSteps: [
+      {
+        id: "mission-create-verified",
+        toolId: "mission_engine",
+        operation: "CREATE",
+        input: { availableMinutes: 10, energyLevel: "media" },
+        dependsOn: [],
+      },
+    ],
+    approvedStepIds: ["mission-create-verified"],
+  });
+
+  assert.equal(run.status, "completed");
+  assert.ok(run.finalSummary.includes("salvate"));
+  const persisted = repo.getMissions();
+  assert.ok(persisted.length > initial.length);
+  assert.equal(new Set(persisted.map((mission) => mission.id)).size, persisted.length);
+  assert.ok(run.steps.some((step) => step.toolId === "mission_engine" && step.status === "completed"));
+});
+
 test("21. Regressione classifyOrchestrationIntent: READ solo su dati personali espliciti, non su 'quali sono' generico", async () => {
   assert.notEqual(
     classifyOrchestrationIntent(
