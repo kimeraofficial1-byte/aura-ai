@@ -8,6 +8,8 @@ import { generatePersonalInsights, validateGrowthInsightsRequest } from "./serve
 import { generateAdaptiveMissions, validateMissionGenerateRequest } from "./server/missionEngine";
 import { createCognitiveRouter } from "./server/cognitiveRoutes";
 import { evaluatePreModelSafety, validateChatRequest } from "./server/safety";
+import { createFirebaseAuthMiddleware } from "./server/firebaseAuthMiddleware";
+import type { FirebaseIdentity } from "./server/firebaseTokenVerifier";
 import type { AuraChatResponse, AuraErrorResponse } from "./src/types/aura";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -142,7 +144,7 @@ export function createCorsMiddleware(
     if (allowedOrigins.has(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization");
       res.setHeader("Access-Control-Max-Age", "86400");
 
       if (req.method === "OPTIONS") {
@@ -172,12 +174,14 @@ export interface AuraServerDeps {
   generateAuraReplyStreamFn?: typeof generateAuraReplyStream;
   generateAuraReplyFn?: typeof generateAuraReply;
   getApiKeyFn?: () => string | undefined;
+  verifyFirebaseIdTokenFn?: (token: string) => Promise<FirebaseIdentity>;
 }
 
 export interface CreateAuraAppOptions {
   isProduction?: boolean;
   allowedOrigins?: Set<string>;
   sseHeartbeatMs?: number;
+  requireAuth?: boolean;
   deps?: AuraServerDeps;
 }
 
@@ -218,6 +222,16 @@ export async function createAuraApp(
       model: getAuraModelName(),
     });
   });
+
+  // Health resta pubblico. Le altre API possono richiedere Firebase Auth
+  // tramite AURA_REQUIRE_AUTH=true dopo il completamento del rollout client.
+  app.use(
+    "/api",
+    createFirebaseAuthMiddleware({
+      required: options?.requireAuth ?? process.env.AURA_REQUIRE_AUTH === "true",
+      verifyToken: options?.deps?.verifyFirebaseIdTokenFn,
+    })
+  );
 
   app.use(createCognitiveRouter());
 
