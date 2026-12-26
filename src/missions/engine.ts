@@ -493,9 +493,13 @@ export function generateAdaptiveMissionsLocal(
   const preferredCategories = getEmotionPreferredCategories(ctx.emotionalAnalysis);
 
   const preferenceConstraints = getPreferenceConstraints(safePrefs, ctx.focusNote);
+  // Tempo, preferenze esplicite e livello di impegno sono vincoli rigidi:
+  // una missione incompatibile non deve mai entrare nel pool né essere
+  // semplicemente rietichettata con un impegno inferiore.
   const eligibleTemplates = MISSION_CATALOG.filter(
     (tpl) =>
       tpl.estimatedMinutes <= ctx.availableMinutes &&
+      allowedEfforts.includes(tpl.effortLevel) &&
       matchesPreferenceConstraints(tpl, preferenceConstraints)
   );
 
@@ -515,17 +519,10 @@ export function generateAdaptiveMissionsLocal(
   const scored = pool.map((tpl) => {
     let score = 0;
 
-    if (allowedEfforts.includes(tpl.effortLevel)) {
-      score += 4;
-    } else {
-      score -= 6;
-    }
-
-    if (tpl.estimatedMinutes <= ctx.availableMinutes) {
-      score += 4;
-    } else {
-      score -= 5;
-    }
+    // I vincoli di impegno e durata sono già stati verificati prima
+    // dello scoring: qui premiamo soltanto la compatibilità confermata.
+    score += 4;
+    score += 4;
 
     if (uncertainEmotion) {
       if (tpl.neutralSafe) score += 3;
@@ -590,9 +587,9 @@ export function generateAdaptiveMissionsLocal(
     // i template che superano il tempo disponibile sono già stati esclusi.
     const adaptedMinutes = tpl.estimatedMinutes;
 
-    const adaptedEffort: MissionEffort = allowedEfforts.includes(tpl.effortLevel)
-      ? tpl.effortLevel
-      : allowedEfforts[allowedEfforts.length - 1];
+    // Non abbassare l'etichetta senza adattare le istruzioni:
+    // il template viene proposto soltanto se il suo impegno è già ammesso.
+    const adaptedEffort: MissionEffort = tpl.effortLevel;
 
     const matchedGoal = findMatchingGoal(tpl, safeGoals);
 
