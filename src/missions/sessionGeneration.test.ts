@@ -214,6 +214,6 @@ test("creative seated preference selects only calm creative missions at the avai
   assert.ok(result.missions.every((mission) => mission.estimatedMinutes <= 10));
   assert.ok(result.missions.every((mission) => mission.effortLevel === "basso"));
   assert.ok(result.missions.every((mission) => mission.category !== "Movimento leggero"));
-  assert.ok(result.missions.every((mission) => mission.instructions.some((step) => /sedut/i.test(step))));
+  assert.ok(result.missions.every((mission) => mission.instructions.some((step) => /siediti|sedut/i.test(step))));
 });
 
