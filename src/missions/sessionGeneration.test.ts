@@ -155,3 +155,28 @@ test("five-minute availability never truncates a longer mission into a false fiv
     assert.notEqual(mission.title, "Esprimiti su carta libera");
   }
 });
+
+
+test("rest-without-movement preference offers a genuinely passive pause", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 5,
+      energyLevel: "bassa",
+      goals: ["Prendermi 10 minuti di pausa durante la giornata, senza sentirmi in colpa."],
+      focusNote: "Vorrei solo riposare, senza muovermi",
+    }),
+    3,
+    "2026-12-26T10:00:00.000Z"
+  );
+
+  assert.ok(
+    result.missions.some((mission) => mission.title === "Pausa di quiete senza compiti")
+  );
+  assert.ok(
+    result.missions.every(
+      (mission) =>
+        mission.category === "Pausa e recupero" ||
+        mission.category === "Respirazione e rilassamento"
+    )
+  );
+});
