@@ -376,8 +376,10 @@ function getPreferenceConstraints(preferences: string[], focusNote?: string) {
   const explicitlyRejectsRest = clauses.some((clause) =>
     /\b(non voglio|non desidero|non mi va di|non vorrei)\s+(?:solo\s+)?(?:riposare|rilassarmi|fare una pausa|stare fermo|stare ferma)\b/.test(clause)
   );
+  // La richiesta di non muoversi è un vincolo sull'attività, non una richiesta
+  // automatica di riposo: "creativa da seduto, non voglio muovermi" resta creativa.
   const asksForStillness = clauses.some((clause) =>
-    /\b(solo riposare|riposare|senza muovermi|non muovermi|non voglio muovermi|stare fermo|stare ferma|pausa passiva)\b/.test(clause)
+    /\b(solo riposare|riposare|stare fermo|stare ferma|pausa passiva)\b/.test(clause)
   );
   const asksForRest =
     !explicitlyRejectsRest &&
