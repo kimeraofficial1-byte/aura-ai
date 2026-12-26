@@ -364,12 +364,15 @@ function hasMeaningfulGoalOverlap(template: MissionTemplate, goal: string): bool
 
 function getPreferenceConstraints(preferences: string[], focusNote?: string) {
   const text = normalizeText([...preferences, focusNote ?? ""].join(" "));
+  const explicitlyRejectsRest =
+    /\\b(non voglio|non desidero|non mi va di|non vorrei)\\s+(?:solo\\s+)?(?:riposare|rilassarmi|fare una pausa|stare fermo|stare ferma)\\b/.test(text);
   const asksForStillness =
-    /\b(solo riposare|riposare|senza muovermi|non muovermi|senza movimento|niente movimento|non voglio muovermi|stare fermo|stare ferma|pausa passiva)\b/.test(text);
+    /\\b(solo riposare|riposare|senza muovermi|non muovermi|senza movimento|niente movimento|non voglio muovermi|stare fermo|stare ferma|pausa passiva)\\b/.test(text);
   const asksForRest =
-    asksForStillness ||
-    /\b(pausa tranquilla|solo relax|solo riposo|senza attivita|senza attività|non impegnativ|rilassarmi|recuperare)\b/.test(text);
-  return { asksForStillness, asksForRest };
+    !explicitlyRejectsRest &&
+    (asksForStillness ||
+      /\\b(pausa tranquilla|solo relax|solo riposo|senza attivita|non impegnativ|rilassarmi|recuperare)\\b/.test(text));
+  return { asksForStillness: asksForRest && asksForStillness, asksForRest };
 }
 
 function matchesPreferenceConstraints(
