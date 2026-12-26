@@ -315,3 +315,97 @@ test("creative seated preference with no movement remains creative, not passive 
   assert.ok(result.missions.every((mission) => mission.category !== "Pausa e recupero"));
   assert.ok(result.missions.every((mission) => mission.category !== "Movimento leggero"));
 });
+
+
+test("low energy is a hard constraint and never relabels a higher-effort activity", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 30,
+      energyLevel: "bassa",
+      recentStress: 2,
+    }),
+    20,
+    "2026-12-27T09:00:00.000Z"
+  );
+
+  assert.ok(result.missions.length > 0);
+  assert.ok(result.missions.every((mission) => mission.effortLevel === "basso"));
+  assert.ok(result.missions.every((mission) =>
+    !["Camminata consapevole breve", "Un messaggio leggero a una persona fidata",
+      "Pagina di chiarezza interiore", "Pratica di ascolto profondo e gratitudine"].includes(mission.title)
+  ));
+});
+
+test("medium energy excludes high-effort templates even with ample time", () => {
+  const seed = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 2 }),
+    3,
+    "2026-12-27T09:00:00.000Z"
+  );
+  const completed = seed.missions.slice(0, 2).map((mission) => ({
+    ...mission,
+    status: "completata" as const,
+  }));
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 30,
+      energyLevel: "media",
+      recentStress: 2,
+      existingMissions: completed,
+    }),
+    20,
+    "2026-12-27T09:05:00.000Z"
+  );
+
+  assert.ok(result.missions.every((mission) => mission.effortLevel !== "alto"));
+  assert.ok(result.missions.every((mission) =>
+    mission.title !== "Pratica di ascolto profondo e gratitudine"
+  ));
+});
+
+test("high effort is available only when all progression conditions are met", () => {
+  const seed = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 2 }),
+    3,
+    "2026-12-27T09:00:00.000Z"
+  );
+  const completed = seed.missions.slice(0, 2).map((mission) => ({
+    ...mission,
+    status: "completata" as const,
+  }));
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 30,
+      energyLevel: "buona",
+      recentStress: 2,
+      existingMissions: completed,
+    }),
+    20,
+    "2026-12-27T09:05:00.000Z"
+  );
+
+  assert.ok(result.missions.some((mission) =>
+    mission.title === "Pratica di ascolto profondo e gratitudine" &&
+    mission.effortLevel === "alto"
+  ));
+});
+
+test("every generated duration label matches its real duration and available time", () => {
+  for (const availableMinutes of [5, 10, 15, 30]) {
+    const result = generateAdaptiveMissionsLocal(
+      makeContext({ availableMinutes, energyLevel: "media" }),
+      20,
+      "2026-12-27T09:10:00.000Z"
+    );
+
+    for (const mission of result.missions) {
+      assert.ok(mission.estimatedMinutes <= availableMinutes);
+      assert.equal(
+        mission.durationLabel,
+        mission.estimatedMinutes === 1
+          ? "1 minuto"
+          : `${mission.estimatedMinutes} minuti`
+      );
+    }
+  }
+});
