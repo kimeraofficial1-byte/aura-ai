@@ -268,7 +268,6 @@ export function MissionsView({
             className="primary-btn"
             onClick={() => {
               onGenerateMissions(focusNote);
-              setFocusNote("");
             }}
             disabled={crisisBlocked || generating}
           >

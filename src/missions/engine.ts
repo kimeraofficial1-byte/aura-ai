@@ -165,12 +165,12 @@ export const MISSION_CATALOG: MissionTemplate[] = [
       "Usa parole sparse, colori o linee su un foglio per dare forma a un pensiero senza giudicarne il risultato.",
     category: "Creatività",
     estimatedMinutes: 10,
-    effortLevel: "medio",
+    effortLevel: "basso",
     goal: "Esplorare un'idea o un'emozione fuori dagli schemi logici",
     instructions: [
-      "Prendi un foglio bianco e una penna o matita.",
-      "Scrivi tre parole o disegna forme libere per 5-10 minuti.",
-      "Non cercare estetica né perfezione.",
+      "Siediti in una posizione comoda con un foglio e una penna o matita.",
+      "Per dieci minuti scrivi parole libere o disegna forme, senza un tema obbligatorio.",
+      "Non cercare estetica né perfezione: puoi fermarti in qualsiasi momento.",
     ],
     emotionAffinities: ["Gioia", "Serenità", "Tristezza", "Confusione"],
   },
@@ -372,7 +372,16 @@ function getPreferenceConstraints(preferences: string[], focusNote?: string) {
     !explicitlyRejectsRest &&
     (asksForStillness ||
       /\b(pausa tranquilla|solo relax|solo riposo|senza attivita|non impegnativ|rilassarmi|recuperare)\b/.test(text));
-  return { asksForStillness: asksForRest && asksForStillness, asksForRest };
+  const asksForCreative =
+    /\b(creativ\w*|disegn\w*|scrittur\w*|scriver\w*|immagin\w*|invent\w*)\b/.test(text);
+  const excludesPhysicalActivity =
+    /\b(seduto|seduta|senza esercizi fisici|senza attivita fisica|senza movimento|niente movimento|non muovermi|non voglio muovermi)\b/.test(text);
+  return {
+    asksForStillness: asksForRest && asksForStillness,
+    asksForRest,
+    asksForCreative,
+    excludesPhysicalActivity,
+  };
 }
 
 function matchesPreferenceConstraints(
@@ -388,6 +397,12 @@ function matchesPreferenceConstraints(
     constraints.asksForRest &&
     !["Pausa e recupero", "Respirazione e rilassamento"].includes(template.category)
   ) {
+    return false;
+  }
+  if (constraints.asksForCreative && template.category !== "Creatività") {
+    return false;
+  }
+  if (constraints.excludesPhysicalActivity && template.category === "Movimento leggero") {
     return false;
   }
   return true;

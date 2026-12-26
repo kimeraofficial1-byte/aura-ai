@@ -196,3 +196,24 @@ test("rest-without-movement preference offers a genuinely passive pause", () => 
     result.missions.every((mission) => mission.title !== "Respiro lento 4-6")
   );
 });
+
+test("creative seated preference selects only calm creative missions at the available duration", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 10,
+      energyLevel: "bassa",
+      goals: ["Prendermi 10 minuti di pausa durante la giornata, senza sentirmi in colpa."],
+      focusNote: "Vorrei un'attività creativa, tranquilla, da fare seduto, senza esercizi fisici.",
+    }),
+    3,
+    "2026-12-26T16:00:00.000Z"
+  );
+
+  assert.ok(result.missions.length > 0);
+  assert.ok(result.missions.every((mission) => mission.category === "Creatività"));
+  assert.ok(result.missions.every((mission) => mission.estimatedMinutes <= 10));
+  assert.ok(result.missions.every((mission) => mission.effortLevel === "basso"));
+  assert.ok(result.missions.every((mission) => mission.category !== "Movimento leggero"));
+  assert.ok(result.missions.every((mission) => mission.instructions.some((step) => /siediti|sedut/i.test(step))));
+});
+
