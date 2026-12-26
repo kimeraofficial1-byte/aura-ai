@@ -372,14 +372,27 @@ function getPreferenceConstraints(preferences: string[], focusNote?: string) {
     !explicitlyRejectsRest &&
     (asksForStillness ||
       /\b(pausa tranquilla|solo relax|solo riposo|senza attivita|non impegnativ|rilassarmi|recuperare)\b/.test(text));
-  const asksForCreative =
+  // Le parole che descrivono un'attività non sono automaticamente una preferenza:
+  // prima riconosciamo se la persona la sta escludendo esplicitamente.
+  const excludesCreative =
+    /\b(?:senza|non|evita(?:re)?|escludi|escludere|non voglio|non desidero|non mi va di)\b(?:\s+[\w']+){0,5}\s+\b(?:creativ\w*|disegn\w*|scriv\w*|scrittur\w*|immagin\w*|invent\w*)\b/.test(text);
+  const excludesMovement =
+    /\b(?:senza|non|evita(?:re)?|escludi|escludere|non voglio|non desidero|non mi va di)\b(?:\s+[\w']+){0,5}\s+\b(?:moviment\w*|muovermi|cammin\w*|passeggiat\w*|eserciz\w* fisic\w*)\b/.test(text);
+  const mentionsCreative =
     /\b(creativ\w*|disegn\w*|scrittur\w*|scriver\w*|immagin\w*|invent\w*)\b/.test(text);
+  const mentionsMovement =
+    /\b(moviment\w*|muovermi|cammin\w*|passeggiat\w*|attivit\w* fisic\w*|eserciz\w*)\b/.test(text);
+  const asksForCreative = mentionsCreative && !excludesCreative;
+  const asksForMovement = mentionsMovement && !excludesMovement;
   const excludesPhysicalActivity =
-    /\b(seduto|seduta|senza esercizi fisici|senza attivita fisica|senza movimento|niente movimento|non muovermi|non voglio muovermi)\b/.test(text);
+    /\b(seduto|seduta|senza esercizi fisici|senza attivita fisica|senza movimento|niente movimento|non muovermi|non voglio muovermi)\b/.test(text) ||
+    excludesMovement;
   return {
     asksForStillness: asksForRest && asksForStillness,
     asksForRest,
     asksForCreative,
+    excludesCreative,
+    asksForMovement,
     excludesPhysicalActivity,
   };
 }
@@ -400,6 +413,12 @@ function matchesPreferenceConstraints(
     return false;
   }
   if (constraints.asksForCreative && template.category !== "Creatività") {
+    return false;
+  }
+  if (constraints.excludesCreative && template.category === "Creatività") {
+    return false;
+  }
+  if (constraints.asksForMovement && template.category !== "Movimento leggero") {
     return false;
   }
   if (constraints.excludesPhysicalActivity && template.category === "Movimento leggero") {
@@ -585,6 +604,7 @@ export function generateAdaptiveMissionsLocal(
     });
   }
 
+  const noCompatibleMission = selected.length === 0;
   return {
     missions: selected,
     source: "local-adaptive",
@@ -592,7 +612,10 @@ export function generateAdaptiveMissionsLocal(
     preferencePrompt: uncertainEmotion
       ? "Il contesto emotivo è sfumato o incerto: ho scelto proposte neutre e facoltative. Preferisci un'attività di recupero, movimento o organizzazione?"
       : undefined,
-    fallbackUsed: false,
+    fallbackUsed: noCompatibleMission,
+    fallbackReason: noCompatibleMission
+      ? "Non ho trovato una missione compatibile con le preferenze e il tempo indicati. Puoi modificare una preferenza o aumentare il tempo disponibile."
+      : undefined,
   };
 }
 
