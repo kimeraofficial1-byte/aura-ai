@@ -217,3 +217,83 @@ test("creative seated preference selects only calm creative missions at the avai
   assert.ok(result.missions.every((mission) => mission.instructions.some((step) => /siediti|sedut/i.test(step))));
 });
 
+
+
+test("positive gentle movement request excludes creative activities explicitly", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 10,
+      energyLevel: "bassa",
+      focusNote: "Vorrei un'attività di movimento molto dolce, senza scrivere, disegnare o fare attività creative.",
+    }),
+    3,
+    "2026-12-26T18:00:00.000Z"
+  );
+
+  assert.ok(result.missions.length > 0);
+  assert.ok(result.missions.every((mission) => mission.category === "Movimento leggero"));
+  assert.ok(result.missions.every((mission) => mission.category !== "Creatività"));
+  assert.ok(result.missions.every((mission) => mission.estimatedMinutes <= 10));
+  assert.ok(result.missions.every((mission) => mission.effortLevel === "basso"));
+});
+
+test("negative creative wording does not become a positive creative preference", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 10,
+      energyLevel: "bassa",
+      focusNote: "Non voglio scrivere o disegnare; preferisco una pausa tranquilla.",
+    }),
+    3,
+    "2026-12-26T18:05:00.000Z"
+  );
+
+  assert.ok(result.missions.length > 0);
+  assert.ok(result.missions.every((mission) => mission.category !== "Creatività"));
+});
+
+test("positive creative preference remains active when another category is excluded", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 10,
+      energyLevel: "bassa",
+      focusNote: "Vorrei un'attività creativa, ma senza movimento.",
+    }),
+    3,
+    "2026-12-26T18:10:00.000Z"
+  );
+
+  assert.ok(result.missions.length > 0);
+  assert.ok(result.missions.every((mission) => mission.category === "Creatività"));
+});
+
+test("negative movement wording does not become a positive movement preference", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 10,
+      energyLevel: "bassa",
+      focusNote: "Non voglio fare movimento; preferisco un'attività creativa.",
+    }),
+    3,
+    "2026-12-26T18:15:00.000Z"
+  );
+
+  assert.ok(result.missions.length > 0);
+  assert.ok(result.missions.every((mission) => mission.category === "Creatività"));
+});
+
+test("no compatible mission returns an explicit explanation", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 1,
+      energyLevel: "bassa",
+      focusNote: "Vorrei un'attività di movimento molto dolce.",
+    }),
+    3,
+    "2026-12-26T18:20:00.000Z"
+  );
+
+  assert.equal(result.missions.length, 0);
+  assert.equal(result.fallbackUsed, true);
+  assert.ok(result.fallbackReason?.includes("Non ho trovato una missione compatibile"));
+});
