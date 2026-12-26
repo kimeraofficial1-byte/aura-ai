@@ -409,3 +409,28 @@ test("every generated duration label matches its real duration and available tim
     }
   }
 });
+
+
+test("fixed-duration mission instructions agree with their declared minutes", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 2 }),
+    20,
+    "2026-12-27T09:15:00.000Z"
+  );
+  const byTitle = new Map(result.missions.map((mission) => [mission.title, mission]));
+
+  const quietPause = byTitle.get("Pausa di quiete senza compiti");
+  assert.ok(quietPause);
+  assert.equal(quietPause.estimatedMinutes, 5);
+  assert.ok(quietPause.instructions.some((step) => /cinque minuti/i.test(step)));
+
+  const screenBreak = byTitle.get("Pausa di disconnessione breve");
+  assert.ok(screenBreak);
+  assert.equal(screenBreak.estimatedMinutes, 4);
+  assert.ok(screenBreak.instructions.some((step) => /4 minuti/i.test(step)));
+
+  const creative = byTitle.get("Esprimiti su carta libera");
+  assert.ok(creative);
+  assert.equal(creative.estimatedMinutes, 10);
+  assert.ok(creative.instructions.some((step) => /dieci minuti/i.test(step)));
+});
