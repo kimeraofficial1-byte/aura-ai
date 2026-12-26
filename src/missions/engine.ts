@@ -61,6 +61,23 @@ export const MISSION_CATALOG: MissionTemplate[] = [
     neutralSafe: true,
   },
   {
+    key: "pausa-quiete",
+    title: "Pausa di quiete senza compiti",
+    description:
+      "Concediti alcuni minuti di riposo senza dover svolgere esercizi, produrre risultati o prendere decisioni.",
+    category: "Pausa e recupero",
+    estimatedMinutes: 5,
+    effortLevel: "basso",
+    goal: "Fare spazio al recupero senza aggiungere un altro compito",
+    instructions: [
+      "Resta nella posizione in cui ti trovi, se è comoda e sicura.",
+      "Per cinque minuti non devi seguire esercizi, contare respiri o raggiungere un risultato.",
+      "Quando vuoi, riprendi con calma: anche fermarti qui va bene.",
+    ],
+    emotionAffinities: ["Stanchezza", "Ansia", "Frustrazione", "Serenità"],
+    neutralSafe: true,
+  },
+  {
     key: "pausa-sensoriale",
     title: "Pausa di disconnessione breve",
     description:
