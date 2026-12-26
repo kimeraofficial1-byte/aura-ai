@@ -173,10 +173,9 @@ test("rest-without-movement preference offers a genuinely passive pause", () => 
     result.missions.some((mission) => mission.title === "Pausa di quiete senza compiti")
   );
   assert.ok(
-    result.missions.every(
-      (mission) =>
-        mission.category === "Pausa e recupero" ||
-        mission.category === "Respirazione e rilassamento"
-    )
+    result.missions.every((mission) => mission.category === "Pausa e recupero")
+  );
+  assert.ok(
+    result.missions.every((mission) => mission.title !== "Respiro lento 4-6")
   );
 });
