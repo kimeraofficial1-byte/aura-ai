@@ -61,6 +61,23 @@ export const MISSION_CATALOG: MissionTemplate[] = [
     neutralSafe: true,
   },
   {
+    key: "pausa-quiete",
+    title: "Pausa di quiete senza compiti",
+    description:
+      "Concediti alcuni minuti di riposo senza dover svolgere esercizi, produrre risultati o prendere decisioni.",
+    category: "Pausa e recupero",
+    estimatedMinutes: 5,
+    effortLevel: "basso",
+    goal: "Fare spazio al recupero senza aggiungere un altro compito",
+    instructions: [
+      "Resta nella posizione in cui ti trovi, se è comoda e sicura.",
+      "Per cinque minuti non devi seguire esercizi, contare respiri o raggiungere un risultato.",
+      "Quando vuoi, riprendi con calma: anche fermarti qui va bene.",
+    ],
+    emotionAffinities: ["Stanchezza", "Ansia", "Frustrazione", "Serenità"],
+    neutralSafe: true,
+  },
+  {
     key: "pausa-sensoriale",
     title: "Pausa di disconnessione breve",
     description:
@@ -345,6 +362,32 @@ function hasMeaningfulGoalOverlap(template: MissionTemplate, goal: string): bool
   return getMeaningfulGoalTokens(goal).some((token) => templateWords.includes(token));
 }
 
+function getPreferenceConstraints(preferences: string[], focusNote?: string) {
+  const text = normalizeText([...preferences, focusNote ?? ""].join(" "));
+  const asksForStillness =
+    /\b(solo riposare|riposare|senza muovermi|non muovermi|senza movimento|niente movimento|non voglio muovermi|stare fermo|stare ferma|pausa passiva)\b/.test(text);
+  const asksForRest =
+    asksForStillness ||
+    /\b(pausa tranquilla|solo relax|solo riposo|senza attivita|senza attività|non impegnativ|rilassarmi|recuperare)\b/.test(text);
+  return { asksForStillness, asksForRest };
+}
+
+function matchesPreferenceConstraints(
+  template: MissionTemplate,
+  constraints: ReturnType<typeof getPreferenceConstraints>
+): boolean {
+  if (constraints.asksForStillness && template.category === "Movimento leggero") {
+    return false;
+  }
+  if (
+    constraints.asksForRest &&
+    !["Pausa e recupero", "Respirazione e rilassamento"].includes(template.category)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function findMatchingGoal(template: MissionTemplate, safeGoals: string[]): string | undefined {
   return safeGoals.find((goal) => hasMeaningfulGoalOverlap(template, goal));
 }
@@ -395,17 +438,25 @@ export function generateAdaptiveMissionsLocal(
 
   const preferredCategories = getEmotionPreferredCategories(ctx.emotionalAnalysis);
 
-  const candidates = MISSION_CATALOG.filter((tpl) => {
+  const preferenceConstraints = getPreferenceConstraints(safePrefs, ctx.focusNote);
+  const eligibleTemplates = MISSION_CATALOG.filter(
+    (tpl) =>
+      tpl.estimatedMinutes <= ctx.availableMinutes &&
+      matchesPreferenceConstraints(tpl, preferenceConstraints)
+  );
+
+  const candidates = eligibleTemplates.filter((tpl) => {
     if (rejectedOrCancelledTitles.has(normalizeText(tpl.title))) return false;
     if (activeTitles.has(normalizeText(tpl.title))) return false;
     return true;
   });
 
-  // Se tutte fossero state rifiutate in passato, evita almeno quelle attive ora
+  // Se le proposte compatibili sono già nello storico, riutilizza solo attività
+  // che rispettano comunque i vincoli espliciti di tempo e preferenza.
   const pool =
     candidates.length > 0
       ? candidates
-      : MISSION_CATALOG.filter((tpl) => !activeTitles.has(normalizeText(tpl.title)));
+      : eligibleTemplates.filter((tpl) => !activeTitles.has(normalizeText(tpl.title)));
 
   const scored = pool.map((tpl) => {
     let score = 0;
@@ -481,10 +532,9 @@ export function generateAdaptiveMissionsLocal(
     if (usedCategories.has(tpl.category) && scored.length > count + 1) continue;
     usedCategories.add(tpl.category);
 
-    const adaptedMinutes =
-      tpl.estimatedMinutes > ctx.availableMinutes
-        ? Math.max(2, ctx.availableMinutes)
-        : tpl.estimatedMinutes;
+    // La durata dichiarata non viene mai accorciata artificialmente:
+    // i template che superano il tempo disponibile sono già stati esclusi.
+    const adaptedMinutes = tpl.estimatedMinutes;
 
     const adaptedEffort: MissionEffort = allowedEfforts.includes(tpl.effortLevel)
       ? tpl.effortLevel
