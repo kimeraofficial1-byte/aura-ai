@@ -142,6 +142,23 @@ test("explicit rest-without-movement preference excludes movement and non-rest a
   }
 });
 
+
+test("rejecting rest does not activate the rest-only preference guard", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 20,
+      energyLevel: "buona",
+      recentStress: 2,
+      focusNote: "Non voglio riposare, preferisco muovermi e fare qualcosa di attivo",
+    }),
+    12,
+    "2026-12-26T12:00:00.000Z"
+  );
+
+  assert.ok(result.missions.some((mission) => mission.category === "Movimento leggero"));
+  assert.ok(result.missions.some((mission) => mission.category === "Creatività"));
+});
+
 test("five-minute availability never truncates a longer mission into a false five-minute label", () => {
   const result = generateAdaptiveMissionsLocal(
     makeContext({ availableMinutes: 5, energyLevel: "bassa" }),
