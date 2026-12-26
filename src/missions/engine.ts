@@ -254,6 +254,91 @@ export const MISSION_CATALOG: MissionTemplate[] = [
     ],
     emotionAffinities: ["Serenità", "Gioia"],
   },
+
+  {
+    key: "creativita-progetto-breve",
+    title: "Dai forma a un'idea creativa",
+    description:
+      "Un piccolo laboratorio personale per sviluppare un'idea attraverso tre passaggi, senza cercare un risultato perfetto.",
+    category: "Creatività",
+    estimatedMinutes: 15,
+    effortLevel: "alto",
+    goal: "Dedicare attenzione concentrata a un'espressione personale",
+    instructions: [
+      "Dedica i primi cinque minuti a scegliere un'idea, un tema o un'immagine.",
+      "Nei cinque minuti successivi sviluppala con parole, linee o forme.",
+      "Usa gli ultimi cinque minuti per osservare ciò che hai creato e decidere liberamente se continuare un altro giorno.",
+    ],
+    emotionAffinities: ["Gioia", "Serenità", "Confusione"],
+    neutralSafe: true,
+  },
+  {
+    key: "organizzazione-piano-tre-passi",
+    title: "Costruisci un piano in tre passi",
+    description:
+      "Trasforma una priorità scelta da te in tre passaggi semplici e realistici, senza obbligo di completarli subito.",
+    category: "Organizzazione quotidiana",
+    estimatedMinutes: 15,
+    effortLevel: "alto",
+    goal: "Dare struttura a una priorità senza trasformarla in pressione",
+    instructions: [
+      "Dedica cinque minuti a scegliere una sola priorità che conta per te.",
+      "Nei cinque minuti successivi dividila in tre passaggi piccoli e concreti.",
+      "Usa gli ultimi cinque minuti per scegliere da quale passaggio, se vorrai, iniziare.",
+    ],
+    emotionAffinities: ["Confusione", "Neutro", "Serenità"],
+    neutralSafe: true,
+  },
+  {
+    key: "riflessione-prospettive",
+    title: "Esplora una situazione da più prospettive",
+    description:
+      "Un esercizio di riflessione facoltativo per osservare una situazione quotidiana da tre punti di vista, senza dover prendere decisioni.",
+    category: "Riflessione personale",
+    estimatedMinutes: 15,
+    effortLevel: "alto",
+    goal: "Ampliare la comprensione personale con calma e curiosità",
+    instructions: [
+      "Per cinque minuti descrivi la situazione in modo semplice, limitandoti ai fatti che conosci.",
+      "Per altri cinque minuti annota due o tre possibili punti di vista, senza giudicarli.",
+      "Negli ultimi cinque minuti scrivi quale domanda vorresti tenere aperta, senza obbligo di trovare una risposta.",
+    ],
+    emotionAffinities: ["Confusione", "Serenità", "Neutro"],
+    neutralSafe: true,
+  },
+  {
+    key: "gratitudine-dettaglio-esteso",
+    title: "Raccogli tre dettagli della giornata",
+    description:
+      "Una pausa di attenzione per riconoscere tre dettagli significativi o semplicemente interessanti, senza forzare un bilancio positivo.",
+    category: "Gratitudine",
+    estimatedMinutes: 8,
+    effortLevel: "medio",
+    goal: "Notare piccoli elementi della giornata con curiosità",
+    instructions: [
+      "Dedica otto minuti a individuare e annotare tre dettagli della giornata.",
+      "Possono essere positivi, neutri o semplicemente degni di nota: non serve sentirsi grati.",
+    ],
+    emotionAffinities: ["Gioia", "Serenità", "Tristezza"],
+    neutralSafe: true,
+  },
+  {
+    key: "connessione-messaggio-consapevole",
+    title: "Prepara un contatto senza fretta",
+    description:
+      "Pensa a una persona fidata e prepara un messaggio semplice, senza obbligo di inviarlo.",
+    category: "Connessione sociale",
+    estimatedMinutes: 8,
+    effortLevel: "medio",
+    goal: "Rendere più semplice un contatto umano scelto liberamente",
+    instructions: [
+      "Dedica qualche minuto a scegliere una persona con cui ti farebbe piacere sentirti.",
+      "Prepara un messaggio breve e autentico, senza dover spiegare tutto.",
+      "Rileggilo e scegli liberamente se inviarlo, modificarlo o lasciarlo per un altro momento.",
+    ],
+    emotionAffinities: ["Solitudine", "Tristezza", "Gioia"],
+    neutralSafe: true,
+  },
 ];
 
 function computeAllowedEfforts(params: {
