@@ -156,7 +156,8 @@ test("rejecting rest does not activate the rest-only preference guard", () => {
   );
 
   assert.ok(result.missions.some((mission) => mission.category === "Movimento leggero"));
-  assert.ok(result.missions.some((mission) => mission.category === "Creatività"));
+  // A positive movement preference should not also require a creative mission.
+  assert.ok(result.missions.every((mission) => mission.category !== "Pausa e recupero"));
 });
 
 test("five-minute availability never truncates a longer mission into a false five-minute label", () => {
