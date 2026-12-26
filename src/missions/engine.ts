@@ -364,20 +364,32 @@ function hasMeaningfulGoalOverlap(template: MissionTemplate, goal: string): bool
 
 function getPreferenceConstraints(preferences: string[], focusNote?: string) {
   const text = normalizeText([...preferences, focusNote ?? ""].join(" "));
-  const explicitlyRejectsRest =
-    /\b(non voglio|non desidero|non mi va di|non vorrei)\s+(?:solo\s+)?(?:riposare|rilassarmi|fare una pausa|stare fermo|stare ferma)\b/.test(text);
-  const asksForStillness =
-    /\b(solo riposare|riposare|senza muovermi|non muovermi|senza movimento|niente movimento|non voglio muovermi|stare fermo|stare ferma|pausa passiva)\b/.test(text);
+  // Valuta le negazioni per proposizione: una negazione non deve contaminare
+  // una preferenza positiva successiva (es. "non riposare, preferisco muovermi").
+  const clauses = text.split(/\s*(?:[,;.!?]|\b(?:ma|però|pero|invece|tuttavia)\b)\s*/);
+  const hasExcludedTerm = (pattern: RegExp) =>
+    clauses.some((clause) =>
+      /\b(?:senza|non|evita(?:re)?|escludi|escludere|non voglio|non desidero|non mi va di)\b(?:\s+[\w']+){0,5}\s+/.test(clause) &&
+      pattern.test(clause)
+    );
+
+  const explicitlyRejectsRest = clauses.some((clause) =>
+    /\b(non voglio|non desidero|non mi va di|non vorrei)\s+(?:solo\s+)?(?:riposare|rilassarmi|fare una pausa|stare fermo|stare ferma)\b/.test(clause)
+  );
+  const asksForStillness = clauses.some((clause) =>
+    /\b(solo riposare|riposare|senza muovermi|non muovermi|non voglio muovermi|stare fermo|stare ferma|pausa passiva)\b/.test(clause)
+  );
   const asksForRest =
     !explicitlyRejectsRest &&
     (asksForStillness ||
-      /\b(pausa tranquilla|solo relax|solo riposo|senza attivita|non impegnativ|rilassarmi|recuperare)\b/.test(text));
-  // Le parole che descrivono un'attività non sono automaticamente una preferenza:
-  // prima riconosciamo se la persona la sta escludendo esplicitamente.
-  const excludesCreative =
-    /\b(?:senza|non|evita(?:re)?|escludi|escludere|non voglio|non desidero|non mi va di)\b(?:\s+[\w']+){0,5}\s+\b(?:creativ\w*|disegn\w*|scriv\w*|scrittur\w*|immagin\w*|invent\w*)\b/.test(text);
-  const excludesMovement =
-    /\b(?:senza|non|evita(?:re)?|escludi|escludere|non voglio|non desidero|non mi va di)\b(?:\s+[\w']+){0,5}\s+\b(?:moviment\w*|muovermi|cammin\w*|passeggiat\w*|eserciz\w* fisic\w*)\b/.test(text);
+      /\b(pausa tranquilla|solo relax|solo riposo|rilassarmi|recuperare)\b/.test(text));
+
+  const excludesCreative = hasExcludedTerm(
+    /\b(creativ\w*|disegn\w*|scriv\w*|scrittur\w*|immagin\w*|invent\w*)\b/
+  );
+  const excludesMovement = hasExcludedTerm(
+    /\b(moviment\w*|muovermi|cammin\w*|passeggiat\w*|eserciz\w* fisic\w*)\b/
+  );
   const mentionsCreative =
     /\b(creativ\w*|disegn\w*|scrittur\w*|scriver\w*|immagin\w*|invent\w*)\b/.test(text);
   const mentionsMovement =
@@ -387,6 +399,7 @@ function getPreferenceConstraints(preferences: string[], focusNote?: string) {
   const excludesPhysicalActivity =
     /\b(seduto|seduta|senza esercizi fisici|senza attivita fisica|senza movimento|niente movimento|non muovermi|non voglio muovermi)\b/.test(text) ||
     excludesMovement;
+
   return {
     asksForStillness: asksForRest && asksForStillness,
     asksForRest,
