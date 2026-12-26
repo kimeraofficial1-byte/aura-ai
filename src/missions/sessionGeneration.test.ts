@@ -118,3 +118,40 @@ test("generic wording alone does not attach an unrelated personal goal", () => {
     assert.equal(mission.goal.includes(goal), false);
   }
 });
+
+
+test("explicit rest-without-movement preference excludes movement and non-rest activities", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 5,
+      energyLevel: "bassa",
+      focusNote: "Vorrei solo riposare, senza muovermi",
+    }),
+    3,
+    "2026-12-26T10:00:00.000Z"
+  );
+
+  assert.ok(result.missions.length > 0);
+  for (const mission of result.missions) {
+    assert.ok(
+      mission.category === "Pausa e recupero" ||
+      mission.category === "Respirazione e rilassamento"
+    );
+    assert.notEqual(mission.category, "Movimento leggero");
+    assert.ok(mission.estimatedMinutes <= 5);
+  }
+});
+
+test("five-minute availability never truncates a longer mission into a false five-minute label", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 5, energyLevel: "bassa" }),
+    12,
+    "2026-12-26T10:00:00.000Z"
+  );
+
+  for (const mission of result.missions) {
+    assert.ok(mission.estimatedMinutes <= 5);
+    assert.notEqual(mission.title, "Pratica di ascolto profondo e gratitudine");
+    assert.notEqual(mission.title, "Esprimiti su carta libera");
+  }
+});
