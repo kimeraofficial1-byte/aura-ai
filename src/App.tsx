@@ -2320,7 +2320,8 @@ export default function App() {
         preCheck.snapshot?.consentEpoch
       );
       setMissionNotice(
-        "Le proposte sono generate sul dispositivo. Solo se la nota richiede un controllo di sicurezza, inviamo al server quella nota, senza obiettivi, preferenze o storico."
+        refreshed.fallbackReason ??
+          "Le proposte sono generate sul dispositivo. Solo se la nota richiede un controllo di sicurezza, inviamo al server quella nota, senza obiettivi, preferenze o storico."
       );
     } catch {
       setMissionNotice(
