@@ -376,7 +376,9 @@ function matchesPreferenceConstraints(
   template: MissionTemplate,
   constraints: ReturnType<typeof getPreferenceConstraints>
 ): boolean {
-  if (constraints.asksForStillness && template.category === "Movimento leggero") {
+  // "Solo riposare, senza muovermi" è una richiesta di riposo passivo:
+  // non proporre nemmeno esercizi guidati di respirazione.
+  if (constraints.asksForStillness && template.category !== "Pausa e recupero") {
     return false;
   }
   if (
