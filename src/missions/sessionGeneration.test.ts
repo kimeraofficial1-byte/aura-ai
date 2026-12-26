@@ -298,3 +298,20 @@ test("no compatible mission returns an explicit explanation", () => {
   assert.equal(result.fallbackUsed, true);
   assert.ok(result.fallbackReason?.includes("Non ho trovato una missione compatibile"));
 });
+
+test("creative seated preference with no movement remains creative, not passive rest", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 10,
+      energyLevel: "bassa",
+      focusNote: "Vorrei un'attività creativa da seduto, non voglio muovermi.",
+    }),
+    3,
+    "2026-12-26T18:25:00.000Z"
+  );
+
+  assert.ok(result.missions.length > 0);
+  assert.ok(result.missions.every((mission) => mission.category === "Creatività"));
+  assert.ok(result.missions.every((mission) => mission.category !== "Pausa e recupero"));
+  assert.ok(result.missions.every((mission) => mission.category !== "Movimento leggero"));
+});
