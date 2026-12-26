@@ -364,22 +364,50 @@ function hasMeaningfulGoalOverlap(template: MissionTemplate, goal: string): bool
 
 function getPreferenceConstraints(preferences: string[], focusNote?: string) {
   const text = normalizeText([...preferences, focusNote ?? ""].join(" "));
-  const explicitlyRejectsRest =
-    /\b(non voglio|non desidero|non mi va di|non vorrei)\s+(?:solo\s+)?(?:riposare|rilassarmi|fare una pausa|stare fermo|stare ferma)\b/.test(text);
-  const asksForStillness =
-    /\b(solo riposare|riposare|senza muovermi|non muovermi|senza movimento|niente movimento|non voglio muovermi|stare fermo|stare ferma|pausa passiva)\b/.test(text);
+  // Valuta le negazioni per proposizione: una negazione non deve contaminare
+  // una preferenza positiva successiva (es. "non riposare, preferisco muovermi").
+  const clauses = text.split(/\s*(?:[,;.!?]|\b(?:ma|però|pero|invece|tuttavia)\b)\s*/);
+  const hasExcludedTerm = (pattern: RegExp) =>
+    clauses.some((clause) =>
+      /\b(?:senza|non|evita(?:re)?|escludi|escludere|non voglio|non desidero|non mi va di)\b(?:\s+[\w']+){0,5}\s+/.test(clause) &&
+      pattern.test(clause)
+    );
+
+  const explicitlyRejectsRest = clauses.some((clause) =>
+    /\b(non voglio|non desidero|non mi va di|non vorrei)\s+(?:solo\s+)?(?:riposare|rilassarmi|fare una pausa|stare fermo|stare ferma)\b/.test(clause)
+  );
+  // La richiesta di non muoversi è un vincolo sull'attività, non una richiesta
+  // automatica di riposo: "creativa da seduto, non voglio muovermi" resta creativa.
+  const asksForStillness = clauses.some((clause) =>
+    /\b(solo riposare|riposare|stare fermo|stare ferma|pausa passiva)\b/.test(clause)
+  );
   const asksForRest =
     !explicitlyRejectsRest &&
     (asksForStillness ||
-      /\b(pausa tranquilla|solo relax|solo riposo|senza attivita|non impegnativ|rilassarmi|recuperare)\b/.test(text));
-  const asksForCreative =
+      /\b(pausa tranquilla|solo relax|solo riposo|rilassarmi|recuperare)\b/.test(text));
+
+  const excludesCreative = hasExcludedTerm(
+    /\b(creativ\w*|disegn\w*|scriv\w*|scrittur\w*|immagin\w*|invent\w*)\b/
+  );
+  const excludesMovement = hasExcludedTerm(
+    /\b(moviment\w*|muovermi|cammin\w*|passeggiat\w*|eserciz\w* fisic\w*)\b/
+  );
+  const mentionsCreative =
     /\b(creativ\w*|disegn\w*|scrittur\w*|scriver\w*|immagin\w*|invent\w*)\b/.test(text);
+  const mentionsMovement =
+    /\b(moviment\w*|muovermi|cammin\w*|passeggiat\w*|attivit\w* fisic\w*|eserciz\w*)\b/.test(text);
+  const asksForCreative = mentionsCreative && !excludesCreative;
+  const asksForMovement = mentionsMovement && !excludesMovement;
   const excludesPhysicalActivity =
-    /\b(seduto|seduta|senza esercizi fisici|senza attivita fisica|senza movimento|niente movimento|non muovermi|non voglio muovermi)\b/.test(text);
+    /\b(seduto|seduta|senza esercizi fisici|senza attivita fisica|senza movimento|niente movimento|non muovermi|non voglio muovermi)\b/.test(text) ||
+    excludesMovement;
+
   return {
     asksForStillness: asksForRest && asksForStillness,
     asksForRest,
     asksForCreative,
+    excludesCreative,
+    asksForMovement,
     excludesPhysicalActivity,
   };
 }
@@ -400,6 +428,12 @@ function matchesPreferenceConstraints(
     return false;
   }
   if (constraints.asksForCreative && template.category !== "Creatività") {
+    return false;
+  }
+  if (constraints.excludesCreative && template.category === "Creatività") {
+    return false;
+  }
+  if (constraints.asksForMovement && template.category !== "Movimento leggero") {
     return false;
   }
   if (constraints.excludesPhysicalActivity && template.category === "Movimento leggero") {
@@ -585,6 +619,7 @@ export function generateAdaptiveMissionsLocal(
     });
   }
 
+  const noCompatibleMission = selected.length === 0;
   return {
     missions: selected,
     source: "local-adaptive",
@@ -592,7 +627,10 @@ export function generateAdaptiveMissionsLocal(
     preferencePrompt: uncertainEmotion
       ? "Il contesto emotivo è sfumato o incerto: ho scelto proposte neutre e facoltative. Preferisci un'attività di recupero, movimento o organizzazione?"
       : undefined,
-    fallbackUsed: false,
+    fallbackUsed: noCompatibleMission,
+    fallbackReason: noCompatibleMission
+      ? "Non ho trovato una missione compatibile con le preferenze e il tempo indicati. Puoi modificare una preferenza o aumentare il tempo disponibile."
+      : undefined,
   };
 }
 
