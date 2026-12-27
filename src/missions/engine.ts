@@ -581,6 +581,7 @@ export function generateAdaptiveMissionsLocal(
   const eligibleTemplates = MISSION_CATALOG.filter(
     (tpl) =>
       tpl.estimatedMinutes <= ctx.availableMinutes &&
+      allowedEfforts.includes(tpl.effortLevel) &&
       matchesPreferenceConstraints(tpl, preferenceConstraints)
   );
 
@@ -595,7 +596,11 @@ export function generateAdaptiveMissionsLocal(
   const pool =
     candidates.length > 0
       ? candidates
-      : eligibleTemplates.filter((tpl) => !activeTitles.has(normalizeText(tpl.title)));
+      : eligibleTemplates.filter(
+          (tpl) =>
+            !activeTitles.has(normalizeText(tpl.title)) &&
+            !rejectedOrCancelledTitles.has(normalizeText(tpl.title))
+        );
 
   const scored = pool.map((tpl) => {
     let score = 0;
@@ -675,9 +680,9 @@ export function generateAdaptiveMissionsLocal(
     // i template che superano il tempo disponibile sono già stati esclusi.
     const adaptedMinutes = tpl.estimatedMinutes;
 
-    const adaptedEffort: MissionEffort = allowedEfforts.includes(tpl.effortLevel)
-      ? tpl.effortLevel
-      : allowedEfforts[allowedEfforts.length - 1];
+    // The catalog effort is preserved: eligibility already enforces the
+    // user's current effort ceiling, so never relabel a demanding task as easier.
+    const adaptedEffort: MissionEffort = tpl.effortLevel;
 
     const matchedGoal = findMatchingGoal(tpl, safeGoals);
 
