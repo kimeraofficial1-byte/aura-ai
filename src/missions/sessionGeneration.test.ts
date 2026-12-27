@@ -315,3 +315,140 @@ test("creative seated preference with no movement remains creative, not passive 
   assert.ok(result.missions.every((mission) => mission.category !== "Pausa e recupero"));
   assert.ok(result.missions.every((mission) => mission.category !== "Movimento leggero"));
 });
+
+
+test("low energy and high stress exclude medium- and high-effort missions", () => {
+  const lowEnergy = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "bassa", recentStress: 2 }),
+    20,
+    "2026-12-27T11:00:00.000Z"
+  );
+  const highStress = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 8 }),
+    20,
+    "2026-12-27T11:01:00.000Z"
+  );
+
+  assert.ok(lowEnergy.missions.length > 0);
+  assert.ok(highStress.missions.length > 0);
+  assert.ok(lowEnergy.missions.every((mission) => mission.effortLevel === "basso"));
+  assert.ok(highStress.missions.every((mission) => mission.effortLevel === "basso"));
+  assert.ok(lowEnergy.missions.every((mission) => mission.estimatedMinutes <= 30));
+  assert.ok(highStress.missions.every((mission) => mission.estimatedMinutes <= 30));
+});
+
+test("rejected and cancelled missions are not resurrected by the fallback pool", () => {
+  const initial = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 2 }),
+    100,
+    "2026-12-27T11:05:00.000Z"
+  );
+  assert.ok(initial.missions.length > 0);
+
+  const rejected = initial.missions.map((mission, index) => ({
+    ...mission,
+    status: index % 2 === 0 ? "rifiutata" as const : "annullata" as const,
+  }));
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 30,
+      energyLevel: "buona",
+      recentStress: 2,
+      existingMissions: rejected,
+    }),
+    100,
+    "2026-12-27T11:10:00.000Z"
+  );
+
+  assert.equal(result.missions.length, 0);
+  assert.equal(result.fallbackUsed, true);
+  assert.ok(result.fallbackReason?.includes("Non ho trovato una missione compatibile"));
+});
+
+test("high-effort progression offers alternatives when the previous high-effort mission was rejected", () => {
+  const seed = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 2 }),
+    3,
+    "2026-12-27T10:00:00.000Z"
+  );
+  const firstCompleted = seed.missions.slice(0, 2).map((mission) => ({
+    ...mission,
+    status: "completata" as const,
+  }));
+  const rejectedHighEffort = {
+    ...seed.missions[2],
+    title: "Pratica di ascolto profondo e gratitudine",
+    effortLevel: "alto" as const,
+    status: "rifiutata" as const,
+  };
+
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 30,
+      energyLevel: "buona",
+      recentStress: 2,
+      existingMissions: [...firstCompleted, rejectedHighEffort],
+    }),
+    3,
+    "2026-12-27T10:05:00.000Z"
+  );
+
+  assert.ok(result.missions.length > 0);
+  assert.ok(result.missions.some((mission) => mission.effortLevel === "alto"));
+  assert.ok(result.missions.every(
+    (mission) => mission.title !== "Pratica di ascolto profondo e gratitudine"
+  ));
+});
+
+test("high-effort alternatives retain honest duration and substantive instructions", () => {
+  const seed = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 2 }),
+    3,
+    "2026-12-27T10:09:00.000Z"
+  );
+  const completed = seed.missions.slice(0, 2).map((mission) => ({
+    ...mission,
+    status: "completata" as const,
+  }));
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 30,
+      energyLevel: "buona",
+      recentStress: 2,
+      existingMissions: completed,
+    }),
+    20,
+    "2026-12-27T10:10:00.000Z"
+  );
+  const addedHighEffort = result.missions.filter((mission) =>
+    ["Dai forma a un'idea creativa", "Costruisci un piano in tre passi",
+      "Esplora una situazione da più prospettive"].includes(mission.title)
+  );
+
+  assert.equal(addedHighEffort.length, 3);
+  for (const mission of addedHighEffort) {
+    assert.equal(mission.effortLevel, "alto");
+    assert.equal(mission.estimatedMinutes, 15);
+    assert.equal(mission.durationLabel, "15 minuti");
+    assert.ok(mission.instructions.some((step) => /cinque minuti/i.test(step)));
+  }
+});
+
+test("new medium-effort alternatives are available without exceeding selected time", () => {
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 10, energyLevel: "media", recentStress: 3 }),
+    20,
+    "2026-12-27T10:15:00.000Z"
+  );
+  const addedMedium = result.missions.filter((mission) =>
+    ["Raccogli tre dettagli della giornata", "Prepara un contatto senza fretta"].includes(mission.title)
+  );
+
+  assert.equal(addedMedium.length, 2);
+  for (const mission of addedMedium) {
+    assert.equal(mission.effortLevel, "medio");
+    assert.equal(mission.estimatedMinutes, 8);
+    assert.equal(mission.durationLabel, "8 minuti");
+    assert.ok(mission.estimatedMinutes <= 10);
+  }
+});
