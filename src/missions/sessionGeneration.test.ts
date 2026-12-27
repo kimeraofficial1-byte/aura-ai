@@ -317,6 +317,54 @@ test("creative seated preference with no movement remains creative, not passive 
 });
 
 
+test("low energy and high stress exclude medium- and high-effort missions", () => {
+  const lowEnergy = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "bassa", recentStress: 2 }),
+    20,
+    "2026-12-27T11:00:00.000Z"
+  );
+  const highStress = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 8 }),
+    20,
+    "2026-12-27T11:01:00.000Z"
+  );
+
+  assert.ok(lowEnergy.missions.length > 0);
+  assert.ok(highStress.missions.length > 0);
+  assert.ok(lowEnergy.missions.every((mission) => mission.effortLevel === "basso"));
+  assert.ok(highStress.missions.every((mission) => mission.effortLevel === "basso"));
+  assert.ok(lowEnergy.missions.every((mission) => mission.estimatedMinutes <= 30));
+  assert.ok(highStress.missions.every((mission) => mission.estimatedMinutes <= 30));
+});
+
+test("rejected and cancelled missions are not resurrected by the fallback pool", () => {
+  const initial = generateAdaptiveMissionsLocal(
+    makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 2 }),
+    100,
+    "2026-12-27T11:05:00.000Z"
+  );
+  assert.ok(initial.missions.length > 0);
+
+  const rejected = initial.missions.map((mission, index) => ({
+    ...mission,
+    status: index % 2 === 0 ? "rifiutata" as const : "annullata" as const,
+  }));
+  const result = generateAdaptiveMissionsLocal(
+    makeContext({
+      availableMinutes: 30,
+      energyLevel: "buona",
+      recentStress: 2,
+      existingMissions: rejected,
+    }),
+    100,
+    "2026-12-27T11:10:00.000Z"
+  );
+
+  assert.equal(result.missions.length, 0);
+  assert.equal(result.fallbackUsed, true);
+  assert.ok(result.fallbackReason?.includes("Non ho trovato una missione compatibile"));
+});
+
 test("high-effort progression offers alternatives when the previous high-effort mission was rejected", () => {
   const seed = generateAdaptiveMissionsLocal(
     makeContext({ availableMinutes: 30, energyLevel: "buona", recentStress: 2 }),
